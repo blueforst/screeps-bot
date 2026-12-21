@@ -1,5 +1,7 @@
-jest.mock("@/runtime/resourceControl", () => ({
+jest.mock("@/runtime/resourceControlReadModel", () => ({
   collectResourceControlSnapshots: jest.fn(),
+}));
+jest.mock("@/runtime/resourceControlRoomConfig", () => ({
   resolveRoomConfig: jest.fn(),
 }));
 
@@ -23,7 +25,7 @@ import {
   resolveMarketSaleAutomationConfig,
   type MarketSaleAutomationConfig,
 } from "@/runtime/marketSaleConfig";
-import { resolveRoomConfig } from "@/runtime/resourceControl";
+import { resolveRoomConfig } from "@/runtime/resourceControlRoomConfig";
 import {
   beginHubProtectionAttempt,
   buildCommittedHubProtectionSnapshot,
@@ -127,6 +129,12 @@ function mockFloors(
   );
 }
 
+function catalystConfig(): MarketSaleAutomationConfig {
+  const resolved = config({ X: 1_000 });
+  resolved.sellResources = [RESOURCE_CATALYST];
+  return resolved;
+}
+
 function commitCurrentHubProtection(
   planMode: "distributed" | "fallback" | "blocked" = "distributed",
 ): void {
@@ -182,6 +190,106 @@ beforeEach(() => {
 });
 
 describe("collectLiveMarketSaleProtectionLedger", () => {
+
+  it("持续围城为五种强化预留原矿，终止后释放", () => {
+    Game.rooms[ROOM] = createRoom(ROOM, { X: 30_000 }, { X: 1_000 });
+    mockFloors({ [ROOM]: { X: 0 } });
+    Memory.data!.war = { W2N2: {
+      targetRoom: "W2N2", sourceRoom: ROOM, status: "staging", reason: "manual", squad: "siege",
+      oneShot: false, attempts: 1, createdAt: 1, updatedAt: 1,
+    } };
+    const demand = () => collectLiveMarketSaleProtectionLedger(catalystConfig(), undefined, {
+      candidates: [{ roomName: ROOM, resource: RESOURCE_CATALYST }],
+    }).entries[getMarketProtectionEntryKey(ROOM, RESOURCE_CATALYST)].boostWar;
+    expect(demand()).toBe(15_000);
+    Memory.data!.war.W2N2.status = "done";
+    expect(demand()).toBe(0);
+  });
+
+  it("PB 未准入发现目录不阻塞原矿出售，已分配 Boost 仍完整保护", () => {
+    Game.rooms[ROOM] = createRoom(ROOM, { X: 30_000 }, { X: 1_000 });
+    mockFloors({ [ROOM]: { X: 0 } });
+    Memory.data!.powerBankHarvest = {
+      discovery: { id: "discovery", status: "discovered", sourceRoom: "", targetRoom: "W0N1" } as PowerBankHarvestTask,
+    };
+    Memory.runtime!.powerBankBoost = {
+      existing: { taskId: "existing", sourceRoomName: ROOM,
+        labs: { tough: { labId: "boost-lab", compound: RESOURCE_CATALYZED_GHODIUM_ALKALIDE } } },
+    };
+    const ledger = collectLiveMarketSaleProtectionLedger(catalystConfig(), undefined, {
+      candidates: [{ roomName: ROOM, resource: RESOURCE_CATALYST }],
+    });
+    const entry = ledger.entries[getMarketProtectionEntryKey(ROOM, RESOURCE_CATALYST)];
+    expect(entry.issues).toEqual([]);
+    expect(entry.boostWar).toBe(3_000);
+  });
+
+  it("PB 准入后的来源和 tier 立即进入原矿保护", () => {
+    Game.rooms[ROOM] = createRoom(ROOM, { X: 30_000 }, { X: 1_000 });
+    mockFloors({ [ROOM]: { X: 0 } });
+    Memory.data!.powerBankHarvest = {
+      admitted: { id: "admitted", status: "preparing_boosts", sourceRoom: ROOM, targetRoom: "W0N1", tier: 8 } as PowerBankHarvestTask,
+    };
+    const ledger = collectLiveMarketSaleProtectionLedger(catalystConfig(), undefined, {
+      candidates: [{ roomName: ROOM, resource: RESOURCE_CATALYST }],
+    });
+    const entry = ledger.entries[getMarketProtectionEntryKey(ROOM, RESOURCE_CATALYST)];
+    expect(entry.issues).toEqual([]);
+    expect(entry.boostWar).toBe(6_000);
+  });
+
+  it.each([
+    { status: "preparing_boosts", sourceRoom: "", targetRoom: "W0N1" },
+    { status: "discovered", sourceRoom: ROOM, targetRoom: "W0N1" },
+    { status: "discovered", sourceRoom: "", targetRoom: "invalid" },
+    { status: "discovered", sourceRoom: "", targetRoom: "W0N1", tier: 8 },
+  ])("PB 半填或损坏任务仍阻止出售：%p", partial => {
+    Game.rooms[ROOM] = createRoom(ROOM, { X: 30_000 }, { X: 1_000 });
+    mockFloors({ [ROOM]: { X: 0 } });
+    Memory.data!.powerBankHarvest = { invalid: { id: "invalid", ...partial } as PowerBankHarvestTask };
+    const ledger = collectLiveMarketSaleProtectionLedger(catalystConfig(), undefined, {
+      candidates: [{ roomName: ROOM, resource: RESOURCE_CATALYST }],
+    });
+    expect(ledger.entries[getMarketProtectionEntryKey(ROOM, RESOURCE_CATALYST)].issues)
+      .toContainEqual(expect.objectContaining({ code: "protection_stale", sourceKind: "boost" }));
+  });
+
+  it("OH 专用五万与 T3 周转生产目标分别进入 committed 保护", () => {
+    Game.rooms[ROOM] = createRoom(ROOM, { OH: 70000, XGHO2: 30000 }, {}, true);
+    mockFloors({ [ROOM]: {} });
+    Memory.cfg!.hub = { enabled: true, hubRoomName: ROOM, hubReservePerCompound: 20000,
+      hubOnlyReservePerCompound: 50000, targetCompounds: [RESOURCE_HYDROXIDE, RESOURCE_CATALYZED_GHODIUM_ALKALIDE] };
+    Memory.runtime!.hub = { updatedAt: TICK, distributedSynthesis: { dispatchAssignments: [], routeDecisions: [], allocationLedger: {} } };
+    commitCurrentHubProtection("fallback");
+    const ledger = collectLiveMarketSaleProtectionLedger(config({}), undefined, {
+      candidates: [{ roomName: ROOM, resource: RESOURCE_HYDROXIDE }, { roomName: ROOM, resource: RESOURCE_CATALYZED_GHODIUM_ALKALIDE }],
+    });
+    expect(ledger.entries[getMarketProtectionEntryKey(ROOM, RESOURCE_HYDROXIDE)].sourceContributions)
+      .toContainEqual(expect.objectContaining({ stableKey: `hub:target:${ROOM}:OH`, amount: 50000, bucket: "absoluteTarget" }));
+    expect(ledger.entries[getMarketProtectionEntryKey(ROOM, RESOURCE_CATALYZED_GHODIUM_ALKALIDE)].sourceContributions)
+      .toContainEqual(expect.objectContaining({ stableKey: `hub:target:${ROOM}:XGHO2`, amount: 20000, bucket: "absoluteTarget" }));
+  });
+
+  it.each([
+    ["H", "reductant", 100],
+    ["purifier", "X", 500],
+    ["battery", "energy", 600],
+    ["energy", "battery", 50],
+  ] as const)("HUB 的 %s 单批保护不递归进入压缩/解压循环", (product, component, amount) => {
+    Game.rooms[ROOM] = createRoom(ROOM, { [component]: 300000 }, { [component]: 1000 }, true);
+    mockedResolveRoomConfig.mockReturnValue({ energyFloor: 0, energyTarget: 0, energyExportStart: 0,
+      terminalEnergyReserve: 0, transferBatchSize: 100, mineralFloor: { [component]: 0 }, mineralExportStart: {} });
+    Memory.cfg!.factoryControl = { enabled: true, rooms: { [ROOM]: {
+      enabled: true, managedBy: "hubFactoryPlanner", targets: [{ resource: product, targetAmount: 500000 }],
+    } } };
+    Memory.runtime!.factoryControl = { updatedAt: TICK, rooms: { [ROOM]: { stage: "loading", activeTarget: product, lastTransitionAt: TICK } } };
+    const ledger = collectLiveMarketSaleProtectionLedger(config({ [component]: 0 }), undefined, {
+      candidates: [{ roomName: ROOM, resource: component }],
+    });
+    const entry = ledger.entries[getMarketProtectionEntryKey(ROOM, component)];
+    expect(entry.issues.some(issue => issue.sourceKind === "factoryComponents")).toBe(false);
+    expect(entry.consumptiveDemand).toBe(amount);
+  });
 
   it("keeps accepted cargo bound to its full producer ref after board deletion", () => {
     const displacedRoom = "W9N9";

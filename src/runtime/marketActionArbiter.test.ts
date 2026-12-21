@@ -1,8 +1,11 @@
 import {
   clearMarketActionArbiterForTest,
   executeMarketDeal,
+  executeTerminalAction,
+  executeTerminalSend,
   getMarketActionJournal,
 } from "@/runtime/marketActionArbiter";
+import { TREASURY_T1_RUN_ID } from "@/runtime/treasuryT1Facts";
 import {
   clearMarketSaleExposureReservationsForTest,
   getTerminalAmountOutsideMarketSaleExposure,
@@ -27,6 +30,7 @@ function installMarketMock(overrides: Partial<WritableMarketMock> = {}): Writabl
     cancelOrder: jest.fn(() => OK),
     ...overrides,
   };
+  Object.assign(market, { credits: 1_000_000, getOrderById: jest.fn(() => ({ price: 1 })) });
   (Game as unknown as { market: WritableMarketMock }).market = market;
   return market;
 }
@@ -71,7 +75,9 @@ function executeProductionBuy(
 describe("market action arbiter", () => {
   beforeEach(() => {
     Game.time = 100;
+    Memory.cfg = {};
     Memory.data = undefined;
+    Memory.runtime = undefined;
     clearMarketActionArbiterForTest();
     clearMarketSaleExposureReservationsForTest();
     for (const roomName of ["W1N1", "W2N2", "W8N8", "W9N9"]) {
@@ -80,6 +86,46 @@ describe("market action arbiter", () => {
         [RESOURCE_KEANIUM]: 100_000,
       });
     }
+  });
+
+  it("holds both bounded terminal scopes during an unresolved Treasury dispatch", () => {
+    const market = installMarketMock();
+    const sender = installTerminal("E5N59", {
+      [RESOURCE_HYDROGEN]: 100,
+      [RESOURCE_ENERGY]: 100,
+    });
+    sender.send = jest.fn(() => OK);
+    installTerminal("E4N58", { [RESOURCE_ENERGY]: 1_000 });
+    Memory.runtime = {
+      treasuryProductionT1Quota: { runId: TREASURY_T1_RUN_ID, status: "dispatching" },
+    } as unknown as Memory["runtime"];
+
+    const sourceAction = jest.fn(() => OK);
+    expect(executeTerminalAction("E3N59", "legacy-source", "terminal_send", sourceAction)).toBe(ERR_BUSY);
+    expect(sourceAction).not.toHaveBeenCalled();
+    expect(executeTerminalSend({
+      terminal: sender,
+      resourceType: RESOURCE_HYDROGEN,
+      amount: 100,
+      transactionCost: 10,
+      destinationRoomName: "E4N58",
+      actor: "legacy-other-source",
+    })).toBe(ERR_BUSY);
+    expect(sender.send).not.toHaveBeenCalled();
+    expect(executeProductionBuy("buy", 10, "E4N58", "legacy-target")).toBe(ERR_BUSY);
+    expect(market.deal).not.toHaveBeenCalled();
+
+    const outsideAction = jest.fn(() => OK);
+    expect(executeTerminalAction("E6N59", "unrelated", "terminal_send", outsideAction)).toBe(OK);
+    (Memory.runtime as unknown as { treasuryProductionT1Quota: { status: string } })
+      .treasuryProductionT1Quota.status = "drained";
+    // A damaged quota cannot prove handback merely by changing its status.
+    expect(executeTerminalAction("E3N59", "legacy-source", "terminal_send", sourceAction)).toBe(ERR_BUSY);
+    expect(sourceAction).not.toHaveBeenCalled();
+    // Separate pristine OFF fixture, rather than repairing an unknown quota.
+    Memory.runtime = {} as Memory["runtime"];
+    expect(executeTerminalAction("E3N59", "legacy-source", "terminal_send", sourceAction)).toBe(OK);
+    expect(sourceAction).toHaveBeenCalledTimes(1);
   });
 
   it("Direct gap 后生产购买不能消耗 transaction-energy exposure", () => {
@@ -186,5 +232,33 @@ describe("market action arbiter", () => {
         RESOURCE_ENERGY,
       ),
     ).toBe(0);
+  });
+});
+
+
+describe("跨模块采购信用额度", () => {
+  beforeEach(() => {
+    clearMarketActionArbiterForTest();
+    clearMarketSaleExposureReservationsForTest();
+    Memory.cfg = {}; Memory.data = undefined; Memory.runtime = undefined;
+    Game.time = 800;
+    installTerminal("W1N1", { energy: 100_000 });
+    installTerminal("W2N2", { energy: 100_000 });
+  });
+  it("同 tick 第二间房不能重复花掉第一笔已承诺的信用，下一 tick 重新计量", () => {
+    const market = installMarketMock();
+    Object.assign(market, { credits: 15_000 });
+    expect(executeProductionBuy("first", 4_000, "W1N1", "boostControl")).toBe(OK);
+    expect(executeProductionBuy("second", 4_000, "W2N2", "factoryControl")).toBe(ERR_NOT_ENOUGH_RESOURCES);
+    expect(market.deal).toHaveBeenCalledTimes(1);
+    Game.time++;
+    expect(executeProductionBuy("next", 4_000, "W2N2", "factoryControl")).toBe(OK);
+  });
+  it("明确失败会释放额度供另一间房使用", () => {
+    const market = installMarketMock({ deal: jest.fn(() => ERR_TIRED) });
+    Object.assign(market, { credits: 15_000 });
+    expect(executeProductionBuy("first", 4_000, "W1N1", "boostControl")).toBe(ERR_TIRED);
+    market.deal.mockReturnValue(OK);
+    expect(executeProductionBuy("second", 4_000, "W2N2", "factoryControl")).toBe(OK);
   });
 });

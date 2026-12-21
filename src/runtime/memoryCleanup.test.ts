@@ -1,3 +1,6 @@
+import { registerTaskMemoryOwners } from "@/runtime/registerTaskMemoryOwners";
+import { cadenceOffset, isDue } from "@/runtime/cadence";
+const cadenceTick = (tick: number): number => tick + cadenceOffset("memory.cleanup", 17);
 import { runMemoryCleanup } from "@/runtime/memoryCleanup";
 import {
   clearPickupReservationStoreForTest,
@@ -117,9 +120,9 @@ function snapshotManagedGcState(): {
 
 describe("runMemoryCleanup", () => {
   beforeEach(() => {
-    resetRuntimeServices();
+    resetRuntimeServices(); registerTaskMemoryOwners();
     clearPickupReservationStoreForTest();
-    Game.time = 17;
+    Game.time = cadenceTick(17);
     Game.rooms = { W1N1: createOwnedRoom("W1N1") };
     Game.creeps = {};
     Game.spawns = {};
@@ -133,8 +136,26 @@ describe("runMemoryCleanup", () => {
     Memory.data = undefined;
   });
 
+  it("损坏的死亡 creep 条目不阻断后续清理", () => {
+    Object.assign(Memory.creeps, { damaged: null, expired: { role: "worker" } });
+    runMemoryCleanup();
+    expect(Memory.creeps).toEqual({});
+  });
+
+  it("清理旧 moduleCpu 和非自有房防御投影，保留当前 CPU 健康与自有房快照", () => {
+    Memory.analytics = { moduleCpu: { old: true }, cpuMonitor: { health: { lastCompletedAt: 16 } } } as unknown as ScreepsMemoryAnalytics;
+    const owned = { updatedAt: 16, structureHits: {} } as unknown as NonNullable<RoomMemory["coreDefenseSnapshot"]>;
+    Memory.rooms = { W1N1: { coreDefenseSnapshot: owned }, W9N9: { coreDefenseSnapshot: owned }, W8N8: { coreDefenseSnapshot: owned, workerConstructionTier: 1 } } as Memory["rooms"];
+    runMemoryCleanup();
+    expect(Memory.analytics).not.toHaveProperty("moduleCpu");
+    expect(Memory.analytics.cpuMonitor?.health?.lastCompletedAt).toBe(16);
+    expect(Memory.rooms.W1N1.coreDefenseSnapshot).toBe(owned);
+    expect(Memory.rooms.W9N9).toBeUndefined();
+    expect(Memory.rooms.W8N8).toBeUndefined();
+  });
+
   it("does not prune link-network cache outside the 17-tick cadence", () => {
-    Game.time = 18;
+    Game.time = cadenceTick(18);
     Memory.runtime = {
       linkNetwork: {
         W1N1: { updatedAt: 10, senderIds: ["owned-sender"], receiverIds: ["owned-receiver"] },
@@ -151,10 +172,11 @@ describe("runMemoryCleanup", () => {
   });
 
   it("expires terminal War owners by completedAt with legacy statusSince fallback", () => {
-    Game.time = 221;
+    Game.time = cadenceTick(221);
     const configName = "W1N1:war:W2N2:meleeAttacker:0";
     const survivor = {
       name: "war-survivor",
+      room: Game.rooms.W1N1,
       memory: {
         role: "meleeAttacker",
         roleArgs: ["W2N2", "", "", "", ""],
@@ -329,6 +351,58 @@ describe("runMemoryCleanup", () => {
     expect(spawn.memory.spawnList).toEqual(queue);
   });
 
+  it("keeps exact primary and reinforcement boost owners across cleanup cadences, then collects released generations", () => {
+    const primary = "pb-live:primary:g2";
+    const reinforcement = "pb-live:reinforcement:g3";
+    const retired = "pb-live:reinforcement:g1";
+    const owners = [primary, reinforcement, retired, "pb-ghost"];
+    Memory.data = {
+      powerBankHarvest: {
+        "pb-live": {
+          id: "pb-live", sourceRoom: "W1N1", status: "attacking",
+          primaryBoostOwnerId: primary,
+          reinforcement: { stage: "boosting", boostOwnerId: reinforcement },
+        },
+      },
+    } as unknown as Memory["data"];
+    Memory.runtime = {
+      powerBankBoost: Object.fromEntries(owners.map((taskId) => [taskId, {
+        taskId, sourceRoomName: "W1N1", labs: {},
+      }])),
+      synthesisControl: {
+        rooms: { W1N1: { stage: "idle", boostPause: {
+          reason: "powerBankBoost", taskId: retired, taskIds: owners,
+          createdTick: 1, pausedPlan: null, pausedStage: "synthesizing",
+        } } },
+        bindings: {},
+      },
+    } as unknown as Memory["runtime"];
+
+    for (const tick of [17, 34]) {
+      Game.time = cadenceTick(tick);
+      resetRuntimeServices();
+      runMemoryCleanup();
+      expect(Object.keys(Memory.runtime!.powerBankBoost!)).toEqual([primary, reinforcement]);
+      expect(Memory.runtime!.synthesisControl!.rooms.W1N1.boostPause).toMatchObject({
+        taskId: primary, taskIds: [primary, reinforcement], createdTick: 1,
+      });
+    }
+
+    delete Memory.data!.powerBankHarvest!["pb-live"].reinforcement;
+    Game.time = cadenceTick(51);
+    resetRuntimeServices();
+    runMemoryCleanup();
+    expect(Object.keys(Memory.runtime!.powerBankBoost!)).toEqual([primary]);
+    expect(Memory.runtime!.synthesisControl!.rooms.W1N1.boostPause!.taskIds).toEqual([primary]);
+
+    delete Memory.data!.powerBankHarvest!["pb-live"];
+    Game.time = cadenceTick(68);
+    resetRuntimeServices();
+    runMemoryCleanup();
+    expect(Memory.runtime!.powerBankBoost).toBeUndefined();
+    expect(Memory.runtime!.synthesisControl!.rooms.W1N1.boostPause).toBeUndefined();
+  });
+
   it("collects expired reservations, stale recovery entries, and orphaned power-bank boost state", () => {
     reserveProductionResource("W1N1", "energy" as ResourceConstant, 500, "expiredCarrier");
     Memory.runtime!.resourceReservations!["W1N1:energy:expiredCarrier"].expiresAt = Game.time - 1;
@@ -424,4 +498,22 @@ describe("runMemoryCleanup", () => {
     runMemoryCleanup();
     expect(snapshotManagedGcState()).toEqual(converged);
   });
+});
+
+
+it("布局 TTL 只淘汰失去所有权且过期的房间", () => {
+  resetRuntimeServices();
+  Game.time = cadenceTick(51000);
+  Game.rooms = { W1N1: createOwnedRoom("W1N1") };
+  Game.spawns = {};
+  Memory.cfg = {};
+  Memory.data = { roomPlanner: {
+    W1N1: { savedAt: 0, layout: {} },
+    W2N2: { savedAt: Game.time, layout: {} },
+    W3N3: { savedAt: 0, layout: {} },
+  } } as any;
+  registerTaskMemoryOwners(); runMemoryCleanup();
+  expect(Memory.data!.roomPlanner!.W1N1).toBeDefined();
+  expect(Memory.data!.roomPlanner!.W2N2).toBeDefined();
+  expect(Memory.data!.roomPlanner!.W3N3).toBeUndefined();
 });

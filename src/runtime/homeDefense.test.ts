@@ -1,12 +1,17 @@
+import { getSafeZone } from "@/runtime/safeZone";
+import { resetRuntimeIsolationForTest } from "@/runtime/runtimeIsolation";
 jest.mock("@/runtime/safeZone", () => ({
   getSafeZone: jest.fn(() => new Set(["safe"])),
 }));
 
 jest.mock("@/runtime/boostControl", () => ({
   clearBoostLabTasks: jest.fn(),
+  syncBoostLabTask: jest.fn(),
+  buyBoostIfNeeded: jest.fn(),
+  shouldBoostDefender: jest.fn(() => true),
 }));
 
-import { runHomeDefense } from "@/runtime/homeDefense";
+import { runHomeDefense, runHomeDefenseSupply } from "@/runtime/homeDefense";
 import { getRoomDefenseCoordination } from "@/runtime/defenseCoordination";
 
 type RuntimeGlobal = typeof global & {
@@ -123,8 +128,40 @@ function createSpawn(room: Room, queue: string[] = []): StructureSpawn {
 describe("runHomeDefense", () => {
   beforeEach(() => {
     resetRuntimeServices();
+    resetRuntimeIsolationForTest();
     jest.clearAllMocks();
     Game.time += 1;
+  });
+
+  it("缩小 defender 上限后按配置前缀清理高序号，活体保留配置但不再补孵", () => {
+    const room = createRoom("W2N2"); const spawn = createSpawn(room);
+    const dead = `${room.name}:homeDefense:defender:4`, live = `${room.name}:homeDefense:defender:3`;
+    Game.rooms = { [room.name]: room }; Game.spawns = { [spawn.name]: spawn };
+    Game.creeps = { defender: { name: "defender", room, memory: { configName: live }, store: {} } as Creep };
+    Memory.cfg = { homeDefense: { maxDefenders: 2 } };
+    Memory.data = { creepConfigs: {
+      [dead]: { role: "homeDefender", args: [room.name, "4"], roomName: room.name },
+      [live]: { role: "homeDefender", args: [room.name, "3"], roomName: room.name },
+    } };
+    spawn.memory.spawnList = [dead, live];
+    runHomeDefense();
+    expect(spawn.memory.spawnList).toEqual([]);
+    expect(Memory.data!.creepConfigs![dead]).toBeUndefined();
+    expect(Memory.data!.creepConfigs![live]).toMatchObject({ role: "homeDefender" });
+    expect(Memory.data!.creepConfigs![live].roomName).toBeUndefined();
+  });
+
+  it("首房防御异常后其余房间继续创建防御配置", () => {
+    const bad = createRoom("W1N1"), good = createRoom("W2N2", { hostiles: [createHostile("W2N2", 20, 20)] });
+    Game.rooms = { W1N1: bad, W2N2: good };
+    const spawn = createSpawn(good); Game.spawns = { [spawn.name]: spawn };
+    (getSafeZone as jest.Mock).mockImplementationOnce(() => { throw new Error("safe-zone fault"); });
+    const log = jest.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      runHomeDefense();
+      expect(spawn.memory.spawnList?.some(name => name.includes(good.name))).toBe(true);
+      expect(log).toHaveBeenCalledTimes(1);
+    } finally { log.mockRestore(); }
   });
 
   it("assigns primary and secondary roles when one front needs multiple defenders", () => {
@@ -204,4 +241,18 @@ describe("runHomeDefense", () => {
       expect(spawnB.memory.spawnList).toContain(`${roomName}:carrier:0`);
     });
   });
+});
+
+
+it("确需强化的防御任务连接 boost 补给与购买入口", () => {
+  resetRuntimeServices(); Game.time += 1;
+  const room = createRoom("W6N6", { hostiles: [createHostile("W6N6", 20, 20)] });
+  Game.rooms = { W6N6: room }; const spawn = createSpawn(room); Game.spawns = { Spawn: spawn };
+  Memory.cfg = { homeDefense: { rooms: { W6N6: { boostLabId: "boost-lab" } } } };
+  runHomeDefense();
+  const { syncBoostLabTask, buyBoostIfNeeded } = jest.requireMock("@/runtime/boostControl");
+  expect(buyBoostIfNeeded).not.toHaveBeenCalled();
+  runHomeDefenseSupply();
+  expect(syncBoostLabTask).toHaveBeenCalledWith(room);
+  expect(buyBoostIfNeeded).toHaveBeenCalledWith(room);
 });

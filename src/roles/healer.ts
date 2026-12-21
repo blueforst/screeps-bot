@@ -1,15 +1,22 @@
+import { isExitTile } from "@/movement/common";
+import { runWarMarch } from "./warMarch";
+import { getMoveIntentReceipt } from "@/movement/traffic";
+import { issueMove } from "@/movement/traffic";
+import { getRefillableHostileTowers } from "@/runtime/combatTowerThreat";
+import { warPartner } from "@/roles/warPartner";
 import { clearMovementState, moveToTarget, moveToTargetRoom } from "@/roles/shared";
-import { prepareCombatBoost } from "@/roles/combatBoosts";
+import { prepareWarCombatBoost } from "@/runtime/war/boostPreparation";
+import { activeDrainTactic, runTowerDrainPair } from "@/roles/towerDrainPair";
 import {
+  followMovingWarAttacker,
   isWarCounterstrikeCoordinationValid,
   shouldWarHealerHoldForCounterstrike,
 } from "@/roles/meleeAttacker";
-import { getCreepMovementState } from "@/movement/creepState";
 import { moveOffExit } from "@/movement/traffic";
 import { measureCreepDecision, measureCreepIntent } from "@/runtime/cpuPhaseProfiler";
 import type { RoleFactory } from "@/types/system";
 
-const TRAVEL_OPTIONS = { plainCost: 2, swampCost: 8 } as const;
+const TRAVEL_OPTIONS = { plainCost: 2, swampCost: 8, routePurpose: "combat" } as const;
 const TARGET_ROOM_MOVE_OPTIONS = {
   plainCost: 2,
   swampCost: 8,
@@ -19,20 +26,7 @@ const TARGET_ROOM_MOVE_OPTIONS = {
   ignoreCreeps: false,
 } as const;
 
-function findPairedWarAttacker(creep: Creep): Creep | null {
-  const attackerConfigName = creep.memory._warPartnerConfigName;
-  if (!attackerConfigName) return null;
-
-  for (const name of Object.keys(Game.creeps)) {
-    const candidate = Game.creeps[name];
-    if (candidate === creep) continue;
-    if (candidate.memory.role !== "meleeAttacker") continue;
-    if (candidate.memory.configName !== attackerConfigName) continue;
-    return candidate;
-  }
-
-  return null;
-}
+function findPairedWarAttacker(creep: Creep): Creep | null { return warPartner(creep, "meleeAttacker") ?? null; }
 
 function expectsWarAttacker(creep: Creep): boolean {
   return creep.memory._warDetached !== true
@@ -46,62 +40,6 @@ function synchronizeWarPartnerConfigName(creep: Creep, partnerConfigName?: strin
     return;
   }
   delete creep.memory._warPartnerConfigName;
-}
-
-function isOnExitDirection(pos: RoomPosition, direction: DirectionConstant): boolean {
-  if (direction === TOP) return pos.y <= 0;
-  if (direction === RIGHT) return pos.x >= 49;
-  if (direction === BOTTOM) return pos.y >= 49;
-  if (direction === LEFT) return pos.x <= 0;
-  return false;
-}
-
-function isOnRoomExit(pos: RoomPosition): boolean {
-  return pos.x <= 0 || pos.x >= 49 || pos.y <= 0 || pos.y >= 49;
-}
-
-function moveOffExitIntoRoom(creep: Creep): boolean {
-  if (!isOnRoomExit(creep.pos)) return false;
-  moveOffExit(creep);
-  return true;
-}
-
-function moveToPartnerRoom(creep: Creep, roomName: string): void {
-  const exitDirection = creep.room.findExitTo?.(roomName);
-  if (
-    typeof exitDirection === "number" &&
-    exitDirection >= TOP &&
-    exitDirection <= LEFT &&
-    isOnExitDirection(creep.pos, exitDirection as DirectionConstant)
-  ) {
-    measureCreepIntent(() => creep.move(exitDirection as DirectionConstant));
-    return;
-  }
-
-  moveToTargetRoom(creep, roomName, undefined, TRAVEL_OPTIONS);
-}
-
-function isPoisedToCrossInto(creep: Creep, targetRoom: string): boolean {
-  if (creep.room.name === targetRoom) return false;
-
-  const exitDirection = creep.room.findExitTo?.(targetRoom);
-  if (typeof exitDirection !== "number" || exitDirection < TOP || exitDirection > LEFT) return false;
-
-  return isOnExitDirection(creep.pos, exitDirection as DirectionConstant);
-}
-
-function getValidExitDirection(room: Room, targetRoom: string): DirectionConstant | null {
-  const exitDirection = room.findExitTo?.(targetRoom);
-  if (typeof exitDirection !== "number" || exitDirection < TOP || exitDirection > LEFT) return null;
-
-  return exitDirection as DirectionConstant;
-}
-
-function shouldHoldForAttackerAtExit(creep: Creep, attacker: Creep, targetRoom: string): boolean {
-  const exitDirection = getValidExitDirection(creep.room, targetRoom);
-  if (!exitDirection) return false;
-
-  return isOnExitDirection(creep.pos, exitDirection) && !isOnExitDirection(attacker.pos, exitDirection);
 }
 
 function healAttacker(creep: Creep, attacker: Creep): void {
@@ -150,56 +88,33 @@ function coordinateCounterstrike(creep: Creep, attacker: Creep): boolean {
   const direction = creep.pos.getDirectionTo(attacker.pos);
   if (!direction) return false;
   clearMovementState(creep);
-  measureCreepIntent(() => creep.move(direction));
+  issueMove(creep, direction);
   return true;
 }
 
-function followMovingWarAttacker(creep: Creep, attacker: Creep): void {
-  if (attacker.memory._warMoveIntentAt !== Game.time) return;
-  if (getCreepMovementState(creep.name)?.movementPushedAt === Game.time) return;
-  const direction = creep.pos.getDirectionTo(attacker.pos);
-  if (!direction) return;
-  clearMovementState(creep);
-  measureCreepIntent(() => creep.move(direction));
-}
-
-function moveWithWarAttackerFormation(creep: Creep, targetRoom: string, encodedRouteRooms?: string): boolean {
+function moveWithWarAttackerFormation(creep: Creep, targetRoom: string, encodedRouteRooms?: string, towerDrain = false): boolean {
   if (!expectsWarAttacker(creep)) return false;
 
   const attacker = findPairedWarAttacker(creep);
   if (!attacker) return true;
 
-  healAttacker(creep, attacker);
-  if (coordinateCounterstrike(creep, attacker)) return true;
-  if (shouldWarHealerHoldForCounterstrike(attacker, creep, targetRoom)) return true;
+  // T3 战术门已按绝对缺血量选择治疗对象，避免后续按血量比例覆盖同 tick 意图。
+  if (!towerDrain || !creep.memory._warTowerDrain?.strictT3) healAttacker(creep, attacker);
+  if (runWarMarch(attacker, creep, targetRoom, encodedRouteRooms)) return true;
+  if (!towerDrain && coordinateCounterstrike(creep, attacker)) return true;
+  if (!towerDrain && shouldWarHealerHoldForCounterstrike(attacker, creep, targetRoom)) return true;
 
-  if (creep.room.name === targetRoom && attacker.room.name !== targetRoom) {
-    if (isPoisedToCrossInto(attacker, targetRoom)) {
-      moveOffExitIntoRoom(creep);
-      return true;
-    }
-    moveToPartnerRoom(creep, attacker.room.name);
-    return true;
-  }
-
-  if (creep.room.name === targetRoom && attacker.room.name === targetRoom && isOnRoomExit(creep.pos)) {
-    moveOffExit(creep);
-    return true;
-  }
-
-  if (attacker.room.name !== creep.room.name) {
-    moveToPartnerRoom(creep, attacker.room.name);
+  if (creep.room.name === targetRoom && attacker.room.name === targetRoom && isExitTile(creep.pos)) {
+    if (towerDrain) followMovingWarAttacker(creep, attacker);
+    else moveOffExit(creep, false, (_direction, pos) => {
+      const next = getMoveIntentReceipt(attacker)?.to ?? attacker.pos;
+      return pos.roomName === next.roomName && Math.max(Math.abs(pos.x - next.x), Math.abs(pos.y - next.y)) <= 1;
+    });
     return true;
   }
 
   if (!creep.pos.isNearTo(attacker.pos)) {
-    moveToTarget(creep, attacker, 1, TARGET_ROOM_MOVE_OPTIONS);
-    return true;
-  }
-
-  if (creep.room.name !== targetRoom) {
-    if (shouldHoldForAttackerAtExit(creep, attacker, targetRoom)) return true;
-    moveToTargetRoom(creep, targetRoom, encodedRouteRooms, TRAVEL_OPTIONS);
+    moveToTarget(creep, attacker, 1, { ...TARGET_ROOM_MOVE_OPTIONS, reusePath: !towerDrain && getRefillableHostileTowers(creep.room).length === 0 ? 3 : 0 });
     return true;
   }
 
@@ -243,14 +158,17 @@ export const healerRole: RoleFactory = (
   boostTaskId?: string,
   encodedBoostCompounds?: string,
   partnerConfigName?: string,
+  configuredTactic?: string,
 ) => ({
   prepare: (creep): boolean => {
     synchronizeWarPartnerConfigName(creep, partnerConfigName);
-    return prepareCombatBoost(creep, boostTaskId, encodedBoostCompounds);
+    return prepareWarCombatBoost(creep, boostTaskId, encodedBoostCompounds);
   },
   source: (creep): boolean => {
     synchronizeWarPartnerConfigName(creep, partnerConfigName);
-    if (targetRoom && moveWithWarAttackerFormation(creep, targetRoom, encodedRouteRooms)) return false;
+    const tactic = activeDrainTactic(creep, configuredTactic);
+    if ((tactic === "towerDrainDuo" || tactic === "t3TowerDrainDuo") && targetRoom && runTowerDrainPair(creep, targetRoom, partnerConfigName ?? "", tactic === "t3TowerDrainDuo")) return false;
+    if (targetRoom && moveWithWarAttackerFormation(creep, targetRoom, encodedRouteRooms, (tactic === "towerDrainDuo" || tactic === "t3TowerDrainDuo"))) return false;
 
     if (targetRoom && creep.room.name !== targetRoom) {
       moveToTargetRoom(creep, targetRoom, encodedRouteRooms, TRAVEL_OPTIONS);
@@ -261,7 +179,9 @@ export const healerRole: RoleFactory = (
   },
   target: (creep): boolean => {
     synchronizeWarPartnerConfigName(creep, partnerConfigName);
-    if (targetRoom && moveWithWarAttackerFormation(creep, targetRoom, encodedRouteRooms)) return false;
+    const tactic = activeDrainTactic(creep, configuredTactic);
+    if ((tactic === "towerDrainDuo" || tactic === "t3TowerDrainDuo") && targetRoom && runTowerDrainPair(creep, targetRoom, partnerConfigName ?? "", tactic === "t3TowerDrainDuo")) return false;
+    if (targetRoom && moveWithWarAttackerFormation(creep, targetRoom, encodedRouteRooms, (tactic === "towerDrainDuo" || tactic === "t3TowerDrainDuo"))) return false;
 
     if (targetRoom && creep.room.name !== targetRoom) {
       moveToTargetRoom(creep, targetRoom, encodedRouteRooms, TRAVEL_OPTIONS);
@@ -269,11 +189,18 @@ export const healerRole: RoleFactory = (
     }
 
     const escortTarget = measureCreepDecision(() => getEscortTarget(creep, targetRoom));
+    const selfDamage = creep.hitsMax - creep.hits;
+    const allyDamage = escortTarget ? escortTarget.hitsMax - escortTarget.hits : 0;
+    let healed = false;
+    if (selfDamage > 0 && selfDamage >= allyDamage) {
+      healed = measureCreepIntent(() => creep.heal(creep)) === OK;
+    }
     if (escortTarget) {
-      if (escortTarget.hits < escortTarget.hitsMax) {
+      if (!healed && escortTarget.hits < escortTarget.hitsMax) {
         const healCode = measureCreepIntent(() => creep.heal(escortTarget));
+        healed = healCode === OK;
         if (healCode === ERR_NOT_IN_RANGE) {
-          measureCreepIntent(() => creep.rangedHeal(escortTarget));
+          healed = measureCreepIntent(() => creep.rangedHeal(escortTarget)) === OK;
           moveToTarget(creep, escortTarget, 1, { plainCost: 2, swampCost: 8, reusePath: 3, maxRooms: 1 });
         }
       } else if (!creep.pos.isNearTo(escortTarget)) {
@@ -281,7 +208,7 @@ export const healerRole: RoleFactory = (
       }
     }
 
-    if (creep.hits < creep.hitsMax) {
+    if (!healed && creep.hits < creep.hitsMax) {
       measureCreepIntent(() => creep.heal(creep));
     }
 

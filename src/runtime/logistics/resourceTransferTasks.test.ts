@@ -15,6 +15,7 @@ import {
   peekLogisticsControlStore,
   readLogisticsControlStoreExact,
   replaceLatestLogisticsDemandsForProducer,
+  invalidateLogisticsProducerSnapshot,
   replaceLogisticsRoomFacts,
   resetLogisticsControlCodecDiagnosticsForTest,
   resolveLogisticsControlConfig,
@@ -85,6 +86,13 @@ describe("resource transfer task health v2", () => {
     Memory.cfg = undefined;
     Memory.data = undefined;
     Memory.runtime = undefined;
+  });
+
+  it("健康同资源反向调拨阻止自动对冲，手动操作不受此策略阻挡", () => {
+    const create = resourceTransferTaskModule.createAutomaticResourceTransferTask;
+    expect(create("W1N1", "W2N2", RESOURCE_HYDROGEN, 1000, "capacity:relief:test")).toMatchObject({ ok: true });
+    expect(create("W2N2", "W1N1", RESOURCE_HYDROGEN, 1000, "hub:reclaim:test")).toBe("ERR_REVERSE_TRANSFER_ACTIVE");
+    expect(createResourceTransferTask("W2N2", "W1N1", RESOURCE_HYDROGEN, 1000, "operator")).toMatchObject({ ok: true });
   });
 
   it("creates console-compatible manual tasks that retain demand coverage and normalizes receiver grace", () => {
@@ -1110,4 +1118,37 @@ describe("resource transfer task health v2", () => {
       reason: "malformed_store",
     }));
   });
+});
+
+
+it("withdraws incomplete planning evidence while preserving accepted transfers and monotonic generations", () => {
+  Game.time = 9000;
+  const producer = "synthesisControl:room";
+  const result = replaceLatestLogisticsDemandsForProducer(producer, [{
+    demandKey: "H:W2N2", targetRoomName: "W2N2", origin: "synthesis_room", resource: RESOURCE_HYDROGEN,
+    desiredAmount: 100, priorityClass: "production", ttl: 100, active: true,
+  }]);
+  expect(result.ok).toBe(true);
+  const before = peekLogisticsControlStore();
+  expect(before.ok).toBe(true);
+  if (!before.ok) return;
+  const transfer = createResourceTransferTask("W1N1", "W2N2", RESOURCE_HYDROGEN, 100, "accepted-sibling");
+  if (typeof transfer === "string") throw new Error(transfer);
+  const acceptedBefore = JSON.stringify(transfer.task);
+  const cursor = before.store.cursor;
+  const previousGeneration = result.ok ? result.entries[0].generation : 0;
+  expect(invalidateLogisticsProducerSnapshot(producer)).toBe(true);
+  const after = peekLogisticsControlStore();
+  expect(after.ok).toBe(true);
+  if (!after.ok) return;
+  expect(Object.values(after.store.producerSnapshots).some(s => s.producer === producer)).toBe(false);
+  expect(Object.values(after.store.latestIntents).some(i => i.producer === producer)).toBe(false);
+  expect(JSON.stringify(transfer.task)).toBe(acceptedBefore);
+  expect(after.store.cursor).toBe(cursor);
+  const restored = replaceLatestLogisticsDemandsForProducer(producer, [{
+    demandKey: "H:W2N2", targetRoomName: "W2N2", origin: "synthesis_room", resource: RESOURCE_HYDROGEN,
+    desiredAmount: 100, priorityClass: "production", ttl: 100, active: true,
+  }]);
+  expect(restored.ok).toBe(true);
+  if (restored.ok) expect(restored.entries[0].generation).toBeGreaterThan(previousGeneration);
 });

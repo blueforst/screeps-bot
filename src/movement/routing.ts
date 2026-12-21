@@ -1,39 +1,36 @@
-import { measureCreepIntent, measureCreepPathing } from "@/runtime/cpuPhaseProfiler";
+import { readMatrixLayer, clearMatrixLayer } from "@/movement/matrixCache";
+import { applyControllerZoneLayer, applySourceContainerLayer } from "@/movement/matrixLayers";
+import { searchRoomExitPath } from "@/movement/exitPath";
+import { resolveTerrainCosts } from "@/movement/terrainCosts";
+import { measureCreepPathing } from "@/runtime/cpuPhaseProfiler";
 import { ensureCreepMovementState } from "@/movement/creepState";
 import { getTickContextService } from "@/runtime/runtimeServices";
-import { getPosKey, isExitTile, isWalkableConstructionSite, isWalkableStructure, parseEncodedRouteRooms } from "@/movement/common";
+import { getRoomTopologyRevision } from "@/movement/roomTopologyRevision";
+import { getPosKey, isExitTile, parseEncodedRouteRooms } from "@/movement/common";
 import { recordMovementMetric } from "@/movement/metrics";
-import { moveToTarget } from "@/movement/pathing";
-import { moveOffExit, moveToAdjacentPosition } from "@/movement/traffic";
-import { getSourceContainerPositionsForRoom } from "@/runtime/roomPlannerConstruction";
+import { clearRoomBaseCostMatrixCacheForTest, getRoomStaticMatrix, moveToTarget, resolveMovementPolicy } from "@/movement/pathing";
+import { getMoveIntentDestination, issueMove, moveOffExit } from "@/movement/traffic";
 import type {
-  CachedTravelPath,
   DynamicRouteCacheEntry,
-  MultiRoomTravelSegment,
   MoveToRoomOptions,
   MoveToTargetOptions,
-  StoredRoomPosition,
   TravelState,
 } from "@/movement/types";
 
 const DYNAMIC_ROUTE_CACHE_TTL = 25;
 const DYNAMIC_ROUTE_CACHE_MAX = 200;
-const MULTI_ROOM_TRAVEL_MAX_OPS = 10000;
-const MULTI_ROOM_SEGMENT_MIN_REUSE_TTL = 20;
-const MULTI_ROOM_SEGMENT_MAX_REUSE_TTL = 50;
-const MULTI_ROOM_SEGMENT_HARD_TTL = 150;
-const MULTI_ROOM_SEGMENT_MAX_STEPS = 100;
 const dynamicNextRoomCache: Record<string, DynamicRouteCacheEntry> = {};
 let liveRoomSafetyCacheTick = -1;
 let liveRoomSafetyCache: Record<string, boolean> = {};
-// 跨房旅行矩阵的静态部分（structures/sites/source containers/controller
-// 区域）按 tick 记忆化：同 tick 内房间布局不变，PathFinder 可能修改
-// roomCallback 返回的矩阵，因此每次返回 clone 再叠加 creep 位。
+// 跨房旅行矩阵的静态部分（共用静态障碍层 + source containers/controller
+// 区域回避）按拓扑指纹跨 tick 复用：指纹（RCL/结构/工地折叠/Deposit 折叠/
+// savedAt/远采容器）不变即命中；指纹变化或 TTL 到期重建。矩阵只含静态信息，
+// PathFinder 可能修改 roomCallback 返回的矩阵，因此每次返回 clone 再叠加
+// ignoreCreeps=false 时的 creep/PowerCreep 动态障碍。
 const TRAVEL_MATRIX_CACHE_MAX = 64;
-const travelMatrixCache = new Map<
-  string,
-  { tick: number; matrix: CostMatrix }
->();
+const TRAVEL_MATRIX_CACHE_TTL = 100;
+// 仅供测试观测缓存重建次数，生产路径不读取。
+let travelMatrixBuildCount = 0;
 
 export function clearRoutingCachesForTest(): void {
   for (const key of Object.keys(dynamicNextRoomCache)) {
@@ -41,7 +38,13 @@ export function clearRoutingCachesForTest(): void {
   }
   liveRoomSafetyCacheTick = -1;
   liveRoomSafetyCache = {};
-  travelMatrixCache.clear();
+  clearMatrixLayer("travel");
+  travelMatrixBuildCount = 0;
+  clearRoomBaseCostMatrixCacheForTest();
+}
+
+export function getTravelMatrixBuildCountForTest(): number {
+  return travelMatrixBuildCount;
 }
 
 export function getCurrentColonizationRoute(targetRoom: string, fallbackEncodedRoute?: string): string | undefined {
@@ -74,6 +77,20 @@ export function getCurrentScoutRoute(targetRoom: string, fallbackEncodedRoute?: 
   return routeRooms.join("|");
 }
 
+/** 行军协调器与单体执行器共享房间选择；有效的有序路线不重复调用原生findRoute。 */
+export function getNextTravelRoom(currentRoom: string, targetRoom: string, encodedRouteRooms?: string, avoidRooms?: string[], routePurpose: "normal" | "combat" = "normal"): string | null {
+  if (currentRoom === targetRoom) return currentRoom;
+  const routeRooms = parseEncodedRouteRooms(encodedRouteRooms);
+  const dangerousRooms = getDangerousRoomsForTarget(targetRoom, avoidRooms, routePurpose === "combat");
+  if (routeRooms.length > 0) {
+    const next = findOrderedRouteNextRoom(currentRoom, targetRoom, routeRooms, dangerousRooms)
+      ?? findStrictRouteNextRoom(currentRoom, targetRoom, routeRooms, dangerousRooms)
+      ?? findAdjacentAllowedRoom(currentRoom, targetRoom, routeRooms, dangerousRooms);
+    if (next) return next;
+  }
+  return findDynamicNextRoom(currentRoom, targetRoom, getForwardPreferredRooms(currentRoom, routeRooms, targetRoom), dangerousRooms, routePurpose === "combat");
+}
+
 export function moveToTargetRoom(
   creep: Creep,
   targetRoom: string,
@@ -85,59 +102,67 @@ export function moveToTargetRoom(
 
   if (creep.room.name === targetRoom) {
     delete movementState.travelState;
+    delete movementState.movePathState;
     return OK;
   }
 
   const routeRooms = parseEncodedRouteRooms(encodedRouteRooms);
-  const dangerousRooms = getDangerousRoomsForTarget(targetRoom, options.avoidRooms);
+  const dangerousRooms = getDangerousRoomsForTarget(targetRoom, options.avoidRooms, options.routePurpose === "combat");
   const hasFixedRoute = routeRooms.length > 0;
+  if (movementState.travelState?.targetRoom !== targetRoom) delete movementState.movePathState;
   const travelState = getTravelState(creep, targetRoom);
-  if (travelState.multiRoomSegment && travelState.multiRoomSegment.currentRoom !== creep.room.name) {
-    invalidateMultiRoomSegment(travelState, creep.room.name);
-  }
+  delete travelState.lastFailure;
+  // 旧 heap 字段只做一次兼容清理，不再保留废弃多房段执行器或搜索退避。
+  const legacy = travelState as TravelState & Record<string, unknown>;
+  for (const key of ["multiRoomSegment", "fullSearchBackoffUntil", "fullSearchBackoffLevel", "fullSearchSignature", "cachedPathCursor", "cachedPathKey"]) delete legacy[key];
   movementState.pathingRequestedAt = Game.time;
   const currentPosKey = getPosKey(creep.pos);
   const currentOnExit = isExitTile(creep.pos);
   const repeatedExitTransition = travelState.lastWasExit && currentOnExit && travelState.lastPosKey !== currentPosKey;
-  if ((travelState.lastPosKey === currentPosKey || repeatedExitTransition) && creep.fatigue === 0) {
-    travelState.stuckTicks += 1;
-  } else {
-    travelState.stuckTicks = 0;
+  if (travelState.observedAt !== Game.time) {
+    if ((travelState.lastPosKey === currentPosKey || repeatedExitTransition) && creep.fatigue === 0 && movementState.stepPolicyWaitAt !== Game.time - 1) {
+      travelState.stuckTicks += 1;
+    } else {
+      // 位置恢复移动（或疲劳恢复）：stuck 与完整搜索退避一并清零。
+      if (travelState.stuckTicks !== 0) {
+        travelState.stuckTicks = 0;
+      }
+    }
+    travelState.lastPosKey = currentPosKey;
+    travelState.lastWasExit = currentOnExit;
+    travelState.observedAt = Game.time;
   }
-  travelState.lastPosKey = currentPosKey;
-  travelState.lastWasExit = currentOnExit;
 
   let nextRoom: string;
   if (hasFixedRoute) {
     const forwardPreferredRooms = getForwardPreferredRooms(creep.room.name, routeRooms, targetRoom);
     const orderedNextRoom = findOrderedRouteNextRoom(creep.room.name, targetRoom, routeRooms, dangerousRooms);
-    const strictNextRoom = findStrictRouteNextRoom(creep.room.name, targetRoom, routeRooms, dangerousRooms);
     nextRoom =
       orderedNextRoom ??
-      strictNextRoom ??
+      findStrictRouteNextRoom(creep.room.name, targetRoom, routeRooms, dangerousRooms) ??
       findAdjacentAllowedRoom(creep.room.name, targetRoom, routeRooms, dangerousRooms) ??
       creep.room.name;
     if (nextRoom === creep.room.name) {
       recordMovementMetric("travelFallbacks", creep.room.name);
-      const recoveredNextRoom = findDynamicNextRoom(creep.room.name, targetRoom, forwardPreferredRooms, dangerousRooms);
+      const recoveredNextRoom = findDynamicNextRoom(creep.room.name, targetRoom, forwardPreferredRooms, dangerousRooms, options.routePurpose === "combat", options.allowSourceKeeperRooms, options.routeRoomCost, options.routePolicyKey, travelState.rejectedTransitions);
       nextRoom = recoveredNextRoom ?? creep.room.name;
       if (nextRoom === creep.room.name) {
-        invalidateMultiRoomSegment(travelState, creep.room.name);
+        delete travelState.exitTarget;
         updateTravelState(creep, travelState);
         return ERR_NO_PATH;
       }
     }
 
     if (nextRoom !== targetRoom && dangerousRooms.includes(nextRoom)) {
-      invalidateMultiRoomSegment(travelState, creep.room.name);
+      delete travelState.exitTarget;
       updateTravelState(creep, travelState);
       return ERR_NO_PATH;
     }
   } else {
-    const dynamicNextRoom = findDynamicNextRoom(creep.room.name, targetRoom, routeRooms, dangerousRooms);
+    const dynamicNextRoom = findDynamicNextRoom(creep.room.name, targetRoom, routeRooms, dangerousRooms, options.routePurpose === "combat", options.allowSourceKeeperRooms, options.routeRoomCost, options.routePolicyKey, travelState.rejectedTransitions);
     nextRoom = dynamicNextRoom ?? creep.room.name;
     if (nextRoom === creep.room.name) {
-      invalidateMultiRoomSegment(travelState, creep.room.name);
+      delete travelState.exitTarget;
       updateTravelState(creep, travelState);
       return ERR_NO_PATH;
     }
@@ -148,712 +173,149 @@ export function moveToTargetRoom(
     const preferredRooms = hasFixedRoute
       ? getForwardPreferredRooms(creep.room.name, routeRooms, targetRoom)
       : routeRooms;
-    const dynamicNextRoom = findDynamicNextRoom(creep.room.name, targetRoom, preferredRooms, dangerousRooms);
+    const dynamicNextRoom = findDynamicNextRoom(creep.room.name, targetRoom, preferredRooms, dangerousRooms, options.routePurpose === "combat", options.allowSourceKeeperRooms, options.routeRoomCost, options.routePolicyKey, travelState.rejectedTransitions);
     if (dynamicNextRoom && dynamicNextRoom !== creep.room.name) {
       nextRoom = dynamicNextRoom;
     }
   }
 
+  if ((travelState.rejectedTransitions?.[`${creep.room.name}->${nextRoom}`] ?? 0) > Game.time) {
+    const fallback = findDynamicNextRoom(creep.room.name, targetRoom, routeRooms, dangerousRooms, options.routePurpose === "combat",
+      options.allowSourceKeeperRooms, options.routeRoomCost, options.routePolicyKey, travelState.rejectedTransitions);
+    if (!fallback) { updateTravelState(creep, travelState); return ERR_NO_PATH; }
+    nextRoom = fallback;
+  }
   if (nextRoom !== targetRoom && dangerousRooms.includes(nextRoom)) {
-    invalidateMultiRoomSegment(travelState, creep.room.name);
+    delete travelState.exitTarget;
     updateTravelState(creep, travelState);
     return ERR_NO_PATH;
   }
 
-  const moveRange = options.travelRange ?? 1;
+  // 跨房仅选择下一房与出口；房内步骤统一交给常驻 creep 的 pathing/traffic。
   const moveOptions: MoveToTargetOptions = {
-    swampCost: options.swampCost,
-    plainCost: options.plainCost,
-    reusePath: travelState.stuckTicks >= 2 ? 0 : options.reusePath ?? 5,
-    maxRooms: options.maxRooms ?? Math.max(routeRooms.length + 1, 16),
+    profile: "travel",
+    ...options,
+    ...resolveTerrainCosts(options),
+    travelTargetRoom: targetRoom,
+    maxRooms: 1,
     ignoreCreeps: travelState.stuckTicks >= 2 ? false : options.ignoreCreeps,
+    reusePath: options.reusePath ?? 5,
     avoidExitTiles: true,
   };
-
-  const cachedTravelPath = getUsableCachedTravelPath(creep, targetRoom, routeRooms, dangerousRooms, hasFixedRoute);
-  const segmentCachingEnabled = canCacheMultiRoomSegment(moveOptions);
-  let multiRoomSegment: MultiRoomTravelSegment | null = null;
-
-  let result: ScreepsReturnCode;
-  if (nextRoom !== creep.room.name && (!hasFixedRoute || isAdjacentRoom(creep.room.name, nextRoom))) {
-    const exitDirection = creep.room.findExitTo(nextRoom);
-    if (typeof exitDirection === "number" && exitDirection >= 1 && exitDirection <= 8) {
-      if (isOnExitDirection(creep.pos, exitDirection as DirectionConstant)) {
-        multiRoomSegment = resolveMultiRoomSegmentForRequest(
-          creep,
-          travelState,
-          segmentCachingEnabled,
-          targetRoom,
-          nextRoom,
-          hasFixedRoute,
-          routeRooms,
-          dangerousRooms,
-          moveRange,
-          moveOptions,
-        );
-        if (multiRoomSegment) {
-          const transition = getMultiRoomSegmentTransition(creep, multiRoomSegment, nextRoom);
-          if (transition?.exitDirection === exitDirection) {
-            const segmentResult = measureCreepIntent(() => creep.move(transition.moveDirection));
-            if (isReusableSegmentMoveResult(segmentResult)) {
-              recordMovementMetric("multiRoomSegmentHits", creep.room.name);
-              renewMultiRoomSegment(multiRoomSegment);
-            } else {
-              invalidateMultiRoomSegment(travelState, creep.room.name);
-              multiRoomSegment = null;
-            }
-            updateTravelState(creep, travelState);
-            return segmentResult;
-          }
-          invalidateMultiRoomSegment(travelState, creep.room.name);
-          multiRoomSegment = null;
-        }
-        result = measureCreepIntent(() => creep.move(exitDirection as DirectionConstant));
+  // 已确认的相邻房从地图出口直接取方向，避免findExitTo内部再跑findRoute。
+  const exits = typeof Game.map.describeExits === "function" ? Game.map.describeExits(creep.room.name) : null;
+  const directExit = Object.entries(exits ?? {}).find(([direction, room]) => room === nextRoom && [TOP, RIGHT, BOTTOM, LEFT].some((exit) => exit === Number(direction)));
+  const closed = typeof Game.map.getRoomStatus === "function" && Game.map.getRoomStatus(nextRoom)?.status === "closed";
+  const exitDirection = closed ? ERR_NO_PATH : directExit ? Number(directExit[0]) : creep.room.findExitTo(nextRoom);
+  if (![TOP, RIGHT, BOTTOM, LEFT].some(direction => direction === exitDirection)) {
+    updateTravelState(creep, travelState);
+    return ERR_NO_PATH;
+  }
+  const policy = resolveMovementPolicy(creep, moveOptions);
+  const { canMoveStep } = policy;
+  if (isOnExitDirection(creep.pos, exitDirection as DirectionConstant)) {
+    if (canMoveStep) {
+      const destination = getMoveIntentDestination(creep.pos, exitDirection as DirectionConstant);
+      if (!destination) return ERR_NO_PATH;
+      if (!canMoveStep(new RoomPosition(destination.x, destination.y, destination.roomName))) {
+        // 原地等待也会在帧末跨房，尝试退回当前房的许可格。
+        moveOffExit(creep, true, (_direction, pos) => canMoveStep(pos));
+        movementState.stepPolicyWaitAt = Game.time;
         updateTravelState(creep, travelState);
-        return result;
+        return ERR_BUSY;
       }
-
-      if (isExitTile(creep.pos)) {
-        recordMovementMetric("exitRecoveries", creep.room.name);
-        result = moveOffExit(creep);
-        if (result === OK || result === ERR_TIRED) {
-          updateTravelState(creep, travelState);
-          return result;
-        }
+      delete movementState.stepPolicyWaitAt;
+    }
+    const result = issueMove(creep, exitDirection as DirectionConstant);
+    updateTravelState(creep, travelState);
+    return result;
+  }
+  // 迁房入口0/49不可沿边等待；先用共用交通层离开错误边缘，再走房内出口路径。
+  if (isExitTile(creep.pos)) {
+    const result = moveOffExit(creep, true, (_direction, pos) => canMoveStep?.(pos) ?? true);
+    updateTravelState(creep, travelState);
+    return result;
+  }
+  const revision = getRoomTopologyRevision(creep.room.name);
+  const key = `${creep.room.name}#${nextRoom}#${revision}#${moveOptions.plainCost ?? ""}#${moveOptions.swampCost ?? ""}#${policy.cacheKey === undefined ? "\0" : `1:${policy.cacheKey}`}`;
+  let exit = travelState.exitTarget;
+  const previousExit = exit;
+  if (exit && exit.key !== key) recordMovementMetric("exitReselectByKey", creep.room.name);
+  const needsSelection = !exit || exit.key !== key || exit.expiresAt <= Game.time || !!policy.costCallback && !policy.cacheKey;
+  let result: ScreepsReturnCode = ERR_NO_PATH;
+  if (!needsSelection && exit) {
+    result = moveToTarget(creep, new RoomPosition(exit.x, exit.y, creep.room.name), 0, { ...moveOptions, completeness: "complete" });
+    if (result === ERR_NO_PATH) recordMovementMetric("exitCachedReplans", creep.room.name);
+  }
+  // 失效的缓存出口也用相同矩阵重选一次，避免原地重复同一失败目标。
+  if (needsSelection || result === ERR_NO_PATH) {
+    delete travelState.exitTarget;
+    const selected = searchRoomExitPath(creep, exitDirection as ExitConstant, moveOptions);
+    const end = selected.path[selected.path.length - 1];
+    if (!end) {
+      if (selected.reason !== "complete") travelState.lastFailure = { at: Game.time, reason: selected.reason };
+      if (selected.rejectTransition) {
+        (travelState.rejectedTransitions ??= {})[`${creep.room.name}->${nextRoom}`] = Game.time + 20;
       }
-
-      if (cachedTravelPath && travelState.stuckTicks < 2) {
-        const cachedPathResult = followCachedTravelPath(creep, cachedTravelPath);
-        if (cachedPathResult === OK || cachedPathResult === ERR_TIRED) {
-          invalidateMultiRoomSegment(travelState, creep.room.name);
-          updateTravelState(creep, travelState);
-          return cachedPathResult;
-        }
+      delete movementState.movePathState;
+      updateTravelState(creep, travelState);
+      if (selected.reason === "policyDenied" || selected.reason === "budgetExhausted") {
+        movementState.stepPolicyWaitAt = Game.time;
+        return ERR_BUSY;
       }
-
-      multiRoomSegment = resolveMultiRoomSegmentForRequest(
-        creep,
-        travelState,
-        segmentCachingEnabled,
-        targetRoom,
-        nextRoom,
-        hasFixedRoute,
-        routeRooms,
-        dangerousRooms,
-        moveRange,
-        moveOptions,
-      );
-      if (multiRoomSegment) {
-        const segmentResult = followMultiRoomSegment(creep, multiRoomSegment);
-        if (isReusableSegmentMoveResult(segmentResult)) {
-          recordMovementMetric("multiRoomSegmentHits", creep.room.name);
-          renewMultiRoomSegment(multiRoomSegment);
-          updateTravelState(creep, travelState);
-          return segmentResult;
-        }
-        invalidateMultiRoomSegment(travelState, creep.room.name);
-      }
-
-      const multiRoomResult = moveAlongMultiRoomPath(
-        creep,
-        targetRoom,
-        nextRoom,
-        routeRooms,
-        dangerousRooms,
-        hasFixedRoute,
-        moveRange,
-        moveOptions,
-        travelState,
-      );
-      if (multiRoomResult !== ERR_NO_PATH) {
-        updateTravelState(creep, travelState);
-        return multiRoomResult;
-      }
-
-      let exitPos = measureCreepPathing(() => creep.pos.findClosestByPath(exitDirection as ExitConstant));
-      if (!exitPos) {
-        const exitTiles = creep.room.find(exitDirection as ExitConstant);
-        exitPos = creep.pos.findClosestByRange(exitTiles);
-      }
-      if (exitPos) {
-        result = moveToTarget(creep, exitPos, 0, moveOptions);
-        updateTravelState(creep, travelState);
-        return result;
-      }
+      return ERR_NO_PATH;
+    }
+    if (selected.complete) {
+      if (previousExit && (previousExit.x !== end.x || previousExit.y !== end.y)) recordMovementMetric("exitTargetSwitches", creep.room.name);
+      exit = { key, x: end.x, y: end.y, expiresAt: Game.time + 20 };
+      travelState.exitTarget = exit;
+    }
+    result = moveToTarget(creep, end, 0, { ...moveOptions, completeness: selected.complete ? "complete" : moveOptions.completeness, verifiedPath: selected.path });
+    if (result === ERR_NO_PATH) {
+      recordMovementMetric("exitExecutionFailures", creep.room.name);
+      delete travelState.exitTarget;
     }
   }
-
-  result = moveToTarget(creep, new RoomPosition(25, 25, nextRoom), moveRange, moveOptions);
   updateTravelState(creep, travelState);
   return result;
 }
 
+// 殖民持久路径的算法版本：路径生成语义变化（本次修复 = 生成回调改为复用
+// 引擎静态障碍矩阵）时递增，Memory 中旧版本生成的 cachedTravelPath 因 key
+// 前缀失配而自然失效，随后由正常生命周期重新搜索覆盖。
+export const COLONIZATION_TRAVEL_PATH_VERSION = 2;
+// 持久路径生成失败或被运行时验证删除后的重试间隔：路径 search 的成本
+// （maxOps 20000）远高于 findSafeRoute，节流窗口取更长，防止被真实阻断
+// 的任务退化为每 tick 重搜。
+export const COLONIZATION_TRAVEL_PATH_RETRY_INTERVAL = 20;
+
 export function getColonizationTravelPathKey(sourceRoom: string, targetRoom: string, routeRooms: string[], dangerousRooms: string[]): string {
   const routePart = routeRooms.join(">");
   const dangerPart = [...new Set(dangerousRooms)].sort().join(">");
-  return `${sourceRoom}->${targetRoom}|r:${routePart}|d:${dangerPart}`;
+  const permission = Memory.cfg?.colonizationSupport?.[targetRoom];
+  const transit = permission?.enabled && permission.sourceRoom === sourceRoom
+    ? [...new Set(permission.allowedTransitRooms ?? [])].sort().join(">") : "";
+  return `v${COLONIZATION_TRAVEL_PATH_VERSION}:${sourceRoom}->${targetRoom}|r:${routePart}|d:${dangerPart}${transit ? `|transit:${transit}` : ""}`;
 }
 
-function buildMultiRoomSegmentKey(
-  currentRoom: string,
-  targetRoom: string,
-  nextRoom: string,
-  hasFixedRoute: boolean,
-  routeRooms: string[],
-  dangerousRooms: string[],
-  travelRange: 1 | 3,
-  options: MoveToTargetOptions,
-): string {
-  return JSON.stringify({
-    currentRoom,
-    targetRoom,
-    nextRoom,
-    mode: hasFixedRoute ? "fixed" : "dynamic",
-    routeRooms,
-    dangerousRooms: [...new Set(dangerousRooms)].sort(),
-    travelRange,
-    plainCost: canonicalNumberKey(options.plainCost, 1),
-    swampCost: canonicalNumberKey(options.swampCost, 5),
-    maxRooms: canonicalNumberKey(options.maxRooms, 16),
-    ignoreCreeps: options.ignoreCreeps ?? true,
-    reusePath: normalizeMultiRoomSegmentReusePath(options.reusePath),
-  });
-}
-
-function canCacheMultiRoomSegment(options: MoveToTargetOptions): boolean {
-  return normalizeMultiRoomSegmentReusePath(options.reusePath) > 0 && (options.ignoreCreeps ?? true);
-}
-
-function canonicalNumberKey(value: number | undefined, fallback: number): number | string {
-  const resolved = value ?? fallback;
-  if (Number.isFinite(resolved)) {
-    return resolved;
-  }
-  if (Number.isNaN(resolved)) {
-    return "NaN";
-  }
-  return resolved > 0 ? "+Infinity" : "-Infinity";
-}
-
-function normalizeMultiRoomSegmentReusePath(value: number | undefined): number {
-  const resolved = value ?? 5;
-  if (!Number.isFinite(resolved)) {
-    return 5;
-  }
-  return Math.min(MULTI_ROOM_SEGMENT_MAX_REUSE_TTL, Math.max(0, Math.floor(resolved)));
-}
-
-function getMultiRoomSegmentReuseTtl(options: MoveToTargetOptions): number {
-  return Math.max(MULTI_ROOM_SEGMENT_MIN_REUSE_TTL, normalizeMultiRoomSegmentReusePath(options.reusePath));
-}
-
-function resolveMultiRoomSegmentForRequest(
-  creep: Creep,
-  travelState: TravelState,
-  segmentCachingEnabled: boolean,
-  targetRoom: string,
-  nextRoom: string,
-  hasFixedRoute: boolean,
-  routeRooms: string[],
-  dangerousRooms: string[],
-  travelRange: 1 | 3,
-  options: MoveToTargetOptions,
-): MultiRoomTravelSegment | null {
-  if (!travelState.multiRoomSegment) {
-    return null;
-  }
-  if (!segmentCachingEnabled) {
-    invalidateMultiRoomSegment(travelState, creep.room.name);
-    return null;
-  }
-  const key = buildMultiRoomSegmentKey(
-    creep.room.name,
-    targetRoom,
-    nextRoom,
-    hasFixedRoute,
-    routeRooms,
-    dangerousRooms,
-    travelRange,
-    options,
-  );
-  return getUsableMultiRoomSegment(creep, travelState, key, targetRoom);
-}
-
-function getUsableMultiRoomSegment(
-  creep: Creep,
-  travelState: TravelState,
-  key: string,
-  targetRoom: string,
-): MultiRoomTravelSegment | null {
-  const segment = travelState.multiRoomSegment;
-  if (!segment) {
-    return null;
-  }
-
-  if (
-    travelState.stuckTicks >= 2 ||
-    !Number.isInteger(segment.transitionIndex) ||
-    !Number.isInteger(segment.cursor) ||
-    !Number.isFinite(segment.reuseTtl) ||
-    !Number.isFinite(segment.expiresAt) ||
-    !Number.isFinite(segment.hardExpiresAt) ||
-    segment.key !== key ||
-    segment.currentRoom !== creep.room.name ||
-    segment.expiresAt <= Game.time ||
-    segment.hardExpiresAt <= Game.time ||
-    !isMultiRoomSegmentLiveSafe(segment, targetRoom)
-  ) {
-    invalidateMultiRoomSegment(travelState, creep.room.name);
-    return null;
-  }
-
-  return segment;
-}
-
-function renewMultiRoomSegment(segment: MultiRoomTravelSegment): void {
-  segment.expiresAt = Math.min(segment.hardExpiresAt, Game.time + segment.reuseTtl);
-}
-
-function isMultiRoomSegmentLiveSafe(segment: MultiRoomTravelSegment, targetRoom: string): boolean {
-  if (segment.transitionIndex === -1) {
-    return true;
-  }
-  if (segment.transitionIndex <= 0 || segment.transitionIndex >= segment.positions.length) {
-    return false;
-  }
-  const transitionOrigin = segment.positions[segment.transitionIndex - 1];
-  const transitionStep = segment.positions[segment.transitionIndex];
-  if (
-    transitionOrigin.roomName !== segment.currentRoom ||
-    transitionStep.roomName === segment.currentRoom ||
-    !getValidatedRoomTransition(segment.currentRoom, transitionOrigin, transitionStep)
-  ) {
-    return false;
-  }
-  if (transitionStep.roomName === targetRoom) {
-    return true;
-  }
-  return isLiveTransitionRoomSafe(transitionStep.roomName);
-}
-
-function invalidateMultiRoomSegment(travelState: TravelState, roomName: string): void {
-  if (!travelState.multiRoomSegment) {
-    return;
-  }
-  delete travelState.multiRoomSegment;
-  recordMovementMetric("multiRoomSegmentInvalidations", roomName);
-}
-
-function getUsableCachedTravelPath(
-  creep: Creep,
-  targetRoom: string,
-  routeRooms: string[],
-  dangerousRooms: string[],
-  hasFixedRoute: boolean,
-): CachedTravelPath | null {
-  if (!hasFixedRoute || routeRooms.length === 0) {
-    return null;
-  }
-  const task = Memory.data?.colonization?.[targetRoom];
-  const cachedPath = task?.cachedTravelPath;
-  if (!cachedPath || cachedPath.positions.length === 0) {
-    return null;
-  }
-  if (cachedPath.key !== getColonizationTravelPathKey(cachedPath.sourceRoom, targetRoom, routeRooms, dangerousRooms)) {
-    return null;
-  }
-  if (cachedPath.sourceRoom !== routeRooms[0] || cachedPath.targetRoom !== targetRoom) {
-    return null;
-  }
-  if (cachedPath.routeRooms.join("|") !== routeRooms.join("|")) {
-    return null;
-  }
-  if (!routeRooms.includes(creep.room.name)) {
-    return null;
-  }
-
-  return cachedPath as CachedTravelPath;
-}
-
-function followCachedTravelPath(creep: Creep, cachedPath: CachedTravelPath): ScreepsReturnCode {
-  return followStoredTravelPositions(creep, cachedPath.positions);
-}
-
-function followMultiRoomSegment(creep: Creep, segment: MultiRoomTravelSegment): ScreepsReturnCode {
-  const nextStep = getNextMultiRoomSegmentStep(creep.pos, segment);
-  return nextStep ? followStoredTravelStep(creep, nextStep) : ERR_NO_PATH;
-}
-
-interface RoomTransition {
-  exitDirection: DirectionConstant;
-  moveDirection: DirectionConstant;
-}
-
-function getMultiRoomSegmentTransition(
-  creep: Creep,
-  segment: MultiRoomTravelSegment,
-  expectedNextRoom: string,
-): RoomTransition | null {
-  const nextStep = getNextMultiRoomSegmentStep(creep.pos, segment);
-  if (!nextStep || nextStep.roomName !== expectedNextRoom) {
-    return null;
-  }
-  return getValidatedRoomTransition(creep.room.name, creep.pos, nextStep);
-}
-
-function followStoredTravelPositions(creep: Creep, positions: StoredRoomPosition[]): ScreepsReturnCode {
-  const nextStep = getNextCachedTravelPathStep(creep.pos, positions);
-  return nextStep ? followStoredTravelStep(creep, nextStep) : ERR_NO_PATH;
-}
-
-function followStoredTravelStep(creep: Creep, nextStep: StoredRoomPosition): ScreepsReturnCode {
-  if (nextStep.roomName !== creep.room.name) {
-    const transition = getValidatedRoomTransition(creep.room.name, creep.pos, nextStep);
-    if (!transition) {
-      return ERR_NO_PATH;
-    }
-    return measureCreepIntent(() => creep.move(transition.moveDirection));
-  }
-
-  const nextPos = new RoomPosition(nextStep.x, nextStep.y, nextStep.roomName);
-  if (creep.pos.getRangeTo(nextPos) > 1) {
-    return ERR_NO_PATH;
-  }
-
-  return moveToAdjacentPosition(creep, nextPos);
-}
-
-function isReusableSegmentMoveResult(result: ScreepsReturnCode): boolean {
-  return result === OK || result === ERR_TIRED || result === ERR_BUSY;
-}
-
-function getNextCachedTravelPathStep(pos: RoomPosition, positions: StoredRoomPosition[]): StoredRoomPosition | null {
-  const exactIndex = positions.findIndex((step) => step.roomName === pos.roomName && step.x === pos.x && step.y === pos.y);
-  if (exactIndex >= 0) {
-    return positions[exactIndex + 1] ?? null;
-  }
-
-  let bestIndex = -1;
-  let bestRange = Infinity;
-  for (let index = 0; index < positions.length; index += 1) {
-    const step = positions[index];
-    if (step.roomName !== pos.roomName) {
-      continue;
-    }
-    const range = pos.getRangeTo(step.x, step.y);
-    if (range >= bestRange) {
-      continue;
-    }
-    bestRange = range;
-    bestIndex = index;
-  }
-
-  return bestRange <= 1 && bestIndex >= 0 ? positions[bestIndex] : null;
-}
-
-function getNextMultiRoomSegmentStep(
-  pos: RoomPosition,
-  segment: MultiRoomTravelSegment,
-): StoredRoomPosition | null {
-  const positions = segment.positions;
-  const exactStart = Math.max(0, segment.cursor);
-  for (let index = exactStart; index < positions.length; index += 1) {
-    const step = positions[index];
-    if (step.roomName === pos.roomName && step.x === pos.x && step.y === pos.y) {
-      segment.cursor = Math.max(segment.cursor, index);
-      return positions[index + 1] ?? null;
-    }
-  }
-
-  let bestIndex = -1;
-  let bestRange = Infinity;
-  for (let index = Math.max(0, segment.cursor + 1); index < positions.length; index += 1) {
-    const step = positions[index];
-    if (step.roomName !== pos.roomName) {
-      continue;
-    }
-    const range = pos.getRangeTo(step.x, step.y);
-    if (range >= bestRange) {
-      continue;
-    }
-    bestRange = range;
-    bestIndex = index;
-  }
-  return bestRange <= 1 && bestIndex >= 0 ? positions[bestIndex] : null;
-}
-
-function getRoomTransition(
-  pos: Pick<RoomPosition, "x" | "y">,
-  nextStep: Pick<StoredRoomPosition, "x" | "y">,
-): RoomTransition | null {
-  if (pos.x === 49 && nextStep.x === 0 && Math.abs(nextStep.y - pos.y) <= 1) {
-    return {
-      exitDirection: RIGHT,
-      moveDirection: nextStep.y < pos.y ? TOP_RIGHT : nextStep.y > pos.y ? BOTTOM_RIGHT : RIGHT,
-    };
-  }
-  if (pos.x === 0 && nextStep.x === 49 && Math.abs(nextStep.y - pos.y) <= 1) {
-    return {
-      exitDirection: LEFT,
-      moveDirection: nextStep.y < pos.y ? TOP_LEFT : nextStep.y > pos.y ? BOTTOM_LEFT : LEFT,
-    };
-  }
-  if (pos.y === 49 && nextStep.y === 0 && Math.abs(nextStep.x - pos.x) <= 1) {
-    return {
-      exitDirection: BOTTOM,
-      moveDirection: nextStep.x < pos.x ? BOTTOM_LEFT : nextStep.x > pos.x ? BOTTOM_RIGHT : BOTTOM,
-    };
-  }
-  if (pos.y === 0 && nextStep.y === 49 && Math.abs(nextStep.x - pos.x) <= 1) {
-    return {
-      exitDirection: TOP,
-      moveDirection: nextStep.x < pos.x ? TOP_LEFT : nextStep.x > pos.x ? TOP_RIGHT : TOP,
-    };
-  }
-  return null;
-}
-
-function getValidatedRoomTransition(
-  currentRoom: string,
-  pos: Pick<RoomPosition, "x" | "y">,
-  nextStep: StoredRoomPosition,
-): RoomTransition | null {
-  const transition = getRoomTransition(pos, nextStep);
-  if (!transition) {
-    return null;
-  }
-  const exits = Game.map.describeExits(currentRoom);
-  return exits?.[transition.exitDirection] === nextStep.roomName ? transition : null;
-}
-
-function moveAlongMultiRoomPath(
-  creep: Creep,
-  targetRoom: string,
-  nextRoom: string,
-  routeRooms: string[],
-  dangerousRooms: string[],
-  hasFixedRoute: boolean,
-  range: 1 | 3,
-  options: MoveToTargetOptions,
-  travelState: TravelState,
-): ScreepsReturnCode {
-  const targetPos = new RoomPosition(25, 25, targetRoom);
-  recordMovementMetric("multiRoomSearches", creep.room.name);
-  const search = measureCreepPathing(() =>
-    PathFinder.search(
-      creep.pos,
-      { pos: targetPos, range },
-      {
-        plainCost: options.plainCost,
-        swampCost: options.swampCost,
-        maxOps: MULTI_ROOM_TRAVEL_MAX_OPS,
-        maxRooms: options.maxRooms ?? 16,
-        roomCallback: createMultiRoomTravelCallback(creep, targetRoom, routeRooms, dangerousRooms, hasFixedRoute, options),
-      },
-    ),
-  );
-
-  if (search.incomplete || search.path.length === 0) {
-    return ERR_NO_PATH;
-  }
-
-  const nextPos = search.path[0];
-  if (nextPos.roomName !== creep.room.name || creep.pos.getRangeTo(nextPos) !== 1) {
-    return ERR_NO_PATH;
-  }
-
-  if (canCacheMultiRoomSegment(options)) {
-    const extracted = extractCurrentRoomSegment(search.path, creep.pos, nextRoom);
-    if (extracted && extracted.positions.length > 0) {
-      const reuseTtl = getMultiRoomSegmentReuseTtl(options);
-      const segment: MultiRoomTravelSegment = {
-        key: buildMultiRoomSegmentKey(
-          creep.room.name,
-          targetRoom,
-          nextRoom,
-          hasFixedRoute,
-          routeRooms,
-          dangerousRooms,
-          range,
-          options,
-        ),
-        currentRoom: creep.room.name,
-        positions: extracted.positions,
-        transitionIndex: extracted.transitionIndex,
-        cursor: -1,
-        reuseTtl,
-        generatedAt: Game.time,
-        expiresAt: Game.time + reuseTtl,
-        hardExpiresAt: Game.time + MULTI_ROOM_SEGMENT_HARD_TTL,
-      };
-      if (isMultiRoomSegmentLiveSafe(segment, targetRoom)) {
-        travelState.multiRoomSegment = segment;
-      }
-    }
-  }
-
-  return moveToAdjacentPosition(creep, nextPos);
-}
-
-interface ExtractedMultiRoomSegment {
-  positions: StoredRoomPosition[];
-  transitionIndex: number;
-}
-
-function extractCurrentRoomSegment(
-  path: RoomPosition[],
-  origin: RoomPosition,
-  expectedNextRoom: string,
-): ExtractedMultiRoomSegment | null {
-  const currentRoom = origin.roomName;
-  const positions: StoredRoomPosition[] = [];
-  let transitionIndex = -1;
-  let previous: Pick<RoomPosition, "x" | "y"> = origin;
-  for (const step of path) {
-    if (step.roomName === currentRoom) {
-      const stepRange = Math.max(Math.abs(step.x - previous.x), Math.abs(step.y - previous.y));
-      if (stepRange === 0 || stepRange > 1) {
-        return null;
-      }
-      if (positions.length >= MULTI_ROOM_SEGMENT_MAX_STEPS) {
-        return null;
-      }
-      positions.push({ x: step.x, y: step.y, roomName: step.roomName });
-      previous = step;
-      continue;
-    }
-    if (
-      step.roomName === expectedNextRoom &&
-      positions.length > 0 &&
-      positions.length < MULTI_ROOM_SEGMENT_MAX_STEPS &&
-      getValidatedRoomTransition(currentRoom, previous, { x: step.x, y: step.y, roomName: step.roomName })
-    ) {
-      transitionIndex = positions.length;
-      positions.push({ x: step.x, y: step.y, roomName: step.roomName });
-    } else {
-      return null;
-    }
-    break;
-  }
-  return { positions, transitionIndex };
-}
-
-function createMultiRoomTravelCallback(
-  creep: Creep,
-  targetRoom: string,
-  routeRooms: string[],
-  dangerousRooms: string[],
-  hasFixedRoute: boolean,
-  options: MoveToTargetOptions,
-): (roomName: string) => boolean | CostMatrix {
-  const dangerousSet = new Set(dangerousRooms);
-  const allowedRooms = hasFixedRoute && routeRooms.length > 0 ? new Set([...routeRooms, creep.room.name, targetRoom]) : null;
-
-  return (roomName: string): boolean | CostMatrix => {
-    if (allowedRooms && !allowedRooms.has(roomName)) {
-      return false;
-    }
-    if (roomName !== targetRoom && dangerousSet.has(roomName)) {
-      return false;
-    }
-    if (roomName !== creep.room.name && roomName !== targetRoom) {
-      if (!isLiveTransitionRoomSafe(roomName)) {
-        return false;
-      }
-    }
-
-    return buildMultiRoomTravelMatrix(creep, roomName, options);
-  };
-}
-
-function buildMultiRoomTravelMatrix(creep: Creep, roomName: string, options: MoveToTargetOptions): CostMatrix {
-  const firstEntry = travelMatrixCache.entries().next().value;
-  if (firstEntry !== undefined && firstEntry[1].tick !== Game.time) {
-    travelMatrixCache.clear();
-  }
-  let cached = travelMatrixCache.get(roomName);
-  if (!cached || cached.tick !== Game.time) {
-    const room = Game.rooms[roomName];
-    const matrix = new PathFinder.CostMatrix();
-    if (room) {
-      const roomContext = getTickContextService().getRoomContext(room);
-      const structures = roomContext?.getStructures() ?? room.find(FIND_STRUCTURES);
-      for (const structure of structures) {
-        if (structure.structureType === STRUCTURE_ROAD) {
-          matrix.set(structure.pos.x, structure.pos.y, 1);
-          continue;
-        }
-        if (!isWalkableStructure(structure)) {
-          matrix.set(structure.pos.x, structure.pos.y, 0xff);
-        }
-      }
-
-      const sites = roomContext?.getConstructionSites() ?? room.find(FIND_CONSTRUCTION_SITES);
-      for (const site of sites) {
-        if (!site.my) {
-          continue;
-        }
-        if (!isWalkableConstructionSite(site)) {
-          matrix.set(site.pos.x, site.pos.y, 0xff);
-        } else if (site.structureType === STRUCTURE_ROAD) {
-          matrix.set(site.pos.x, site.pos.y, 1);
-        }
-      }
-
-      for (const pos of getSourceContainerPositionsForRoom(roomName)) {
-        if (matrix.get(pos.x, pos.y) < 0xfe) {
-          matrix.set(pos.x, pos.y, 0xfe);
-        }
-      }
-
-      if (room.controller?.my) {
-        const cPos = room.controller.pos;
-        for (let dx = -3; dx <= 3; dx += 1) {
-          for (let dy = -3; dy <= 3; dy += 1) {
-            if (Math.max(Math.abs(dx), Math.abs(dy)) > 3) continue;
-            const x = cPos.x + dx;
-            const y = cPos.y + dy;
-            if (x < 1 || x > 48 || y < 1 || y > 48) continue;
-            if (matrix.get(x, y) < 0xfe) {
-              matrix.set(x, y, 0xfe);
-            }
-          }
-        }
-      }
-    }
-    cached = { tick: Game.time, matrix };
-    if (travelMatrixCache.size >= TRAVEL_MATRIX_CACHE_MAX) {
-      travelMatrixCache.clear();
-    }
-    travelMatrixCache.set(roomName, cached);
-  }
-
-  const result = cached.matrix.clone();
-  if (options.ignoreCreeps ?? true) {
-    return result;
-  }
-
-  const room = Game.rooms[roomName];
-  if (!room) {
-    return result;
-  }
-  const roomContext = getTickContextService().getRoomContext(room);
-  const creeps = roomContext?.getMyCreeps() ?? room.find(FIND_MY_CREEPS);
-  for (const otherCreep of creeps) {
-    if (otherCreep.name !== creep.name) {
-      result.set(otherCreep.pos.x, otherCreep.pos.y, 0xfe);
-    }
-  }
-
-  return result;
+// 跨房移动（buildMultiRoomTravelMatrix）与 colonization 持久路径生成
+// （createTravelPathRoomCallback）共用的静态旅行矩阵：共用静态障碍层 +
+// controller 周边回避 + source container 预留，按拓扑指纹跨 tick 复用。
+// 对外只返回 clone，调用方不能改写缓存原矩阵。
+export function getCachedStaticTravelMatrix(roomName: string): CostMatrix {
+  const result = readMatrixLayer("travel", roomName, getRoomTopologyRevision(roomName), () => {
+    const matrix = getRoomStaticMatrix(roomName), room = Game.rooms[roomName];
+    if (room) { applyControllerZoneLayer(matrix, room); applySourceContainerLayer(matrix, roomName); }
+    return matrix;
+  }, TRAVEL_MATRIX_CACHE_MAX, TRAVEL_MATRIX_CACHE_TTL);
+  if (result.built) travelMatrixBuildCount++;
+  else recordMovementMetric("staticMatrixCacheHits", roomName);
+  return result.matrix;
 }
 
 function getTravelState(creep: Creep, targetRoom: string): TravelState {
   const memoryState = ensureCreepMovementState(creep.name).travelState;
   if (!memoryState || memoryState.targetRoom !== targetRoom) {
-    if (memoryState?.multiRoomSegment) {
-      invalidateMultiRoomSegment(memoryState, creep.room.name);
-    }
     return { targetRoom, stuckTicks: 0 };
   }
   return memoryState;
@@ -878,8 +340,8 @@ function updateTravelState(creep: Creep, state: TravelState): void {
   ensureCreepMovementState(creep.name).travelState = state;
 }
 
-function getDangerousRoomsForTarget(targetRoom: string, additionalAvoidRooms?: string[]): string[] {
-  const dangerousRooms = Memory.data?.colonization?.[targetRoom]?.dangerousRooms;
+function getDangerousRoomsForTarget(targetRoom: string, additionalAvoidRooms?: string[], combat = false): string[] {
+  const dangerousRooms = combat ? undefined : Memory.data?.colonization?.[targetRoom]?.dangerousRooms;
   const base = dangerousRooms && dangerousRooms.length > 0
     ? dangerousRooms.filter((roomName) => roomName !== targetRoom)
     : [];
@@ -908,7 +370,7 @@ function buildDynamicRouteCacheKey(
 }
 
 function setDynamicRouteCache(cacheKey: string, nextRoom: string | null): void {
-  dynamicNextRoomCache[cacheKey] = { nextRoom, expiresAt: Game.time + DYNAMIC_ROUTE_CACHE_TTL };
+  dynamicNextRoomCache[cacheKey] = { nextRoom, expiresAt: Game.time + DYNAMIC_ROUTE_CACHE_TTL, computedAt: Game.time };
   const keys = Object.keys(dynamicNextRoomCache);
   if (keys.length <= DYNAMIC_ROUTE_CACHE_MAX) {
     return;
@@ -931,13 +393,13 @@ function setDynamicRouteCache(cacheKey: string, nextRoom: string | null): void {
     });
 }
 
-function hasHostileCombatPresence(room: Room): boolean {
+function hasHostileCombatPresence(room: Room, allowSourceKeepers = false): boolean {
   const roomContext = getTickContextService().getRoomContext(room);
   const hasHostileCombatCreep = (roomContext?.getHostileCreeps() || []).some(
-    (creep) =>
+    (creep) => !(allowSourceKeepers && creep.owner?.username === "Source Keeper") && (
       creep.getActiveBodyparts(ATTACK) > 0 ||
       creep.getActiveBodyparts(RANGED_ATTACK) > 0 ||
-      creep.getActiveBodyparts(HEAL) > 0,
+      creep.getActiveBodyparts(HEAL) > 0),
   );
   if (hasHostileCombatCreep) {
     return true;
@@ -950,19 +412,19 @@ function hasHostileCombatPresence(room: Room): boolean {
   );
 }
 
-function isVisibleRoomDangerous(roomName: string): boolean {
+function isVisibleRoomDangerous(roomName: string, allowSourceKeepers = false): boolean {
   const room = Game.rooms[roomName];
   if (!room) {
     return false;
   }
-  if (hasHostileCombatPresence(room)) {
+  if (hasHostileCombatPresence(room, allowSourceKeepers)) {
     return true;
   }
   if (room.controller?.owner && !room.controller.my) {
     return true;
   }
   if (room.controller?.reservation && !room.controller.my) {
-    const myUser = Object.values(Game.spawns)[0]?.owner.username || Object.values(Game.creeps)[0]?.owner.username;
+    const myUser = Object.values(Game.spawns)[0]?.owner.username || getTickContextService().getAllCreeps()[0]?.owner.username;
     if (!myUser || room.controller.reservation.username !== myUser) {
       return true;
     }
@@ -970,17 +432,23 @@ function isVisibleRoomDangerous(roomName: string): boolean {
   return false;
 }
 
-function isLiveTransitionRoomSafe(roomName: string): boolean {
+function isLiveTransitionRoomSafe(roomName: string, combat = false, allowSourceKeepers = false): boolean {
   if (liveRoomSafetyCacheTick !== Game.time) {
     liveRoomSafetyCacheTick = Game.time;
     liveRoomSafetyCache = {};
   }
-  const cached = liveRoomSafetyCache[roomName];
+  const key = (combat ? "combat:" : "") + (allowSourceKeepers ? "keepers:" : "") + roomName;
+  const cached = liveRoomSafetyCache[key];
   if (cached !== undefined) {
     return cached;
   }
-  const safe = Game.map.getRoomStatus(roomName).status === "normal" && !isVisibleRoomDangerous(roomName);
-  liveRoomSafetyCache[roomName] = safe;
+  const room = Game.rooms[roomName];
+  const combatDanger = combat && room ? room.find(FIND_HOSTILE_CREEPS).some((creep) =>
+    creep.getActiveBodyparts(ATTACK) > 0 || creep.getActiveBodyparts(RANGED_ATTACK) > 0 || creep.getActiveBodyparts(HEAL) > 0)
+    || room.find(FIND_HOSTILE_POWER_CREEPS).length > 0
+    || room.find(FIND_HOSTILE_STRUCTURES).some((structure) => structure.structureType === STRUCTURE_TOWER && (structure as StructureTower).store.getUsedCapacity(RESOURCE_ENERGY) >= TOWER_ENERGY_COST) : false;
+  const safe = Game.map.getRoomStatus(roomName).status === "normal" && !(combat ? combatDanger : isVisibleRoomDangerous(roomName, allowSourceKeepers));
+  liveRoomSafetyCache[key] = safe;
   return safe;
 }
 
@@ -989,10 +457,22 @@ function findDynamicNextRoom(
   targetRoom: string,
   preferredRooms: string[],
   avoidRooms: string[],
+  combat = false,
+  allowSourceKeepers = false,
+  routeRoomCost?: (roomName: string) => number,
+  routePolicyKey?: string,
+  rejectedTransitions?: Record<string, number>,
 ): string | null {
-  const cacheKey = buildDynamicRouteCacheKey(currentRoom, targetRoom, preferredRooms, avoidRooms);
-  const cached = dynamicNextRoomCache[cacheKey];
-  if (cached && cached.expiresAt > Game.time) {
+  for (const [edge, until] of Object.entries(rejectedTransitions ?? {})) if (until <= Game.time) delete rejectedTransitions![edge];
+  const blockedEdges = Object.keys(rejectedTransitions ?? {}).sort();
+  const cacheKey = buildDynamicRouteCacheKey(currentRoom, targetRoom, preferredRooms, avoidRooms) + (combat ? "|combat" : "") + (allowSourceKeepers ? "|keepers" : "") + (routeRoomCost ? `|policy:${routePolicyKey ?? ""}` : "") + `|edges:${blockedEdges.join(",")}`;
+  const cacheable = !routeRoomCost || !!routePolicyKey;
+  const cached = cacheable ? dynamicNextRoomCache[cacheKey] : undefined;
+  const cachedSafe = cached?.nextRoom
+    ? routeRoomCost ? Number.isFinite(routeRoomCost(cached.nextRoom)) : cached.nextRoom === targetRoom || isLiveTransitionRoomSafe(cached.nextRoom, combat, allowSourceKeepers)
+    : cached?.computedAt === Game.time || !(combat || allowSourceKeepers || routeRoomCost);
+  if (cached && cached.expiresAt > Game.time && cachedSafe) {
+    recordMovementMetric("dynamicRouteCacheHits");
     return cached.nextRoom;
   }
 
@@ -1000,14 +480,16 @@ function findDynamicNextRoom(
   const avoidSet = new Set(avoidRooms);
   const route = measureCreepPathing(() =>
     Game.map.findRoute(currentRoom, targetRoom, {
-      routeCallback: (roomName) => {
-        if (roomName === currentRoom || roomName === targetRoom) {
+      routeCallback: (roomName, fromRoom) => {
+        if ((rejectedTransitions?.[`${fromRoom}->${roomName}`] ?? 0) > Game.time) return Infinity;
+        if (roomName === currentRoom || (!routeRoomCost && roomName === targetRoom)) {
           return 1;
         }
         if (avoidSet.has(roomName)) {
           return Infinity;
         }
-        if (!isLiveTransitionRoomSafe(roomName)) {
+        if (routeRoomCost) return routeRoomCost(roomName);
+        if (!isLiveTransitionRoomSafe(roomName, combat, allowSourceKeepers)) {
           return Infinity;
         }
         if (preferredSet.has(roomName)) {
@@ -1019,11 +501,12 @@ function findDynamicNextRoom(
   );
 
   if (route === ERR_NO_PATH || route.length === 0) {
-    setDynamicRouteCache(cacheKey, null);
+    if (cacheable) setDynamicRouteCache(cacheKey, null);
     return null;
   }
   const nextRoom = route[0].room;
-  setDynamicRouteCache(cacheKey, nextRoom);
+  if ((rejectedTransitions?.[`${currentRoom}->${nextRoom}`] ?? 0) > Game.time) return null;
+  if (cacheable) setDynamicRouteCache(cacheKey, nextRoom);
   return nextRoom;
 }
 
@@ -1035,6 +518,12 @@ function findStrictRouteNextRoom(
 ): string | null {
   if (routeRooms.length === 0) {
     return null;
+  }
+  const cacheKey = `strict:${buildDynamicRouteCacheKey(currentRoom, targetRoom, routeRooms, dangerousRooms)}`;
+  const cached = dynamicNextRoomCache[cacheKey];
+  if (cached && cached.expiresAt > Game.time) {
+    recordMovementMetric("dynamicRouteCacheHits");
+    return cached.nextRoom;
   }
   const allowedRooms = new Set(routeRooms);
   const dangerousSet = new Set(dangerousRooms);
@@ -1052,8 +541,10 @@ function findStrictRouteNextRoom(
     },
   });
   if (route === ERR_NO_PATH || route.length === 0) {
+    setDynamicRouteCache(cacheKey, null);
     return null;
   }
+  setDynamicRouteCache(cacheKey, route[0].room);
   return route[0].room;
 }
 

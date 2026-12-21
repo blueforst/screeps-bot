@@ -1,3 +1,6 @@
+import { runIsolatedRoutineRoomOperation } from "@/runtime/runtimeIsolation";
+import { isDue } from "@/runtime/cadence";
+import { normalizeCapacityHeadroomPolicy } from "@/runtime/logistics/capacityHeadroom";
 import {
   pruneCarrierTasksForProducer,
   replaceCarrierTasksForProducerRoom,
@@ -5,6 +8,7 @@ import {
   type CarrierTaskStep,
 } from "@/runtime/carrierTaskBoard";
 import { getTickContextService } from "@/runtime/runtimeServices";
+import { shouldPauseNativeMineralHarvest } from "@/runtime/mineralHarvestPolicy";
 
 const MINERAL_EXTRACTION_CARRIER_TASK_PRODUCER = "mineralExtraction";
 const MINERAL_EXTRACTION_SAMPLE_INTERVAL = 10;
@@ -27,7 +31,10 @@ function resolveMineralDeliveryTarget(
   room: Room,
   resource: ResourceConstant,
 ): StructureTerminal | StructureStorage | null {
-  if (room.terminal && room.terminal.store.getFreeCapacity(resource) > 0) {
+  const capacity = normalizeCapacityHeadroomPolicy(Memory.cfg?.resourceControl?.capacityBalancing);
+  const terminalFree = room.terminal?.store.getFreeCapacity() ?? 0;
+  const desiredFree = Math.max(60_000, capacity.receiverTerminalMinFreeCapacity);
+  if (room.terminal && terminalFree > desiredFree && room.terminal.store.getFreeCapacity(resource) > 0) {
     return room.terminal;
   }
 
@@ -63,6 +70,7 @@ function createRoomTasks(room: Room): CarrierTaskDraft[] {
   const tasks: CarrierTaskDraft[] = [];
   for (const mineral of minerals) {
     const resource = mineral.mineralType;
+    if (shouldPauseNativeMineralHarvest(room, resource)) continue;
     const container = getAdjacentMineralContainer(mineral);
     if (!container || !hasExtractor(mineral)) {
       continue;
@@ -93,17 +101,21 @@ export function runMineralExtraction(): void {
   const rooms = getTickContextService().getMyRooms();
   const validRoomNames = new Set(rooms.map((room) => room.name));
 
-  if (Game.time % MINERAL_EXTRACTION_SAMPLE_INTERVAL !== 0) {
+  if (!isDue("mineralExtraction.plan", MINERAL_EXTRACTION_SAMPLE_INTERVAL)) {
     pruneCarrierTasksForProducer(MINERAL_EXTRACTION_CARRIER_TASK_PRODUCER, validRoomNames);
     return;
   }
 
   for (const room of rooms) {
+    runIsolatedRoutineRoomOperation("runMineralExtraction", room.name, () => {
     replaceCarrierTasksForProducerRoom(
       MINERAL_EXTRACTION_CARRIER_TASK_PRODUCER,
       room.name,
       createRoomTasks(room),
     );
+  
+      return 0 as const;
+    });
   }
 
   pruneCarrierTasksForProducer(MINERAL_EXTRACTION_CARRIER_TASK_PRODUCER, validRoomNames);

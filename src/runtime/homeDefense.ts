@@ -1,12 +1,17 @@
-import { getCreepConfigService, getMemoryService, getTickContextService } from "@/runtime/runtimeServices";
+import { replaceSpawnQueue } from "@/runtime/spawnRequests";
+import { forEachIsolatedRoom } from "@/runtime/runtimeIsolation";
+import { isConfigQueuedInSpawns, selectLeastLoadedSpawn } from "@/runtime/spawnHelpers";
+import { getCreepConfigService, getTickContextService } from "@/runtime/runtimeServices";
 import { getSafeZone } from "@/runtime/safeZone";
-import { clearBoostLabTasks } from "@/runtime/boostControl";
+import { clearBoostLabTasks, syncBoostLabTask, buyBoostIfNeeded, shouldBoostDefender } from "@/runtime/boostControl";
 import { canTowersHandleHostiles } from "@/runtime/towerControl";
 import { getPlayerHostiles } from "@/runtime/defenseMode";
 import { assignDefenderSlot, clearDefenseCoordination, setDefenderRole, writeDefenseFronts } from "@/runtime/defenseCoordination";
 import { buildDefenseFronts } from "@/runtime/defenseFronts";
 
 const DEFAULT_MAX_DEFENDERS = 3;
+let boostSupplyTick = -1;
+const boostSupplyRooms = new Set<string>();
 
 function getConfigName(roomName: string, index: number): string {
   return `${roomName}:homeDefense:defender:${index}`;
@@ -14,24 +19,6 @@ function getConfigName(roomName: string, index: number): string {
 
 function getSpawnsForRoom(roomName: string): StructureSpawn[] {
   return getTickContextService().getSpawnsByRoom(roomName);
-}
-
-function isConfigQueuedInSpawns(spawns: StructureSpawn[], configName: string): boolean {
-  return spawns.some((spawn) => spawn.memory.spawnList?.includes(configName) ?? false);
-}
-
-function getSpawnQueueLoad(spawn: StructureSpawn): number {
-  return (spawn.spawning ? 1 : 0) + (spawn.memory.spawnList?.length ?? 0);
-}
-
-function selectLeastLoadedSpawn(spawns: StructureSpawn[]): StructureSpawn | undefined {
-  if (spawns.length === 0) return undefined;
-
-  return [...spawns].sort((left, right) => {
-    const loadDiff = getSpawnQueueLoad(left) - getSpawnQueueLoad(right);
-    if (loadDiff !== 0) return loadDiff;
-    return left.name.localeCompare(right.name);
-  })[0];
 }
 
 function isLiveOrSpawning(configName: string): boolean {
@@ -68,17 +55,17 @@ function calcDesiredDefenderCount(room: Room, hostiles: Creep[], frontCount: num
 }
 
 function ensureDefenders(room: Room, desiredCount: number): void {
-  const configStore = getMemoryService().getCreepConfigStore();
+  const configStore = getCreepConfigService().readStore();
   const spawns = getSpawnsForRoom(room.name);
   if (spawns.length === 0) return;
 
   for (let i = 0; i < desiredCount; i++) {
     const configName = getConfigName(room.name, i);
-    configStore[configName] = {
+    getCreepConfigService().set(configName, {
       role: "homeDefender",
       args: [room.name, String(i)],
       roomName: room.name,
-    };
+    });
 
     if (!isLiveOrSpawning(configName)) {
       const queued = isConfigQueuedInSpawns(spawns, configName);
@@ -91,37 +78,23 @@ function ensureDefenders(room: Room, desiredCount: number): void {
 }
 
 function removeDefendersAbove(roomName: string, startIndex: number): void {
-  const configStore = getCreepConfigService();
-  const spawns = getTickContextService().getSpawnsByRoom(roomName);
-
-  for (let i = startIndex; i < getMaxDefenders(); i++) {
-    const configName = getConfigName(roomName, i);
-    configStore.remove(configName);
-
-    for (const spawn of spawns) {
-      if (spawn.memory.spawnList) {
-        spawn.memory.spawnList = spawn.memory.spawnList.filter((name) => name !== configName);
-      }
-    }
-  }
+  stopQueuedDefenderSpawning(roomName, startIndex);
 }
 
 function stopQueuedDefenderSpawning(roomName: string, desiredCount: number): void {
-  const configStore = getCreepConfigService();
+  const configs = getCreepConfigService();
+  const prefix = `${roomName}:homeDefense:defender:`;
   const spawns = getTickContextService().getSpawnsByRoom(roomName);
-
-  for (let i = desiredCount; i < getMaxDefenders(); i++) {
-    const configName = getConfigName(roomName, i);
-
-    for (const spawn of spawns) {
-      if (spawn.memory.spawnList) {
-        spawn.memory.spawnList = spawn.memory.spawnList.filter((name) => name !== configName);
-      }
-    }
-
-    if (!isLiveOrSpawning(configName)) {
-      configStore.remove(configName);
-    }
+  const names = new Set([...configs.getReadIndex().byRole("homeDefender").map(([name]) => name),
+    ...spawns.flatMap(spawn => [...(spawn.memory.spawnList ?? [])])]);
+  for (const name of names) {
+    if (!name.startsWith(prefix)) continue;
+    const slot = name.slice(prefix.length);
+    if (!/^\d+$/.test(slot) || Number(slot) < desiredCount) continue;
+    for (const spawn of spawns) replaceSpawnQueue(spawn, (spawn.memory.spawnList ?? []).filter(queued => queued !== name));
+    // 活体仍引用配置；解除自动补孵，待它退役后再删除。
+    if (isLiveOrSpawning(name)) configs.detachSpawn(name);
+    else configs.remove(name);
   }
 }
 
@@ -153,19 +126,25 @@ function syncDefenderAssignments(roomName: string, desiredCount: number, frontCo
 
 export function runHomeDefense(): void {
   const tickContext = getTickContextService();
+  boostSupplyTick = Game.time;
+  boostSupplyRooms.clear();
 
-  for (const room of tickContext.getMyRooms()) {
+  forEachIsolatedRoom("homeDefense", tickContext.getMyRooms(), room => {
     const safeZone = getSafeZone(room.name);
     if (safeZone.size === 0) {
+      removeDefendersAbove(room.name, 0);
+      clearBoostLabTasks(room.name);
       clearDefenseCoordination(room.name);
-      continue;
+      return;
     }
 
     const playerHostiles = getPlayerHostiles(room);
     const fronts = buildDefenseFronts(playerHostiles);
     if (playerHostiles.length > 0) {
-      writeDefenseFronts(room.name, fronts);
       const desiredCount = calcDesiredDefenderCount(room, playerHostiles, fronts.length);
+      const needsBoost = desiredCount > 0 && !!Memory.cfg?.homeDefense?.rooms?.[room.name]?.boostLabId && shouldBoostDefender(room, playerHostiles);
+      // 先完成可能失败的只读计划，再提交协调/配置；下一 tick 重算可收敛半写状态。
+      writeDefenseFronts(room.name, fronts);
       syncDefenderAssignments(room.name, desiredCount, fronts.length);
 
       if (desiredCount === 0) {
@@ -174,12 +153,21 @@ export function runHomeDefense(): void {
       } else {
         ensureDefenders(room, desiredCount);
         stopQueuedDefenderSpawning(room.name, desiredCount);
-        clearBoostLabTasks(room.name);
+        if (needsBoost) {
+          syncBoostLabTask(room);
+          boostSupplyRooms.add(room.name);
+        } else clearBoostLabTasks(room.name);
       }
     } else {
       removeDefendersAbove(room.name, 0);
       clearDefenseCoordination(room.name);
       clearBoostLabTasks(room.name);
     }
-  }
+  });
+}
+
+/** 采购属于可延后 T2，不能让订单扫描或市场写入阻塞前置 T0 防御。 */
+export function runHomeDefenseSupply(): void {
+  if (boostSupplyTick !== Game.time) return;
+  forEachIsolatedRoom("homeDefenseSupply", getTickContextService().getMyRooms().filter(room => boostSupplyRooms.has(room.name)), buyBoostIfNeeded);
 }

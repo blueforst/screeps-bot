@@ -1,7 +1,7 @@
 jest.mock("@/roles/shared", () => ({
   moveToTarget: jest.fn(),
 }));
-jest.mock("@/runtime/roomPlannerConstruction", () => ({
+jest.mock("@/runtime/sourceWorkPosition", () => ({
   getPlannedSourceContainerPos: jest.fn(),
 }));
 jest.mock("@/runtime/cpuPhaseProfiler", () => ({
@@ -13,7 +13,7 @@ jest.mock("@/runtime/sourceLink", () => ({
 
 import { minerRole } from "@/roles/miner";
 import { moveToTarget } from "@/roles/shared";
-import { getPlannedSourceContainerPos } from "@/runtime/roomPlannerConstruction";
+import { getPlannedSourceContainerPos } from "@/runtime/sourceWorkPosition";
 
 class MockPos {
   x: number;
@@ -61,6 +61,7 @@ function makeSource(id: string, x: number, y: number, roomName: string) {
 function makeCreep(x: number, y: number, roomName: string, freeCapacity = 50, usedCapacity = 0) {
   return {
     pos: new MockPos(x, y, roomName),
+    room: { name: roomName },
     my: true,
     memory: { role: "miner" },
     store: {
@@ -115,4 +116,13 @@ describe("minerRole – work position alignment with harvester", () => {
     expect(moveToTarget).toHaveBeenCalledWith(creep, workPos, 0, { reusePath: 5, allowSourceContainerTarget: true });
     expect(creep.harvest).not.toHaveBeenCalled();
   });
+});
+
+
+it("link 满载时放下溢出能量而非永久卡在交付阶段", () => {
+  const { getSourceAdjacentLink } = jest.requireMock("@/runtime/sourceLink");
+  getSourceAdjacentLink.mockReturnValue({ store: { getFreeCapacity: () => 0 } });
+  const creep = Object.assign(makeCreep(11, 10, ROOM, 0, 50), { drop: jest.fn(() => OK) });
+  expect(minerRole(SOURCE_ID).target(creep as unknown as Creep)).toBe(true);
+  expect(creep.drop).toHaveBeenCalledWith(RESOURCE_ENERGY);
 });

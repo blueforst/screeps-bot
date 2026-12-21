@@ -1,3 +1,6 @@
+import { RUNTIME_PROCESSES } from "@/runtime/processTable";
+import { createProcessScheduler, resetProcessSchedulerForTest } from "@/runtime/processScheduler";
+import { resetRuntimeServices } from "@mock/movement";
 import { readFileSync } from "fs";
 import { resolve } from "path";
 import * as ts from "typescript";
@@ -13,7 +16,13 @@ describe("main loop phase ordering", () => {
   );
   const canonicalTickPhases = [
     ["announceDeploy", "announceDeploy"],
+    ["coreDefense", "runCoreDefense"],
+    ["defenseMode", "runDefenseMode"],
+    ["homeDefense", "runHomeDefense"],
+    ["towerControl", "runTowerControl"],
+    ["marketSafetyLatch", "enforceLegacyMarketSafetyLatch"],
     ["marketSalePreflight", "runMarketSalePreflight"],
+    ["homeDefenseSupply", "runHomeDefenseSupply"],
     ["pixelGenerator", "runPixelGenerator"],
     ["productionMonitor", "runProductionMonitor"],
     ["nukerControl", "runNukerControl"],
@@ -35,20 +44,20 @@ describe("main loop phase ordering", () => {
     ["warControl", "runWarControl"],
     ["powerBankObserver", "runPowerBankObserver"],
     ["powerBankHarvest", "runPowerBankHarvest"],
+    ["depositHarvest", "runDepositHarvest"],
+    ["powerCreepLifecycle", "runPowerCreepLifecycle"],
     ["powerCreepControl", "runPowerCreepControl"],
     ["powerSpawnControl", "runPowerSpawnControl"],
     ["roomPlannerConstruction", "runRoomPlannerConstruction"],
     ["linkControl", "runLinkControl"],
-    ["coreDefense", "runCoreDefense"],
-    ["defenseMode", "runDefenseMode"],
-    ["homeDefense", "runHomeDefense"],
-    ["towerControl", "runTowerControl"],
     ["refreshWorkerTasks", "refreshWorkerTasks"],
     ["bootstrapRooms", "bootstrapRooms"],
     ["remoteMining", "runRemoteMining"],
     ["scheduleSpawnTasks", "scheduleSpawnTasks"],
     ["spawnWork", "<inline>"],
     ["creepWork", "<inline>"],
+    ["trafficResolution", "<inline>"],
+    ["empireInventoryShadow", "runEmpireInventoryShadowCheck"],
   ] as const;
 
   function getGameLoopDeclaration(): ts.FunctionDeclaration {
@@ -62,55 +71,35 @@ describe("main loop phase ordering", () => {
     return declaration;
   }
 
-  /** Extract direct top-level cpuProfiler.measure(...) calls from gameLoop in order. */
-  function extractMeasureCalls(): Array<{
-    phase: string;
-    callback: string;
-    call: ts.CallExpression;
-  }> {
-    const calls: Array<{
-      phase: string;
-      callback: string;
-      call: ts.CallExpression;
-    }> = [];
-    for (const statement of getGameLoopDeclaration().body!.statements) {
-      if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) {
-        continue;
-      }
-      const callee = statement.expression.expression;
-      if (
-        !ts.isPropertyAccessExpression(callee) ||
-        !ts.isIdentifier(callee.expression) ||
-        callee.expression.text !== "cpuProfiler" ||
-        callee.name.text !== "measure"
-      ) {
-        continue;
-      }
-      const phaseArgument = statement.expression.arguments[0];
-      const callbackArgument = statement.expression.arguments[1];
-      calls.push({
-        phase:
-          phaseArgument && ts.isStringLiteralLike(phaseArgument)
-            ? phaseArgument.text
-            : "<non-literal-phase>",
-        callback: ts.isIdentifier(callbackArgument)
-          ? callbackArgument.text
-          : ts.isArrowFunction(callbackArgument)
-            ? "<inline>"
-            : "<unsupported-callback>",
-        call: statement.expression,
-      });
-    }
-    return calls;
+  function getProductionPhaseBlock(): ts.Block {
+    const guarded = getGameLoopDeclaration().body!.statements.find(ts.isTryStatement);
+    if (!guarded?.finallyBlock) throw new Error("Treasury lifecycle guard not found");
+    return guarded.tryBlock;
   }
 
-  function containsTryStatement(node: ts.Node): boolean {
-    if (ts.isTryStatement(node)) {
+  function extractMeasureCalls(): Array<{ phase: string; callback: string; callbackNode: ts.Expression }> {
+    const statement = getProductionPhaseBlock().statements.find(node =>
+      ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) && node.expression.expression.getText(mainAst) === "scheduler.runAll");
+    if (!statement || !ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) throw new Error("process table execution missing");
+    const work = statement.expression.arguments[0];
+    if (!ts.isObjectLiteralExpression(work)) throw new Error("process work map missing");
+    const entries = work.properties.filter(ts.isPropertyAssignment).map(property => ({
+      phase: property.name.getText(mainAst), callback: ts.isIdentifier(property.initializer) ? property.initializer.text : "<inline>", callbackNode: property.initializer,
+    }));
+    return RUNTIME_PROCESSES.map(spec => {
+      const entry = entries.find(candidate => candidate.phase === spec.id);
+      if (!entry) throw new Error(`missing phase callback: ${spec.id}`);
+      return entry;
+    });
+  }
+
+  function containsCatchClause(node: ts.Node): boolean {
+    if (ts.isCatchClause(node)) {
       return true;
     }
     let found = false;
     node.forEachChild((child) => {
-      found ||= containsTryStatement(child);
+      found ||= containsCatchClause(child);
     });
     return found;
   }
@@ -127,8 +116,7 @@ describe("main loop phase ordering", () => {
   }
 
   function getInlinePhaseCallback(phase: "spawnWork" | "creepWork"): ts.ArrowFunction {
-    const phaseCall = extractMeasureCalls().find((entry) => entry.phase === phase)?.call;
-    const callback = phaseCall?.arguments[1];
+    const callback = extractMeasureCalls().find((entry) => entry.phase === phase)?.callbackNode;
     if (!callback || !ts.isArrowFunction(callback)) {
       throw new Error(`${phase} inline callback not found`);
     }
@@ -137,7 +125,7 @@ describe("main loop phase ordering", () => {
 
   function expectWrappedForEach(options: {
     phase: "spawnWork" | "creepWork";
-    collection: "spawns" | "creeps";
+    collectionExpression: string;
     entity: "spawn" | "creep";
     wrapper: "measureRoomPhase" | "measureCreep";
     wrapperPrefixArguments: string[];
@@ -158,9 +146,9 @@ describe("main loop phase ordering", () => {
       return;
     }
     const forEachCall = forEachStatement.expression;
-    expect(forEachCall.expression.getText(mainAst)).toBe(
-      `Object.values(Game.${options.collection}).forEach`,
-    );
+    // creepWork/spawnWork 遍历 TickContext 的本 tick 快照（getAllCreeps/
+    // getAllSpawns），而不是各自再扫一遍 Object.values(Game.*)。
+    expect(forEachCall.expression.getText(mainAst)).toBe(options.collectionExpression);
     expect(forEachCall.arguments).toHaveLength(1);
     const entityCallback = forEachCall.arguments[0];
     expect(ts.isArrowFunction(entityCallback)).toBe(true);
@@ -175,7 +163,11 @@ describe("main loop phase ordering", () => {
       return;
     }
     expect(entityCallback.body.statements).toHaveLength(1);
-    const wrapperStatement = entityCallback.body.statements[0];
+    const entityGuard = entityCallback.body.statements[0];
+    expect(ts.isTryStatement(entityGuard) && entityGuard.catchClause !== undefined).toBe(true);
+    if (!ts.isTryStatement(entityGuard)) return;
+    expect(entityGuard.catchClause!.getText(mainAst)).toContain("reportRuntimeError");
+    const wrapperStatement = entityGuard.tryBlock.statements[0];
     expect(ts.isExpressionStatement(wrapperStatement)).toBe(true);
     if (!ts.isExpressionStatement(wrapperStatement)) {
       return;
@@ -206,14 +198,14 @@ describe("main loop phase ordering", () => {
 
     expect(phaseContract).toEqual(canonicalTickPhases);
     expect(new Set(order).size).toBe(order.length);
-    expect(order).toHaveLength(37);
+    expect(order).toHaveLength(43);
   });
 
   it("keeps one-time registrations outside and before gameLoop", () => {
     const gameLoopIndex = mainAst.statements.indexOf(getGameLoopDeclaration());
     const registrations = [
-      "mountAll",
       "registerGlobalApi",
+      "mountAll",
       "registerConsoleCommands",
       "registerProductionApi",
     ];
@@ -235,28 +227,18 @@ describe("main loop phase ordering", () => {
     expect(registrationCalls.every(({ index }) => index < gameLoopIndex)).toBe(true);
   });
 
-  it("keeps fail-fast propagation and flush on the complete success path", () => {
+  it("isolates phase failures and flushes even if Treasury cleanup throws", () => {
     const gameLoop = getGameLoopDeclaration();
-    const statements = gameLoop.body!.statements;
-    const lastStatement = statements[statements.length - 1];
-
-    expect(containsTryStatement(gameLoop)).toBe(false);
+    const lifecycleGuard = gameLoop.body!.statements.find(ts.isTryStatement);
+    expect(lifecycleGuard?.finallyBlock).toBeDefined();
+    expect(containsCatchClause(gameLoop)).toBe(true);
     expect(countCalls(gameLoop, "cpuProfiler.flush")).toBe(1);
-    expect(ts.isExpressionStatement(lastStatement)).toBe(true);
-    if (!ts.isExpressionStatement(lastStatement)) {
-      return;
-    }
-    expect(ts.isCallExpression(lastStatement.expression)).toBe(true);
-    if (!ts.isCallExpression(lastStatement.expression)) {
-      return;
-    }
-    const flushCallee = lastStatement.expression.expression;
-    expect(ts.isPropertyAccessExpression(flushCallee)).toBe(true);
-    if (!ts.isPropertyAccessExpression(flushCallee)) {
-      return;
-    }
-    expect(flushCallee.expression.getText(mainAst)).toBe("cpuProfiler");
-    expect(flushCallee.name.text).toBe("flush");
+    expect(lifecycleGuard!.finallyBlock!.getText(mainAst)).toContain(
+      'runPhase("treasuryEndTick", endTreasuryProductionTick)',
+    );
+    const cleanupGuard = lifecycleGuard!.finallyBlock!.statements.find(ts.isTryStatement);
+    expect(cleanupGuard?.finallyBlock).toBeDefined();
+    expect(countCalls(cleanupGuard!.finallyBlock!, "cpuProfiler.flush")).toBe(1);
     expect(mainSrc).toContain("export const loop = errorMapper(gameLoop);");
   });
 
@@ -266,7 +248,7 @@ describe("main loop phase ordering", () => {
       "utf-8",
     );
     expect(mainSrc).toContain(
-      'cpuProfiler.measure("pixelGenerator", runPixelGenerator)',
+      'pixelGenerator: runPixelGenerator',
     );
     expect(pixelSrc).toContain(
       "PIXEL_GENERATOR_PERMANENTLY_DISABLED = true",
@@ -277,7 +259,7 @@ describe("main loop phase ordering", () => {
   it("spawnWork wraps each spawn.work() with measureRoomPhase", () => {
     expectWrappedForEach({
       phase: "spawnWork",
-      collection: "spawns",
+      collectionExpression: "tickContext.getAllSpawns().forEach",
       entity: "spawn",
       wrapper: "measureRoomPhase",
       wrapperPrefixArguments: ['"spawnWork"', "spawn.room.name"],
@@ -287,10 +269,108 @@ describe("main loop phase ordering", () => {
   it("creepWork wraps each creep.work() with measureCreep", () => {
     expectWrappedForEach({
       phase: "creepWork",
-      collection: "creeps",
+      collectionExpression: "tickContext.getAllCreeps().forEach",
       entity: "creep",
       wrapper: "measureCreep",
       wrapperPrefixArguments: ["creep"],
     });
+  });
+});
+
+describe("主循环异常隔离", () => {
+  beforeEach(() => {
+    resetRuntimeServices(); resetProcessSchedulerForTest();
+    Game.cpu = { ...Game.cpu, bucket: 10000, limit: 120, tickLimit: 500, getUsed: jest.fn(() => 0) };
+    Memory.runtime = {};
+  });
+  // 运行实际 main.ts 编排；隔离游戏模块副作用，用依赖替身注入异常。
+  function loadLoop(options: { failPhase?: string; begin?: boolean; flushThrows?: boolean } = {}) {
+    resetProcessSchedulerForTest();
+    createProcessScheduler(() => undefined, () => undefined).finish();
+    Game.time += 3;
+    const phases: string[] = [];
+    const reportRuntimeError = jest.fn();
+    const creepWorks = [jest.fn(() => { throw new Error("creep 失败"); }), jest.fn()];
+    const spawnWorks = [jest.fn(() => { throw "spawn 失败"; }), jest.fn()];
+    const flush = jest.fn(() => {
+      if (options.flushThrows) throw new Error("flush 失败");
+    });
+    const profiler = {
+      measure: (phase: string, work: () => unknown) => {
+        phases.push(phase);
+        if (phase === options.failPhase) throw new Error(`${phase} 失败`);
+        return work();
+      },
+      measureCreep: (_creep: Creep, work: () => void) => work(),
+      measureRoomPhase: (_phase: string, _room: string, work: () => void) => work(),
+      flush,
+    };
+    const treasuryEnd = jest.fn();
+    const memoryBegin = jest.fn();
+    const memoryFinish = jest.fn();
+    const dependencies: Record<string, unknown> = {
+      errorMapper: (next: () => void) => next,
+      reportRuntimeError,
+      isPermitChainStorageUnavailableError: () => false,
+      beginMemoryStorageTick: memoryBegin,
+      finishMemoryStorageTick: memoryFinish,
+      createTickCpuProfiler: () => profiler,
+      createProcessScheduler,
+      getTickContextService: () => ({
+        getAllSpawns: () => spawnWorks.map((work, index) => ({ name: `spawn${index}`, room: { name: "E1N1" }, work })),
+        getAllCreeps: () => creepWorks.map((work, index) => ({ name: `creep${index}`, work })),
+      }),
+      beginTreasuryProductionTick: () => options.begin ?? true,
+      endTreasuryProductionTick: treasuryEnd,
+    };
+    const exports: { loop?: () => void } = {};
+    const source = readFileSync(resolve(__dirname, "main.ts"), "utf8");
+    const compiled = ts.transpileModule(source, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2019 },
+    }).outputText;
+    const { runInNewContext } = require("node:vm") as typeof import("node:vm");
+    runInNewContext(compiled, {
+      exports,
+      require: () => new Proxy({}, { get: (_target, name: string) => dependencies[name] ?? (() => undefined) }),
+    });
+    return { loop: exports.loop!, phases, reportRuntimeError, creepWorks, spawnWorks, treasuryEnd, flush, memoryBegin, memoryFinish };
+  }
+
+  it("每个 phase 抛错后仍执行后续 phase 和收尾", () => {
+    const baseline = loadLoop();
+    baseline.loop();
+    for (const failPhase of baseline.phases) {
+      const runtime = loadLoop({ failPhase });
+      expect(() => runtime.loop()).not.toThrow();
+      // begin 异常时没有成功开启 Treasury 生命周期，因此不调用 end。
+      const dependent = failPhase === "marketSalePreflight" ? ["homeDefenseSupply", "resourceControl", "marketSaleAutomation"] : [];
+      expect(runtime.phases).toEqual(baseline.phases.filter(phase => !dependent.includes(phase) &&
+        !(failPhase === "treasuryBeginTick" && phase === "treasuryEndTick")));
+      expect(runtime.flush).toHaveBeenCalledTimes(1);
+      expect(runtime.memoryBegin).toHaveBeenCalledTimes(1);
+      expect(runtime.memoryFinish).toHaveBeenCalledTimes(1);
+      expect(runtime.reportRuntimeError).toHaveBeenCalledWith(`phase:${failPhase}`, expect.anything());
+      if (failPhase !== "spawnWork") expect(runtime.spawnWorks[1]).toHaveBeenCalledTimes(1);
+      if (failPhase !== "creepWork") expect(runtime.creepWorks[1]).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("单只 creep 和单个 spawn 异常不阻断其它实体，并记录身份", () => {
+    const runtime = loadLoop();
+    runtime.loop();
+    expect(runtime.spawnWorks[1]).toHaveBeenCalledTimes(1);
+    expect(runtime.creepWorks[1]).toHaveBeenCalledTimes(1);
+    expect(runtime.reportRuntimeError).toHaveBeenCalledWith("spawn:spawn0", "spawn 失败");
+    expect(runtime.reportRuntimeError).toHaveBeenCalledWith("creep:creep0", expect.anything());
+    expect(runtime.treasuryEnd).toHaveBeenCalledTimes(1);
+    expect(runtime.flush).toHaveBeenCalledTimes(1);
+  });
+
+  it("未开启 Treasury 时不结束生命周期，flush 自身异常也可报告", () => {
+    const runtime = loadLoop({ begin: false, flushThrows: true });
+    expect(() => runtime.loop()).not.toThrow();
+    expect(runtime.treasuryEnd).not.toHaveBeenCalled();
+    expect(runtime.reportRuntimeError).toHaveBeenCalledWith("cpuProfiler.flush", expect.anything());
+    expect(runtime.memoryFinish).toHaveBeenCalledTimes(1);
   });
 });

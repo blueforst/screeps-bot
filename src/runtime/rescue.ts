@@ -1,3 +1,8 @@
+import { creepEnergyCapacity } from "@/runtime/spawnEnergy";
+import { createTaskLifecycle } from "@/runtime/taskLifecycle";
+import { retireCreep } from "@/runtime/retirement";
+import { isDue } from "@/runtime/cadence";
+import { ensureConfigStore, getBodyCost, getLiveCreepsByConfig, isConfigSpawning as hasSpawningConfig, removeQueuedSpawnConfig } from "@/runtime/spawnHelpers";
 import { spawnProfiles } from "@/config/spawnProfiles";
 import { getCreepConfigService, getMemoryService, getTickContextService } from "@/runtime/runtimeServices";
 import { isDefenseMode } from "@/runtime/defenseMode";
@@ -16,16 +21,12 @@ interface RescueTask {
 
 const RESCUE_WORKER_COUNT = 3;
 
-function getBodyCost(body: BodyPartConstant[]): number {
-  return body.reduce((sum, part) => sum + BODYPART_COST[part], 0);
-}
-
 function hasRescueProductionCapability(spawn: StructureSpawn): boolean {
   const minimumRequiredEnergyCapacity = Math.max(
     getBodyCost(spawnProfiles.colonizerHarvester(spawn.room)),
     getBodyCost([WORK, CARRY, MOVE]),
   );
-  return spawn.isActive() && spawn.room.energyCapacityAvailable >= minimumRequiredEnergyCapacity;
+  return spawn.isActive() && creepEnergyCapacity(spawn.room) >= minimumRequiredEnergyCapacity;
 }
 
 function ensureRescueStore(): Record<string, RescueTask> {
@@ -34,10 +35,6 @@ function ensureRescueStore(): Record<string, RescueTask> {
     data.rescue = {};
   }
   return data.rescue;
-}
-
-function ensureConfigStore(): Record<string, import("@/types/system").CreepConfig> {
-  return getMemoryService().getCreepConfigStore();
 }
 
 function getOwnedSpawnRooms(): string[] {
@@ -99,33 +96,13 @@ function getTaskConfigNames(task: RescueTask): string[] {
   return Object.keys(getCreepConfigService().list(prefix));
 }
 
-function getLiveCreepsByConfig(configName: string): Creep[] {
-  return getTickContextService().getCreepsByConfigName(configName);
-}
-
-function isConfigSpawning(configName: string): boolean {
-  const creepMemory = Memory.creeps || {};
-  const tickContext = getTickContextService();
-  for (const room of tickContext.getMyRooms()) {
-    for (const spawn of tickContext.getSpawnsByRoom(room.name)) {
-      if (!spawn.spawning) continue;
-      if (creepMemory[spawn.spawning.name]?.configName === configName) return true;
-    }
-  }
-  return false;
-}
+function isConfigSpawning(configName: string): boolean { return hasSpawningConfig(configName, getTickContextService().getAllSpawns()); }
 
 function upsertConfig(configName: string, config: import("@/types/system").CreepConfig): void {
-  ensureConfigStore()[configName] = config;
+  getCreepConfigService().set(configName, config);
 }
 
-function removeQueuedConfig(task: RescueTask, configName: string): void {
-  for (const spawn of getTickContextService().getSpawnsByRoom(task.sourceRoom)) {
-    if (spawn.memory.spawnList) {
-      spawn.memory.spawnList = spawn.memory.spawnList.filter((name) => name !== configName);
-    }
-  }
-}
+function removeQueuedConfig(task: RescueTask, configName: string): void { removeQueuedSpawnConfig(getTickContextService().getSpawnsByRoom(task.sourceRoom), configName); }
 
 function ensureRescueHarvester(task: RescueTask, sourceId: Id<Source>): void {
   const configName = getTaskConfigName(task, "harvester", sourceId);
@@ -147,7 +124,7 @@ function ensureRescueWorker(task: RescueTask, index: number): void {
   });
 }
 
-function cleanupRescueConfigs(task: RescueTask): boolean {
+function cleanupRescueConfigs(task: RescueTask, recall = false): boolean {
   const configNames = getTaskConfigNames(task);
   const store = ensureConfigStore();
   let removedAll = true;
@@ -157,9 +134,14 @@ function cleanupRescueConfigs(task: RescueTask): boolean {
 
     const config = store[configName];
     if (config?.roomName) {
-      delete config.roomName;
+      getCreepConfigService().detachSpawn(configName);
     }
 
+    if (recall) {
+      for (const creep of [...getLiveCreepsByConfig(configName)]) {
+        retireCreep(creep, { owner: "colonization", mode: "recycle", roomName: task.sourceRoom });
+      }
+    }
     if (isConfigSpawning(configName)) {
       removedAll = false;
       continue;
@@ -172,7 +154,7 @@ function cleanupRescueConfigs(task: RescueTask): boolean {
     }
 
     if (store[configName]) {
-      delete store[configName];
+      getCreepConfigService().remove(configName);
     }
   }
 
@@ -214,7 +196,7 @@ function processRescueTask(task: RescueTask): void {
   if (hasOwnedSpawnInTargetRoom(task)) {
     const targetRoomRcl = Game.rooms[task.targetRoom]?.controller?.level ?? 0;
     if (targetRoomRcl >= 3) {
-      task.status = "managed";
+      taskLifecycle.transition(task, "managed");
       const cleaned = cleanupRescueConfigs(task);
       if (cleaned) {
         const store = ensureRescueStore();
@@ -255,11 +237,13 @@ function processRescueTask(task: RescueTask): void {
 function upsertRescueTask(flag: Flag): boolean {
   const targetRoom = flag.pos.roomName;
   const preferredRoom = getPreferredSourceFromFlagName(flag.name);
-  const sourceRoom = selectSourceRoom(targetRoom, preferredRoom);
+  const previousSource = Memory.data?.rescue?.[targetRoom]?.sourceRoom;
+  const sourceRoom = previousSource && Game.rooms[previousSource]?.controller?.my && getTickContextService().getSpawnsByRoom(previousSource).length > 0
+    ? previousSource : selectSourceRoom(targetRoom, preferredRoom);
 
   if (!sourceRoom) return false;
 
-  if (getTickContextService().getSpawnsByRoom(targetRoom).length > 0) {
+  if (!Memory.data?.rescue?.[targetRoom] && getTickContextService().getSpawnsByRoom(targetRoom).length > 0) {
     console.log(`[rescue] flag ignored: ${flag.name} target=${targetRoom} reason=spawn_exists`);
     flag.remove();
     return true;
@@ -299,7 +283,7 @@ export function runRescueByFlag(): void {
   const flags = getRescueFlags();
   for (const flag of flags) {
     const scheduled = upsertRescueTask(flag);
-    if (!scheduled && Game.time % 100 === 0) {
+    if (!scheduled && isDue(`rescue.retry:${flag.name}`, 100)) {
       console.log(`[rescue] flag pending: ${flag.name} room=${flag.pos.roomName} reason=no_source_room`);
     }
   }
@@ -307,9 +291,10 @@ export function runRescueByFlag(): void {
   const store = ensureRescueStore();
   for (const task of Object.values(store)) {
     if (!Game.flags[task.flagName]) {
-      cleanupRescueConfigs(task);
-      delete store[task.targetRoom];
-      console.log(`[rescue] cancelled: ${task.targetRoom} flag removed by player`);
+      if (cleanupRescueConfigs(task, true)) {
+        delete store[task.targetRoom];
+        console.log(`[rescue] cancelled: ${task.targetRoom} flag removed by player`);
+      }
       continue;
     }
 
@@ -322,4 +307,18 @@ export function runRescueByFlag(): void {
     processRescueTask(task);
     task.updatedAt = Game.time;
   }
+}
+
+const TASK_STATUSES = ["bootstrapping","managed"] as const;
+const taskLifecycle = createTaskLifecycle<RescueStatus, RescueTask>("rescue", { bootstrapping: TASK_STATUSES, managed: TASK_STATUSES }, task => task.targetRoom);
+
+/** 母房消失先停止生产，保留活体/出生所有权，引用归零后才删除任务。 */
+export function cleanupRescueTasks(ownedRooms: ReadonlySet<string>): number {
+  const store = Memory.data?.rescue;
+  if (!store) return 0;
+  let removed = 0;
+  for (const [target, task] of Object.entries(store)) {
+    if (!ownedRooms.has(task.sourceRoom) && cleanupRescueConfigs(task)) { delete store[target]; removed++; }
+  }
+  return removed;
 }

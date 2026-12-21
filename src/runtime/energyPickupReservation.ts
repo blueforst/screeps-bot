@@ -1,10 +1,11 @@
+import { resolveRoomEnergyPolicyForRoom } from "@/runtime/roomEnergyPolicy";
 import {
   ensureCreepAssignmentState,
   getCreepAssignmentState,
 } from "@/runtime/creepAssignmentState";
 
 const RESERVATION_TTL = 12;
-export const TERMINAL_ENERGY_PICKUP_RESERVE = 50_000;
+export const TERMINAL_ENERGY_PICKUP_RESERVE = 25_000;
 
 type PickupTargetKind = "resource" | "structure";
 type PickupTarget = Resource | AnyStoreStructure | Tombstone | Ruin;
@@ -43,10 +44,10 @@ function ensurePickupReservationStore(): PickupReservationStore {
   return runtimeGlobal.__pickupReservations;
 }
 
-function getTerminalEnergyReserve(options?: PickupAvailabilityOptions): number {
+function getTerminalEnergyReserve(options?: PickupAvailabilityOptions, roomName?: string): number {
   const configured = options?.terminalEnergyReserve;
   if (configured === undefined || !Number.isFinite(configured)) {
-    return TERMINAL_ENERGY_PICKUP_RESERVE;
+    return roomName ? resolveRoomEnergyPolicyForRoom(roomName).terminalEnergyReserve : TERMINAL_ENERGY_PICKUP_RESERVE;
   }
   return Math.max(0, Math.floor(configured));
 }
@@ -62,7 +63,7 @@ export function getPickupTargetEnergyAmount(
   if ("store" in target) {
     const amount = target.store.getUsedCapacity(RESOURCE_ENERGY);
     if ((target as Structure).structureType === STRUCTURE_TERMINAL) {
-      return Math.max(0, amount - getTerminalEnergyReserve(options));
+      return Math.max(0, amount - getTerminalEnergyReserve(options, (target as StructureTerminal).room?.name));
     }
     return amount;
   }
@@ -101,7 +102,6 @@ function ensureReservationEntry(
     };
     store[targetId] = entry;
   }
-  cleanupClaims(entry);
   return entry;
 }
 
@@ -163,28 +163,26 @@ function setReservedTargetMemory(creep: Creep, target: PickupTarget): void {
   assignmentState.energyPickupRoomName = target.pos.roomName;
 }
 
+/** 只扣除其他在场单位尚有效的份额，供选点和实际预约共用。 */
+export function getAvailablePickupEnergy(creep: Creep, target: PickupTarget, options?: PickupAvailabilityOptions): number {
+  const available = getPickupTargetEnergyAmount(target, options);
+  const entry = runtimeGlobal.__pickupReservations?.[target.pos.roomName]?.[target.id];
+  if (!entry || entry.kind !== getTargetKind(target)) return available;
+  cleanupClaims(entry);
+  let reservedByOthers = 0;
+  for (const [creepName, claim] of Object.entries(entry.claims)) {
+    if (creepName !== creep.name) reservedByOthers += claim.amount;
+  }
+  return Math.max(0, available - reservedByOthers);
+}
+
 export function reservePickupTarget(
   creep: Creep,
   target: PickupTarget,
   desiredAmount: number,
   options?: PickupAvailabilityOptions,
 ): boolean {
-  const available = getPickupTargetEnergyAmount(target, options);
-  if (available <= 0) {
-    return false;
-  }
-
-  const targetKind = getTargetKind(target);
-  const entry = ensureReservationEntry(target.pos.roomName, target.id, targetKind);
-
-  let reservedByOthers = 0;
-  for (const [creepName, claim] of Object.entries(entry.claims)) {
-    if (creepName !== creep.name) {
-      reservedByOthers += claim.amount;
-    }
-  }
-
-  const availableForThisCreep = Math.max(0, available - reservedByOthers);
+  const availableForThisCreep = getAvailablePickupEnergy(creep, target, options);
   const wanted = Math.max(0, desiredAmount);
   if (wanted <= 0) {
     return false;
@@ -195,7 +193,17 @@ export function reservePickupTarget(
   }
 
   const claimAmount = Math.min(availableForThisCreep, wanted);
+  // 地面拾取不能指定数量，须能预约原生 pickup 会一次拿走的全部能量。
+  const targetKind = getTargetKind(target);
+  if (targetKind === "resource" && claimAmount < Math.min((target as Resource).amount, creep.store.getFreeCapacity(RESOURCE_ENERGY))) {
+    return false;
+  }
 
+  const previous = getCreepAssignmentState(creep.name);
+  if (previous?.energyPickupTargetId && (previous.energyPickupTargetId !== target.id || previous.energyPickupRoomName !== target.pos.roomName)) {
+    releasePickupReservation(creep);
+  }
+  const entry = ensureReservationEntry(target.pos.roomName, target.id, targetKind);
   entry.claims[creep.name] = {
     amount: claimAmount,
     until: Game.time + RESERVATION_TTL,
@@ -261,6 +269,12 @@ export function getReservedPickupTarget(
     target = Game.getObjectById(targetId as Id<AnyStoreStructure | Tombstone | Ruin>);
   }
 
+  if (target && target.pos.roomName !== creep.room.name) {
+    // 兼容只记录目标 ID 的旧预约，用目标所在房释放原来的份额。
+    assignmentState.energyPickupRoomName ??= target.pos.roomName;
+    releasePickupReservation(creep, targetId);
+    return null;
+  }
   if (!target || getPickupTargetEnergyAmount(target, options) <= 0) {
     releasePickupReservation(creep, targetId);
     return null;

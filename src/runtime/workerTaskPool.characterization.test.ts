@@ -1,3 +1,5 @@
+import { cadenceOffset, isDue } from "@/runtime/cadence";
+const cadenceTick = (tick: number): number => tick + cadenceOffset("workerTasks.refresh", 3);
 jest.mock("@/runtime/defenseMode", () => ({
   isDefenseMode: jest.fn(() => false),
 }));
@@ -17,6 +19,7 @@ import { getCreepConfigService } from "@/runtime/runtimeServices";
 import { getSafeZone } from "@/runtime/safeZone";
 import {
   assignWorkerTask,
+  deferUnreachableWorkerTask,
   cleanupWorkerTaskBoard,
   clearWorkerTaskBoardForTest,
   getAssignedWorkerTaskId,
@@ -26,6 +29,7 @@ import {
   refreshWorkerTasks,
   releaseWorkerTask,
 } from "@/runtime/workerTaskPool";
+import { getDesiredWorkerCount } from "@/runtime/roomWorkforce";
 import type { RoleName, WorkerTask } from "@/types/system";
 
 type RuntimeGlobal = typeof global & {
@@ -206,6 +210,25 @@ describe("workerTaskPool legacy dispatch characterization", () => {
     return publishTask(createTask(id, roomName, targetId, overrides));
   }
 
+  it("无路工地仅对失败工人暂停 50 tick，其它工人可接手且到期重试", () => {
+    Game.time = cadenceTick(100);
+    const worker = createCreep("blocked-worker", "W1N1");
+    const other = createCreep("other-worker", "W1N1");
+    Game.creeps = { [worker.name]: worker, [other.name]: other };
+    const task = addCandidate("W1N1", "build:blocked", "blocked", 20, 20);
+    expect(assignWorkerTask(worker)).toBe(task);
+    deferUnreachableWorkerTask(worker, task);
+    expect(task.assignedCreeps).not.toContain(worker.name);
+    for (const tick of [101, 120, 149]) {
+      Game.time = cadenceTick(tick);
+      expect(assignWorkerTask(worker)).toBeNull();
+    }
+    expect(assignWorkerTask(other)).toBe(task);
+    releaseWorkerTask(other);
+    Game.time = cadenceTick(150);
+    expect(assignWorkerTask(worker)).toBe(task);
+  });
+
   it("routes ordinary workers to config home, colonizers to their physical room, and missing configs to the physical room", () => {
     configure("ordinary-config", "worker", "W1N1");
     configure("colonizer-config", "colonizerWorker", "W1N1");
@@ -333,9 +356,105 @@ describe("workerTaskPool legacy refresh and cleanup characterization", () => {
     }
   }
 
+  it("图11第25651 tick，双矿回款且墙体稳固时把在岗修理工转去升级", () => {
+    const structures: Structure[] = [];
+    const room = createOwnedRoom("E13S17", { level: 3, structures, myStructures: structures });
+    Object.assign(room.controller!, { id: "8d66e075407b05daffcbc9f1", pos: createPos(room.name, 36, 21) });
+    Object.assign(room, { energyAvailable: 102, energyCapacityAvailable: 800 });
+    const walls = [
+      ["ab6a0903a51ec8d", 93501, 47, 19],
+      ["a2ba09079dc2db2", 94101, 47, 20],
+      ["20e809080806252", 91501, 47, 21],
+      ["5ac5091007a9d00", 82901, 47, 22],
+      ["394009103e48357", 84101, 47, 23],
+      ["db60091562518a5", 83201, 41, 7],
+      ["49910915e2fa92b", 83801, 42, 7],
+      ["563a091b74da8d7", 85901, 42, 6],
+      ["fe57091c2ddcc21", 83501, 20, 48],
+      ["8d9f09228d75168", 93701, 3, 19],
+      ["a18a09228d7d1af", 85001, 4, 19],
+      ["42dc09296f1272b", 103101, 6, 19],
+      ["99c30929b251e8b", 77301, 5, 19],
+      ["7e5b0930fbfcb5d", 83401, 7, 11],
+      ["9e310930fbff91c", 81601, 8, 11],
+      ["0cd10933d36a9de", 108601, 33, 19],
+      ["1e3e0934193003e", 115601, 31, 20],
+      ["cd6a093cc1a2f46", 85601, 33, 21],
+      ["214b093cf7d11e2", 77201, 32, 19],
+      ["e1be094101eb82c", 107201, 34, 22],
+    ] as const;
+    for (const [id, hits, x, y] of walls) {
+      structures.push({ id, room, my: true, hits, hitsMax: 1_000_000, pos: createPos(room.name, x, y),
+        structureType: STRUCTURE_RAMPART } as StructureRampart);
+    }
+    const tower = { id: "386f07c9d6739d6", room, my: true, pos: createPos(room.name, 4, 23),
+      structureType: STRUCTURE_TOWER, store: { energy: 790 }, isActive: () => true };
+    structures.push(tower as unknown as StructureTower);
+    registerRoomTargets(room);
+
+    Game.time = 25651;
+    Game.gcl = { level: 1, progress: 163355, progressTotal: 1000000 };
+    Memory.cfg = { ...Memory.cfg, remoteMining: { earlyRooms: [room.name] } };
+    const mine = { sourceRoom: room.name, targetRoom: "E13S16", sourceIds: ["92489553d4356657fd9da42a", "92046d866d32c424ba56022e"] as Id<Source>[],
+      status: "active" as const, assignedAt: 60, updatedAt: 303, lastHomeUnloadAt: 25593 };
+    Memory.data.remoteMining = { E13S16: mine };
+    const crew = [
+      ["worker-24228", 33, 21, 0],
+      ["worker-24519", 9, 21, 1],
+      ["worker-24656", 35, 21, 2],
+      ["worker-25189", 34, 20, 3],
+    ] as const;
+    for (const [name, x, y, slot] of crew) {
+      Game.creeps[name] = createCreep(name, room.name, x, y, room.name + ":worker:" + slot);
+    }
+    const actor = Game.creeps["worker-24519"];
+    const wall = objects["42dc09296f1272b"] as StructureRampart;
+    const repair = publishTask(createTask("repair:" + wall.id, room.name, wall.id, {
+      type: "repair", repairMode: "normal", priority: 320, repairTargetHits: 126301, maxAssignees: 1,
+      assignedCreeps: [actor.name],
+    }));
+    const upgrade = publishTask(createTask("upgrade:" + room.controller!.id, room.name, room.controller!.id, {
+      type: "upgrade", priority: 300, maxAssignees: 4, assignedCreeps: ["worker-24228", "worker-25189", "worker-24656"],
+    }));
+    for (const task of [repair, upgrade]) {
+      for (const name of task.assignedCreeps) ensureCreepAssignmentState(name).taskId = task.id;
+    }
+    expect(assignWorkerTask(actor)?.id).toBe(repair.id);
+    refreshWorkerTasks();
+    expect(assignWorkerTask(actor)?.id).toBe(upgrade.id);
+    expect(getDesiredWorkerCount(room)).toBe(4);
+
+    const nextChoice = () => {
+      releaseWorkerTask(actor);
+      Game.time += 3;
+      refreshWorkerTasks();
+      return assignWorkerTask(actor)?.type;
+    };
+    Object.assign(mine, { lastHomeUnloadAt: Game.time - CREEP_LIFE_TIME - 1 });
+    expect(nextChoice()).toBe("repair");
+    Object.assign(mine, { lastHomeUnloadAt: Game.time, status: "suspended" });
+    expect(nextChoice()).toBe("repair");
+    Object.assign(mine, { status: "active" });
+    Object.assign(mine, { lastDefenseThreatAt: Game.time });
+    expect(nextChoice()).toBe("repair");
+    Object.assign(mine, { lastDefenseThreatAt: undefined });
+    tower.store.energy = 0;
+    expect(nextChoice()).toBe("repair");
+    tower.store.energy = 790;
+    Object.assign(wall, { hits: 49_000 });
+    expect(nextChoice()).toBe("repair");
+    (isDefenseMode as jest.Mock).mockReturnValue(true);
+    Object.assign(wall, { hits: 103_101 });
+    expect(nextChoice()).toBe("repair");
+    (isDefenseMode as jest.Mock).mockReturnValue(false);
+    expect(nextChoice()).toBe("upgrade");
+    deferUnreachableWorkerTask(actor, upgrade);
+    expect(assignWorkerTask(actor)?.type).toBe("repair");
+  });
+
   it("honors refresh cadence and stable identity across reset while cleaning dead ownership", () => {
     resetRefreshScenario();
-    Game.time = 3;
+    Game.time = cadenceTick(3);
     const cadenceSites: ConstructionSite[] = [];
     const cadenceRoom = createOwnedRoom("W1N1", {
       level: 5,
@@ -349,19 +468,19 @@ describe("workerTaskPool legacy refresh and cleanup characterization", () => {
 
     clearWorkerTaskBoardForTest();
     delete (global as RuntimeGlobal).__runtimeServices;
-    Game.time = 4;
+    Game.time = cadenceTick(4);
     refreshWorkerTasks();
     expect((global as RuntimeGlobal).__workerTaskBoard).toBeUndefined();
     expect(peekWorkerTaskBoard()).toEqual({});
-    Game.time = 6;
+    Game.time = cadenceTick(6);
     refreshWorkerTasks();
     expect(getWorkerTasksByRoom(cadenceRoom.name)["build:cadence-site"]).toMatchObject({
       id: "build:cadence-site",
-      updatedAt: 6,
+      updatedAt: cadenceTick(6),
     });
 
     resetRefreshScenario();
-    Game.time = 3;
+    Game.time = cadenceTick(3);
     const stableSites: ConstructionSite[] = [];
     const stableRoom = createOwnedRoom("W2N2", {
       level: 5,
@@ -380,16 +499,16 @@ describe("workerTaskPool legacy refresh and cleanup characterization", () => {
     ensureCreepAssignmentState(creep.name).taskId = original.id;
     original.assignedCreeps = [creep.name];
     (stableSite as ConstructionSite & { progress: number }).progress = 1_500;
-    Game.time = 6;
+    Game.time = cadenceTick(6);
     refreshWorkerTasks();
     const refreshed = getWorkerTasksByRoom(stableRoom.name)[original.id];
     expect(refreshed).toBe(original);
-    expect(refreshed).toMatchObject({ requiredWork: 1_500, updatedAt: 6 });
+    expect(refreshed).toMatchObject({ requiredWork: 1_500, updatedAt: cadenceTick(6) });
     expect(refreshed.assignedCreeps).toEqual([creep.name]);
     expect(getAssignedWorkerTaskId(creep.name)).toBe(original.id);
 
     resetRefreshScenario();
-    Game.time = 3;
+    Game.time = cadenceTick(3);
     const cleanupSites: ConstructionSite[] = [];
     const cleanupRoom = createOwnedRoom("W3N3", { constructionSites: cleanupSites });
     const cleanupSite = createConstructionSite("cleanup-site", cleanupRoom, 20, 20);
@@ -404,7 +523,7 @@ describe("workerTaskPool legacy refresh and cleanup characterization", () => {
       "W9N9",
       "missing-target",
     );
-    Game.time = 6;
+    Game.time = cadenceTick(6);
     refreshWorkerTasks();
     expect(cleanupTask.assignedCreeps).toEqual([]);
     expect(getCreepAssignmentState("DeadWorker")?.taskId).toBe(cleanupTask.id);

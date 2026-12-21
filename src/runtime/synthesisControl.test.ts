@@ -1,3 +1,5 @@
+import { cadenceOffset, isDue } from "@/runtime/cadence";
+const cadenceTick = (tick: number): number => tick + cadenceOffset("resourceControl.plan", 10);
 import {
   getLastSynthesisTransferTaskIndexDiagnostics,
   runSynthesisControl,
@@ -37,6 +39,7 @@ import {
   getTerminalActionClaims,
 } from "@/runtime/marketActionArbiter";
 import { runResourceControl } from "@/runtime/resourceControl";
+import { resetRuntimeIsolationForTest } from "@/runtime/runtimeIsolation";
 
 type RuntimeGlobal = typeof global & {
   __runtimeServices?: unknown;
@@ -238,7 +241,7 @@ function runSynthesisResourceControlAuthorityTwin(
   clearLocalCarrierDestinationCapacityForTest();
   resetLogisticsShadowCpuForTest();
   resetRuntimeServices();
-  Game.time = 10;
+  Game.time = cadenceTick(10);
   Memory.cfg = {
     synthesisControl: {
       enabled: true,
@@ -261,7 +264,8 @@ function runSynthesisResourceControlAuthorityTwin(
   (Memory.cfg.resourceControl as unknown as {
     logistics: { schemaVersion: 1; mode: "disabled" | "shadow"; canaryScopes: [] };
   }).logistics = { schemaVersion: 1, mode, canaryScopes: [] };
-  Memory.runtime = undefined;
+  // 两次实验从同一持久队列身份开始，只让 mode 成为变量；仍比较全部事件和游标。
+  Memory.runtime = { events: { epoch: "synthesis-authority-twin", nextSequence: 1, dropped: 0, entries: [] } };
   Memory.rooms = {};
   Memory.data = undefined;
   Game.spawns = {};
@@ -288,8 +292,8 @@ function runSynthesisResourceControlAuthorityTwin(
     mineralType: RESOURCE_HYDROGEN,
     storageEnergy: 300_000,
     terminalResources: {
-      [RESOURCE_UTRIUM]: 5_000,
-      [RESOURCE_HYDROGEN]: 5_000,
+      [RESOURCE_UTRIUM]: 10_000,
+      [RESOURCE_HYDROGEN]: 10_000,
     },
   });
   Game.rooms = { [hubRoom.name]: hubRoom, [donorRoom.name]: donorRoom };
@@ -345,7 +349,7 @@ describe("runSynthesisControl hub import guard", () => {
   beforeEach(() => {
     resetLogisticsShadowCpuForTest();
     resetRuntimeServices();
-    Game.time = 10;
+    Game.time = cadenceTick(10);
     Memory.cfg = {
       synthesisControl: {
         enabled: true,
@@ -403,8 +407,8 @@ describe("runSynthesisControl hub import guard", () => {
       mineralType: RESOURCE_HYDROGEN,
       storageEnergy: 300000,
       terminalResources: {
-        [RESOURCE_UTRIUM]: 5000,
-        [RESOURCE_HYDROGEN]: 5000,
+        [RESOURCE_UTRIUM]: 10000,
+        [RESOURCE_HYDROGEN]: 10000,
       },
     });
     Game.rooms[hubRoom.name] = hubRoom;
@@ -482,9 +486,9 @@ describe("runSynthesisControl hub import guard", () => {
     );
     expect(publishedSnapshot).toEqual(expect.objectContaining({
       producer: SYNTHESIS_ROOM_LOGISTICS_PRODUCER,
-      observedAt: 510,
-      expiresAt: 540,
-      epochRevision: expect.stringContaining("synthesis-room-epoch/v1:510:"),
+      observedAt: cadenceTick(510),
+      expiresAt: cadenceTick(540),
+      epochRevision: expect.stringContaining(`synthesis-room-epoch/v1:${cadenceTick(510)}:`),
       epochFingerprint: expect.stringContaining("synthesis-room-epoch/v1:"),
       captureCpuUsed: expect.any(Number),
       indexBuildCount: 1,
@@ -511,7 +515,7 @@ describe("runSynthesisControl hub import guard", () => {
       desiredAmount: 500,
       priorityClass: "production",
       revision: 1,
-      observedAt: 510,
+      observedAt: cadenceTick(510),
     }));
     expect(utriumObservation).toEqual(expect.objectContaining({
       localAmount: 0,
@@ -531,7 +535,7 @@ describe("runSynthesisControl hub import guard", () => {
       active: true,
       desiredAmount: 500,
       revision: 1,
-      observedAt: 510,
+      observedAt: cadenceTick(510),
     }));
     expect(hydrogenObservation).toEqual(expect.objectContaining({
       localAmount: 0,
@@ -546,7 +550,7 @@ describe("runSynthesisControl hub import guard", () => {
       legacyFeeDelta: 200,
     }));
 
-    Game.time = 520;
+    Game.time = cadenceTick(520);
     runSynthesisControl();
     const coveredShadow = peekLogisticsControlStore();
     expect(coveredShadow).toEqual(expect.objectContaining({ ok: true }));
@@ -559,7 +563,7 @@ describe("runSynthesisControl hub import guard", () => {
     );
     expect(coveredIntents).toHaveLength(2);
     expect(coveredIntents.every(
-      (intent) => intent.active && intent.revision === 1 && intent.observedAt === 520,
+      (intent) => intent.active && intent.revision === 1 && intent.observedAt === cadenceTick(520),
     )).toBe(true);
     expect(coveredObservations).toHaveLength(2);
     expect(coveredObservations.every(
@@ -572,7 +576,7 @@ describe("runSynthesisControl hub import guard", () => {
     expect(Object.values(coveredShadow.store.producerSnapshots).find(
       (snapshot) => snapshot.producer === SYNTHESIS_ROOM_LOGISTICS_PRODUCER,
     )).toEqual(expect.objectContaining({
-      observedAt: 520,
+      observedAt: cadenceTick(520),
       total: 2,
       emitted: 2,
       dropped: 0,
@@ -582,7 +586,7 @@ describe("runSynthesisControl hub import guard", () => {
     expect(mergeResult.task.amount).toBe(500);
 
     Memory.cfg.resourceControl!.sampleInterval = 15;
-    Game.time = 530;
+    Game.time = cadenceTick(530);
     runSynthesisControl();
     expect(getLastSynthesisTransferTaskIndexDiagnostics()).toEqual({
       storeScanCount: 1,
@@ -594,10 +598,11 @@ describe("runSynthesisControl hub import guard", () => {
     if (!misalignedShadow.ok) return;
     expect(Object.values(misalignedShadow.store.latestIntents)).toHaveLength(2);
     expect(Object.values(misalignedShadow.store.producerSnapshots)[0])
-      .toEqual(expect.objectContaining({ observedAt: 520, total: 2 }));
+      .toEqual(expect.objectContaining({ observedAt: cadenceTick(520), total: 2 }));
 
     Memory.cfg.synthesisControl!.rooms!.W1N1.reactions = [];
-    Game.time = 540;
+    const withdrawnAt = 540 + cadenceOffset("resourceControl.plan", 30);
+    Game.time = withdrawnAt;
     runSynthesisControl();
     const withdrawnShadow = peekLogisticsControlStore();
     expect(withdrawnShadow).toEqual(expect.objectContaining({ ok: true }));
@@ -611,7 +616,7 @@ describe("runSynthesisControl hub import guard", () => {
     expect(Object.values(withdrawnShadow.store.producerSnapshots).find(
       (snapshot) => snapshot.producer === SYNTHESIS_ROOM_LOGISTICS_PRODUCER,
     )).toEqual(expect.objectContaining({
-      observedAt: 540,
+      observedAt: withdrawnAt,
       total: 0,
       emitted: 0,
       dropped: 0,
@@ -633,14 +638,14 @@ describe("runSynthesisControl hub import guard", () => {
     expect(disabledAuthorityTwin.synthesisProducerCpuDiagnostics).toBeUndefined();
     expect(shadowAuthorityTwin.synthesisProducerCpu).toEqual(expect.objectContaining({
       attributionVersion: 2,
-      sampleTick: 510,
+      sampleTick: cadenceTick(510),
       measurementAvailable: true,
       producerUsed: expect.any(Number),
       consumerUsed: 0,
     }));
     expect(shadowAuthorityTwin.synthesisProducerCpu!.producerUsed).toBeGreaterThan(0);
     expect(shadowAuthorityTwin.synthesisProducerCpuDiagnostics).toEqual({
-      sampleTick: 510,
+      sampleTick: cadenceTick(510),
       measurementAvailable: true,
       producerSegmentCount: 12,
       consumerSegmentCount: 0,
@@ -660,7 +665,7 @@ describe("runSynthesisControl hub import guard", () => {
 
     // 同 segment 嵌套只由最外层计量；抛错仍通过 finally 守恒结算。
     resetLogisticsShadowCpuForTest();
-    Game.time = 900;
+    Game.time = cadenceTick(900);
     const cpuReadings = [0, 1, 2, 4, 5, 8];
     (Game as unknown as { cpu: { getUsed(): number } }).cpu = {
       getUsed: jest.fn(() => cpuReadings.shift()!),
@@ -674,13 +679,13 @@ describe("runSynthesisControl hub import guard", () => {
     })).toThrow("producer-meter-test");
     expect(peekLogisticsShadowCpuSnapshot()).toEqual({
       attributionVersion: 2,
-      sampleTick: 900,
+      sampleTick: cadenceTick(900),
       measurementAvailable: true,
       producerUsed: 6,
       consumerUsed: 0,
     });
 
-    Game.time = 901;
+    Game.time = cadenceTick(901);
     expect(peekLogisticsShadowCpuSnapshot()).toBeUndefined();
     const backwardsReadings = [5, 4];
     (Game as unknown as { cpu: { getUsed(): number } }).cpu = {
@@ -689,13 +694,13 @@ describe("runSynthesisControl hub import guard", () => {
     measureLogisticsShadowCpu("producer", () => undefined);
     expect(peekLogisticsShadowCpuSnapshot()).toEqual({
       attributionVersion: 2,
-      sampleTick: 901,
+      sampleTick: cadenceTick(901),
       measurementAvailable: false,
       producerUsed: 0,
       consumerUsed: 0,
     });
 
-    Game.time = 902;
+    Game.time = cadenceTick(902);
     (Game as unknown as { cpu: { getUsed(): number } }).cpu = {
       getUsed: () => {
         throw new Error("cpu-clock-unavailable");
@@ -705,14 +710,14 @@ describe("runSynthesisControl hub import guard", () => {
       .toBe("work-preserved");
     expect(peekLogisticsShadowCpuSnapshot()).toEqual({
       attributionVersion: 2,
-      sampleTick: 902,
+      sampleTick: cadenceTick(902),
       measurementAvailable: false,
       producerUsed: 0,
       consumerUsed: 0,
     });
 
     resetLogisticsShadowCpuForTest();
-    Game.time = 903;
+    Game.time = cadenceTick(903);
     const inFlightReadings = [0, 1];
     (Game as unknown as { cpu: { getUsed(): number } }).cpu = {
       getUsed: () => inFlightReadings.shift()!,
@@ -726,16 +731,16 @@ describe("runSynthesisControl hub import guard", () => {
       measurementAvailable: true,
       producerUsed: 1,
     }));
-    Game.time = Number.NaN;
+    Game.time = cadenceTick(Number.NaN);
     expect(measureLogisticsShadowCpu("producer", () => "tick-unavailable"))
       .toBe("tick-unavailable");
-    Game.time = 903;
+    Game.time = cadenceTick(903);
     expect(peekLogisticsShadowCpuSnapshot()).toEqual(expect.objectContaining({
       measurementAvailable: false,
     }));
 
     resetLogisticsShadowCpuForTest();
-    Game.time = 904;
+    Game.time = cadenceTick(904);
     const interSegmentBackwardsReadings = [5, 6, 4, 5];
     (Game as unknown as { cpu: { getUsed(): number } }).cpu = {
       getUsed: () => interSegmentBackwardsReadings.shift()!,
@@ -747,7 +752,7 @@ describe("runSynthesisControl hub import guard", () => {
     }));
 
     resetLogisticsShadowCpuForTest();
-    Game.time = 905;
+    Game.time = cadenceTick(905);
     const overlappingReadings = [0, 1];
     (Game as unknown as { cpu: { getUsed(): number } }).cpu = {
       getUsed: () => overlappingReadings.shift()!,
@@ -768,7 +773,7 @@ describe("synthesis boost pause/resume contract", () => {
   beforeEach(() => {
     resetLogisticsShadowCpuForTest();
     resetRuntimeServices();
-    Game.time = 100;
+    Game.time = cadenceTick(100);
     Memory.cfg = {
       synthesisControl: {
         enabled: true,
@@ -850,5 +855,199 @@ describe("synthesis boost pause/resume contract", () => {
     expect(roomState.boostPause).toBeUndefined();
     expect(roomState.activeProduct).toBe(RESOURCE_UTRIUM_HYDRIDE);
     expect(roomState.nextReactionAt).toBeUndefined();
+  });
+});
+
+
+it("换配方重置补料超时，同份旧产物仅由一个清理任务认领", () => {
+  resetRuntimeServices(); clearCarrierTaskBoardForTest(); Game.time = cadenceTick(1000); Game.creeps = {};
+  Memory.cfg = { synthesisControl: { enabled: true, rooms: { W1N1: { enabled: true,
+    reactions: [{ product: RESOURCE_HYDROXIDE, targetAmount: 5000, batchSize: 500 }] } } } };
+  Memory.data = {};
+  const room = createRoomWithResources({ name: "W1N1", mineralType: RESOURCE_CATALYST, storageEnergy: 300000 });
+  Game.rooms = { W1N1: room };
+  const labs = room.find(FIND_MY_STRUCTURES) as StructureLab[];
+  const product = labs[2];
+  Object.assign(product, { mineralType: RESOURCE_UTRIUM_HYDRIDE, store: {
+    getUsedCapacity: (r?: ResourceConstant) => r === RESOURCE_UTRIUM_HYDRIDE ? 100 : 0,
+    getFreeCapacity: () => 2900,
+  } });
+  Game.getObjectById = jest.fn(id => labs.find(lab => lab.id === id) ?? null) as Game["getObjectById"];
+  Memory.runtime = { synthesisControl: { rooms: { W1N1: { stage: "loading", activeProduct: RESOURCE_UTRIUM_HYDRIDE,
+    targetAmount: 5000, batchSize: 500, loadingSinceTick: 1, reagentLabIds: labs.slice(0, 2).map(l => l.id),
+    productLabIds: [product.id] } } } } as any;
+  runSynthesisControl();
+  const state = Memory.runtime!.synthesisControl!.rooms.W1N1;
+  expect(state.activeProduct).toBe(RESOURCE_HYDROXIDE);
+  expect(state.loadingSinceTick).toBe(Game.time);
+  const { listCarrierTasksByRoom } = require("@/runtime/carrierTaskBoard");
+  const productClaims = listCarrierTasksByRoom(room.name).flatMap((task: any) => task.steps)
+    .filter((step: any) => step.fromId === product.id && step.resource === RESOURCE_UTRIUM_HYDRIDE);
+  expect(productClaims).toHaveLength(1);
+});
+
+
+it("合成补料比较可取库存，terminal 待售锁定后选择 storage", () => {
+  const { createMockStore } = require("@mock/powerBank");
+  const { clearMarketSaleExposureReservationsForTest } = require("@/runtime/marketSaleExposure");
+  const { listCarrierTasksByRoom } = require("@/runtime/carrierTaskBoard");
+  resetRuntimeServices(); clearCarrierTaskBoardForTest(); clearMarketSaleExposureReservationsForTest();
+  Game.time = cadenceTick(1000); Game.creeps = {}; Memory.runtime = undefined;
+  Memory.cfg = { synthesisControl: { enabled: true, rooms: { W1N1: { reactions: [{ product: RESOURCE_HYDROXIDE, targetAmount: 5000, batchSize: 500 }] } } } };
+  const room = createRoomWithResources({ name: "W1N1", mineralType: RESOURCE_CATALYST, terminalResources: { H: 1000 } });
+  Object.assign(room.storage!, { store: createMockStore({ energy: 300000, H: 500, O: 500 }) });
+  const labs = room.find(FIND_MY_STRUCTURES) as StructureLab[];
+  Game.rooms = { W1N1: room };
+  Game.getObjectById = jest.fn(id => labs.find(lab => lab.id === id) ?? null) as Game["getObjectById"];
+  Memory.data = { marketSaleAutomation: { managedOrders: {}, pendingDirectDeals: { held: {
+    requestId: "held", status: "reconcile_gap", canaryRoomName: room.name, resource: RESOURCE_HYDROGEN,
+    dealAmount: 1000, transactionEnergy: 0,
+  } } } } as any;
+  runSynthesisControl();
+  expect(listCarrierTasksByRoom(room.name).flatMap((task: any) => task.steps))
+    .toContainEqual(expect.objectContaining({ resource: RESOURCE_HYDROGEN, fromId: room.storage!.id }));
+});
+
+
+it("防御专用 boost lab 不会被常规合成抢占", () => {
+  resetRuntimeServices(); clearCarrierTaskBoardForTest(); Game.time = cadenceTick(1000);
+  const room = createRoomWithResources({ name: "W1N1", mineralType: RESOURCE_CATALYST });
+  Game.rooms = { W1N1: room }; Memory.runtime = undefined; Memory.data = {};
+  Memory.cfg = { homeDefense: { rooms: { W1N1: { boostLabId: "W1N1-lab-3" } } },
+    synthesisControl: { enabled: true, rooms: { W1N1: { reactions: [{ product: RESOURCE_HYDROXIDE, targetAmount: 5000 }] } } } };
+  runSynthesisControl();
+  expect(Memory.runtime!.synthesisControl!.rooms.W1N1.lastError).toBe("lab_topology_unavailable");
+  const { listCarrierTasksByRoom } = require("@/runtime/carrierTaskBoard");
+  expect(listCarrierTasksByRoom(room.name)).toHaveLength(0);
+});
+
+it("真实合成入口在单房失败后撤回未执行 producer，保留已接受运输并继续健康房", () => {
+  resetRuntimeIsolationForTest();
+  runSynthesisResourceControlAuthorityTwin("shadow");
+  const before = peekLogisticsControlStore();
+  expect(before.ok).toBe(true);
+  if (!before.ok) throw new Error("missing initial logistics store");
+  expect(Object.values(before.store.producerSnapshots).some(s => s.producer === SYNTHESIS_ROOM_LOGISTICS_PRODUCER)).toBe(true);
+  const accepted = getResourceTransferTaskListSorted().map(task => ({ task, json: JSON.stringify(task) }));
+  expect(accepted.length).toBeGreaterThan(0);
+  const cursor = before.store.cursor;
+  const bad = Game.rooms.W1N1, oldFind = bad.find;
+  const good = createRoomWithResources({ name: "W3N1", mineralType: RESOURCE_CATALYST, storageEnergy: 300000 });
+  Game.rooms[good.name] = good;
+  Memory.cfg!.synthesisControl!.rooms![good.name] = {
+    enabled: true, reactions: [{ product: RESOURCE_UTRIUM_HYDRIDE, targetAmount: 5000 }],
+  };
+  bad.find = jest.fn(() => { throw new Error("synthesis lab input unavailable"); });
+  try {
+    Game.time = cadenceTick(530); resetRuntimeServices();
+    expect(() => runSynthesisControl()).not.toThrow();
+    const failed = peekLogisticsControlStore();
+    expect(failed.ok).toBe(true);
+    if (!failed.ok) throw new Error("producer invalidation damaged store");
+    expect(Object.values(failed.store.producerSnapshots).some(s => s.producer === SYNTHESIS_ROOM_LOGISTICS_PRODUCER)).toBe(false);
+    expect(Object.values(failed.store.latestIntents).some(i => i.producer === SYNTHESIS_ROOM_LOGISTICS_PRODUCER)).toBe(false);
+    expect(failed.store.cursor).toBe(cursor);
+    for (const { task, json } of accepted) expect(JSON.stringify(task)).toBe(json);
+    expect(Memory.runtime!.synthesisControl!.rooms[good.name].reagentLabIds).toHaveLength(2);
+
+    bad.find = oldFind;
+    Game.time = cadenceTick(550); resetRuntimeServices();
+    runSynthesisControl();
+    const recovered = peekLogisticsControlStore();
+    expect(recovered.ok).toBe(true);
+    if (!recovered.ok) throw new Error("missing recovered logistics store");
+    expect(Object.values(recovered.store.producerSnapshots).some(s =>
+      s.producer === SYNTHESIS_ROOM_LOGISTICS_PRODUCER && s.observedAt === Game.time)).toBe(true);
+  } finally { bad.find = oldFind; resetRuntimeIsolationForTest(); }
+});
+
+it("合成防乒乓：同缺该原料的两个 loading 房间不互抢原料，有富余的房间扣减自身批次后仍可正常供货", () => {
+  resetRuntimeServices(); clearCarrierTaskBoardForTest();
+  Game.time = cadenceTick(1000);
+  Game.creeps = {};
+  Game.market = { calcTransactionCost: jest.fn(() => 10) } as unknown as Game["market"];
+  Memory.data = {};
+  Memory.cfg = {
+    synthesisControl: {
+      enabled: true,
+      rooms: {
+        E1N57: { enabled: true, reactions: [{ product: RESOURCE_CATALYZED_GHODIUM_ALKALIDE, targetAmount: 5005, batchSize: 5 }] },
+        E6N59: { enabled: true, reactions: [{ product: RESOURCE_CATALYZED_GHODIUM_ALKALIDE, targetAmount: 5170, batchSize: 5 }] },
+      },
+    },
+  };
+  const roomA = createRoomWithResources({
+    name: "E1N57",
+    mineralType: RESOURCE_LEMERGIUM,
+    storageEnergy: 250000,
+    terminalResources: { [RESOURCE_GHODIUM_ALKALIDE]: 3, [RESOURCE_CATALYST]: 1000 },
+  });
+  const roomB = createRoomWithResources({
+    name: "E6N59",
+    mineralType: RESOURCE_KEANIUM,
+    storageEnergy: 250000,
+    terminalResources: { [RESOURCE_CATALYST]: 1000 },
+  });
+  Game.rooms = { E1N57: roomA, E6N59: roomB };
+  const allLabs = [
+    ...(roomA.find(FIND_MY_STRUCTURES) as StructureLab[]),
+    ...(roomB.find(FIND_MY_STRUCTURES) as StructureLab[]),
+  ];
+  Game.getObjectById = jest.fn(id => allLabs.find(lab => lab.id === id) ?? null) as Game["getObjectById"];
+  Memory.runtime = {
+    synthesisControl: {
+      updatedAt: Game.time - 10,
+      generatedTaskCount: 0,
+      failedTaskCount: 0,
+      successfulRunCount: 0,
+      lastActions: [],
+      bindings: {},
+      rooms: {
+        E1N57: {
+          stage: "loading",
+          activeProduct: RESOURCE_CATALYZED_GHODIUM_ALKALIDE,
+          reagentA: RESOURCE_GHODIUM_ALKALIDE,
+          reagentB: RESOURCE_CATALYST,
+          targetAmount: 5005,
+          batchSize: 5,
+          reagentLabIds: (roomA.find(FIND_MY_STRUCTURES) as StructureLab[]).slice(0, 2).map(l => l.id),
+          productLabIds: (roomA.find(FIND_MY_STRUCTURES) as StructureLab[]).slice(2).map(l => l.id),
+          successfulRuns: 0,
+          pendingTasks: 0,
+          lastTransitionAt: Game.time - 10,
+        },
+        E6N59: {
+          stage: "loading",
+          activeProduct: RESOURCE_CATALYZED_GHODIUM_ALKALIDE,
+          reagentA: RESOURCE_GHODIUM_ALKALIDE,
+          reagentB: RESOURCE_CATALYST,
+          targetAmount: 5170,
+          batchSize: 5,
+          reagentLabIds: (roomB.find(FIND_MY_STRUCTURES) as StructureLab[]).slice(0, 2).map(l => l.id),
+          productLabIds: (roomB.find(FIND_MY_STRUCTURES) as StructureLab[]).slice(2).map(l => l.id),
+          successfulRuns: 0,
+          pendingTasks: 0,
+          lastTransitionAt: Game.time - 10,
+        },
+      },
+    },
+  } as unknown as Memory["runtime"];
+
+  runSynthesisControl();
+  const tasks = getResourceTransferTaskListSorted();
+  expect(tasks.filter(t => t.resource === RESOURCE_GHODIUM_ALKALIDE)).toHaveLength(0);
+
+  // 当 E1N57 拥有超过自身 batchSize 的富余量时，扣除自身 5 单位后仍可正常支援 E6N59
+  const { createMockStore } = require("@mock/powerBank");
+  Object.assign(roomA.terminal!, { store: createMockStore({ energy: 30000, [RESOURCE_GHODIUM_ALKALIDE]: 10, [RESOURCE_CATALYST]: 1000 }) });
+  Game.time = cadenceTick(1020);
+  resetRuntimeServices();
+  runSynthesisControl();
+  const tasksWithSurplus = getResourceTransferTaskListSorted().filter(t => t.resource === RESOURCE_GHODIUM_ALKALIDE);
+  expect(tasksWithSurplus).toHaveLength(1);
+  expect(tasksWithSurplus[0]).toMatchObject({
+    fromRoomName: "E1N57",
+    toRoomName: "E6N59",
+    amount: 5,
   });
 });

@@ -1,8 +1,16 @@
+import { runIsolatedRoomOperation } from "@/runtime/runtimeIsolation";
+import { isDue } from "@/runtime/cadence";
 import type { WorkerTask } from "@/types/system";
-import { getPlannedControllerLinkPos, getPlannedStoragePos, getSourceContainerPositionsForRoom } from "@/runtime/roomPlannerConstruction";
+import {
+  getPlannedControllerLinkPos,
+  getPlannedStoragePos,
+  getSourceContainerPositionsForRoom,
+} from "@/runtime/roomPlannerConstruction";
 import { getCreepAssignmentState } from "@/runtime/creepAssignmentState";
 import { measureCreepDecision } from "@/runtime/cpuPhaseProfiler";
 import { getCreepConfigService, getTickContextService } from "@/runtime/runtimeServices";
+import { isRoomInReserveMode } from "@/runtime/roomReserve";
+import { earlyRemoteMiningEnabled, hasRecentHomeUnload } from "@/runtime/openingRemoteEconomy";
 import { isDefenseMode } from "@/runtime/defenseMode";
 import { getSafeZone } from "@/runtime/safeZone";
 import { isInsideSafeZone } from "@/runtime/safeZoneHelpers";
@@ -18,8 +26,25 @@ import {
 import { workerSlotClaimPort } from "@/runtime/dispatchOwnership/workerSlot";
 
 const TASK_REFRESH_INTERVAL = 3;
+const unreachableTasks = new Map<string, { roomName: string; retryAt: Map<string, number> }>();
+
+/** 无路是单个 worker 的短期事实，不阻止其它 worker 接手。 */
+export function deferUnreachableWorkerTask(creep: Creep, task: WorkerTask): void {
+  let entry = unreachableTasks.get(creep.name);
+  if (!entry || entry.roomName !== task.roomName) {
+    entry = { roomName: task.roomName, retryAt: new Map() };
+  }
+  if (entry.retryAt.size >= 16) entry.retryAt.delete(entry.retryAt.keys().next().value!);
+  entry.retryAt.set(task.id, Game.time + 50);
+  if (unreachableTasks.size >= 128) unreachableTasks.delete(unreachableTasks.keys().next().value!);
+  unreachableTasks.set(creep.name, entry);
+  releaseWorkerTask(creep);
+}
 const RAMPART_EMERGENCY_TARGET_HITS = 6000;
 const RAMPART_NORMAL_REPAIR_PRIORITY = 320;
+const RAMPART_DEFERRED_REPAIR_PRIORITY = 280;
+const RAMPART_REPAIR_BATCH = 50_000;
+const RAMPART_UPGRADE_SAFE_BASELINE_HITS = 1_000_000;
 type PlannedLayout = { [structureType: string]: { x: number; y: number }[] };
 type StructureWithOptionalOwner = Structure<StructureConstant> & {
   my?: boolean;
@@ -270,6 +295,10 @@ function upsertTask(roomName: string, task: WorkerTask): void {
     return;
   }
 
+  if (task.type === "repair" && task.priority < current.priority) {
+    const ref = createTaskRef(current);
+    if (ref) workerSlotClaimPort.releaseTask(ref, current);
+  }
   current.type = task.type;
   current.targetId = task.targetId;
   current.priority = task.priority;
@@ -290,7 +319,7 @@ function createBuildTask(site: ConstructionSite): WorkerTask {
     id: `build:${site.id}`,
     type: "build",
     targetId: site.id,
-    roomName: site.room.name,
+    roomName: site.pos.roomName,
     priority: getBuildPriority(site.structureType),
     requiredWork: remaining,
     assignedCreeps: [],
@@ -306,9 +335,15 @@ function createUpgradeTask(room: Room): WorkerTask | null {
     return null;
   }
 
+  const support = Memory.cfg?.colonizationSupport?.[room.name];
+  const includeColonizationSupport = support?.enabled === true && controller.level < 6 &&
+    Memory.runtime?.colonizationSupport?.[room.name]?.status !== "complete";
   const liveWorkers = getTickContextService().getCreepsByRoom(room.name).filter((creep) => {
     const configName = creep.memory.configName;
-    return typeof configName === "string" && configName.startsWith(`${room.name}:worker:`);
+    if (typeof configName !== "string") return false;
+    if (configName.startsWith(`${room.name}:worker:`)) return true;
+    return includeColonizationSupport && creep.memory.role === "colonizerWorker" &&
+      configName.startsWith(`${support!.sourceRoom}:colonize:${room.name}:worker:`);
   }).length;
   const maxAssignees = Math.max(1, liveWorkers);
 
@@ -325,8 +360,41 @@ function createUpgradeTask(room: Room): WorkerTask | null {
   };
 }
 
-function createRampartRepairTask(rampart: StructureRampart): WorkerTask {
-  const targetHits = rampart.hitsMax;
+function canDeferOpeningRampartRepair(room: Room, ramparts: readonly StructureRampart[]): boolean {
+  if (room.controller?.level !== 3 || Game.gcl?.level !== 1 || !earlyRemoteMiningEnabled(room.name) ||
+      room.controller.upgradeBlocked || isRoomInReserveMode(room.name) || isDefenseMode(room.name) ||
+      ramparts.some(wall => wall.hits < RAMPART_REPAIR_BATCH)) return false;
+  const context = getTickContextService().getRoomContext(room);
+  if (!context || !context.getTowers().some(tower => tower.isActive() && tower.store[RESOURCE_ENERGY] >= TOWER_ENERGY_COST) ||
+      context.getHostileCreeps().length || context.getHostilePowerCreeps().length) return false;
+
+  let supplied = false;
+  for (const route of Object.values(Memory.data?.remoteMining ?? {})) {
+    if (route.sourceRoom !== room.name) continue;
+    const threatAt = Math.max(route.lastThreatAt ?? -Infinity, route.lastDefenseThreatAt ?? -Infinity);
+    if (route.status === "defending" || route.status === "suspended" || Game.time - threatAt <= CREEP_LIFE_TIME) return false;
+    if (route.sourceIds.length >= 2 && hasRecentHomeUnload(route)) supplied = true;
+  }
+  return supplied;
+}
+
+function canDeferRampartRepairForUpgrade(room: Room, ramparts: readonly StructureRampart[]): boolean {
+  const controller = room.controller;
+  if (!controller?.my || controller.level < 4 || controller.level >= 8 || controller.upgradeBlocked) {
+    return false;
+  }
+  if (isDefenseMode(room.name) || ramparts.some((wall) => wall.hits < RAMPART_UPGRADE_SAFE_BASELINE_HITS)) {
+    return false;
+  }
+  const context = getTickContextService().getRoomContext(room);
+  if (context && (context.getHostileCreeps().length > 0 || context.getHostilePowerCreeps().length > 0)) {
+    return false;
+  }
+  return true;
+}
+
+function createRampartRepairTask(rampart: StructureRampart, previousTarget?: number): WorkerTask {
+  const targetHits = Math.min(rampart.hitsMax, previousTarget ?? rampart.hits + RAMPART_REPAIR_BATCH);
   const remaining = Math.max(0, targetHits - rampart.hits);
   const priority = RAMPART_NORMAL_REPAIR_PRIORITY;
   const repairMode: "normal" = "normal";
@@ -477,12 +545,13 @@ function cleanupStaleTasks(roomName: string): void {
 }
 
 export function refreshWorkerTasks(): void {
-  if (Game.time % TASK_REFRESH_INTERVAL !== 0) {
+  if (!isDue("workerTasks.refresh", TASK_REFRESH_INTERVAL)) {
     return;
   }
 
   const rooms = getTickContextService().getMyRooms();
   for (const room of rooms) {
+    runIsolatedRoomOperation("refreshWorkerTasks", room.name, () => {
     const roomContext = getTickContextService().getRoomContext(room);
     const tasks = ensureRoomTaskStore(room.name);
     const activeAssignedNormalRepairTask = Object.values(tasks).find(
@@ -490,6 +559,7 @@ export function refreshWorkerTasks(): void {
         task.type === "repair" &&
         task.repairMode === "normal" &&
         task.status === "active" &&
+        (Game.getObjectById(task.targetId as Id<StructureRampart>)?.hits ?? Infinity) < (task.repairTargetHits ?? 0) &&
         task.assignedCreeps.some((name) => !!ownDataValue<Creep>(Game.creeps, name)),
     );
     for (const task of Object.values(tasks)) {
@@ -523,7 +593,15 @@ export function refreshWorkerTasks(): void {
         );
       }
 
-      upsertTask(room.name, createRampartRepairTask(selectedNormalRampart));
+      const previousTarget = activeAssignedNormalRepairTask?.targetId === selectedNormalRampart.id &&
+        activeAssignedNormalRepairTask.repairTargetHits !== undefined &&
+        selectedNormalRampart.hits < activeAssignedNormalRepairTask.repairTargetHits
+        ? activeAssignedNormalRepairTask.repairTargetHits : undefined;
+      const task = createRampartRepairTask(selectedNormalRampart, previousTarget);
+      if (canDeferOpeningRampartRepair(room, weakRamparts) || canDeferRampartRepairForUpgrade(room, weakRamparts)) {
+        task.priority = RAMPART_DEFERRED_REPAIR_PRIORITY;
+      }
+      upsertTask(room.name, task);
     }
     destroyIllegalStructures(room);
 
@@ -533,6 +611,9 @@ export function refreshWorkerTasks(): void {
     }
 
     cleanupStaleTasks(room.name);
+  
+      return 0 as const;
+    });
   }
 }
 
@@ -599,6 +680,14 @@ export function releaseWorkerTask(creep: Creep): void {
 export function assignWorkerTask(creep: Creep): WorkerTask | null {
   return measureCreepDecision(() => {
     const assignedRoomName = getAssignedWorkerRoomName(creep);
+    const entry = unreachableTasks.get(creep.name);
+    const retryAt = entry?.roomName === assignedRoomName ? entry.retryAt : undefined;
+    if (retryAt) {
+      for (const [id, expiry] of retryAt) {
+        if (expiry <= Game.time || expiry > Game.time + 50) retryAt.delete(id);
+      }
+    }
+    if (!retryAt?.size) unreachableTasks.delete(creep.name);
     const roomTasks = peekWorkerTasksByRoom(assignedRoomName);
     if (Object.keys(roomTasks).length === 0) {
       releaseWorkerTask(creep);
@@ -623,7 +712,7 @@ export function assignWorkerTask(creep: Creep): WorkerTask | null {
 
     if (currentRef) {
       const current = ownDataValue<WorkerTask>(roomTasks, currentRef.localId);
-      if (current && current.status === "active") {
+      if (current && current.status === "active" && !retryAt?.has(current.id)) {
         const currentTarget = getTaskTarget(current);
         if (inDefenseMode && safeZone && safeZone.size > 0 && currentTarget && !isInsideSafeZone(currentTarget.pos, safeZone)) {
           releaseWorkerTask(creep);
@@ -645,7 +734,7 @@ export function assignWorkerTask(creep: Creep): WorkerTask | null {
     }
 
     const candidates = Object.values(roomTasks).filter((task) => {
-      if (task.status !== "active") {
+      if (task.status !== "active" || retryAt?.has(task.id)) {
         return false;
       }
 
@@ -747,6 +836,7 @@ export function cleanupWorkerTaskBoard(ownedRooms: Set<string>): number {
 
 export function clearWorkerTaskBoardForTest(): void {
   delete runtimeGlobal.__workerTaskBoard;
+  unreachableTasks.clear();
 }
 
 export function getAssignedWorkerTaskId(creepName: string): string | undefined {
@@ -754,6 +844,24 @@ export function getAssignedWorkerTaskId(creepName: string): string | undefined {
   return typeof taskId === "string" ? taskId : undefined;
 }
 
-export function getAssignedWorkerTaskRef(creepName: string): WorkerDispatchRef | undefined {
-  return readWorkerDispatchBinding(creepName);
+
+export function cleanupIllegalStructureCleanupMemory(ownedRooms: ReadonlySet<string>): number {
+  const rooms = Memory.runtime?.illegalStructureCleanup?.rooms;
+  if (!rooms) {
+    return 0;
+  }
+
+  let removed = 0;
+  for (const roomName of Object.keys(rooms)) {
+    if (!ownedRooms.has(roomName)) {
+      delete rooms[roomName];
+      removed += 1;
+    }
+  }
+
+  if (Object.keys(rooms).length === 0 && Memory.runtime?.illegalStructureCleanup) {
+    delete Memory.runtime.illegalStructureCleanup;
+  }
+
+  return removed;
 }

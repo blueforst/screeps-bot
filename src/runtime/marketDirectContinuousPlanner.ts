@@ -1,3 +1,4 @@
+import { AUTHORITY_EXECUTOR_SHARD } from "@/config/deployment";
 import {
   priceToMilliDown,
   priceToMilliUp,
@@ -118,6 +119,9 @@ export type MarketDirectContinuousTransactionEnergyCalculator = (
 ) => number;
 
 export interface MarketDirectContinuousLaneInput {
+  /** V3 当前 lane 的分层净价；由完整生产保护读计算，参与两读指纹。 */
+  pricing?: { effectiveNetFloor: number; minExecutableNotional: number; tier: "normal" | "overflow" | "liquidation" };
+
   lane: MarketDirectContinuousLane;
   protection: MarketDirectContinuousProtection;
   terminal: MarketDirectContinuousTerminal;
@@ -259,6 +263,8 @@ export interface MarketDirectContinuousTupleRejection {
 }
 
 export interface MarketDirectContinuousCandidate {
+  overflowTier?: "normal" | "overflow" | "liquidation";
+
   entryId: string;
   policyRevision: string;
   resourceType: string;
@@ -406,7 +412,7 @@ function policyIsValid(policy: MarketDirectContinuousPolicy): boolean {
     Array.isArray(policy.allowedRooms) &&
     policy.allowedRooms.length > 0 &&
     new Set(policy.allowedRooms).size === policy.allowedRooms.length &&
-    policy.allowedRooms.every((roomName) =>
+    policy.allowedRooms.every((roomName: string) =>
       typeof roomName === "string" && roomName.length > 0) &&
     floor !== undefined &&
     Number.isFinite(policy.minExecutableNotional) &&
@@ -457,8 +463,8 @@ function laneQuotaIsValid(quota: MarketDirectContinuousLaneQuota): boolean {
     quota.complete &&
     typeof quota.revision === "string" &&
     quota.revision.length > 0 &&
-    quota.roomRollingCap === MARKET_DIRECT_CONTINUOUS_ROOM_ROLLING_CAP &&
-    quota.laneRollingCap === MARKET_DIRECT_CONTINUOUS_LANE_ROLLING_CAP &&
+    isPositiveSafeInteger(quota.roomRollingCap) &&
+    isPositiveSafeInteger(quota.laneRollingCap) &&
     isNonNegativeSafeInteger(quota.roomConfirmedAmount) &&
     isNonNegativeSafeInteger(quota.roomUnmatchedPlannedAmount) &&
     isNonNegativeSafeInteger(quota.laneConfirmedAmount) &&
@@ -841,9 +847,10 @@ function normalizeInput(
         lanes: [...entry.lanes]
           .sort((left, right) =>
             stableStringCompare(left.lane.roomName, right.lane.roomName))
-          .map((laneInput) => ({
+          .map((laneInput: MarketDirectContinuousLaneInput) => ({
             lane: { ...laneInput.lane },
             protection: { ...laneInput.protection },
+            ...(laneInput.pricing ? { pricing: { ...laneInput.pricing } } : {}),
             terminal: { ...laneInput.terminal },
             quota: laneInput.quota ? { ...laneInput.quota } : null,
             legacyBookAdapter: normalizeBook(laneInput.book),
@@ -924,7 +931,7 @@ function usableInvocationArtifacts(
     for (const entry of input.entries) {
       if (
         entry.policy.evaluatorVersion !== 3 ||
-        entry.lanes.some((laneInput) => laneInput.book !== undefined) ||
+        entry.lanes.some((laneInput: MarketDirectContinuousLaneInput) => laneInput.book !== undefined) ||
         !entry.book
       ) {
         return undefined;
@@ -991,7 +998,7 @@ function collectResourceBookReferences(
   for (const entry of stableEntries) {
     const book = entry.book ?? (
       Array.isArray(entry.lanes)
-        ? entry.lanes.find((laneInput) => laneInput.book !== undefined)?.book
+        ? entry.lanes.find((laneInput: MarketDirectContinuousLaneInput) => laneInput.book !== undefined)?.book
         : undefined
     );
     if (book) {
@@ -1251,7 +1258,7 @@ export function planMarketDirectContinuous(
     input.writeContext.permitId.length === 0 ||
     typeof input.writeContext.permitHead !== "string" ||
     input.writeContext.permitHead.length === 0 ||
-    input.writeContext.executorShard !== "shard1"
+    input.writeContext.executorShard !== AUTHORITY_EXECUTOR_SHARD
   ) {
     return blockedResult(input, { reason: "write_context_incomplete" });
   }
@@ -1330,10 +1337,10 @@ export function planMarketDirectContinuous(
       !Array.isArray(entry.lanes) ||
       entry.lanes.length === 0 ||
       entry.lanes.length !== policy.allowedRooms.length ||
-      new Set(entry.lanes.map((laneInput) => laneInput.lane.roomName)).size !==
+      new Set(entry.lanes.map((laneInput: MarketDirectContinuousLaneInput) => laneInput.lane.roomName)).size !==
         policy.allowedRooms.length ||
-      policy.allowedRooms.some((roomName) =>
-        !entry.lanes.some((laneInput) => laneInput.lane.roomName === roomName))
+      policy.allowedRooms.some((roomName: string) =>
+        !entry.lanes.some((laneInput: MarketDirectContinuousLaneInput) => laneInput.lane.roomName === roomName))
     ) {
       return blockedResult(input, {
         reason: "entry_scope_invalid",
@@ -1451,6 +1458,12 @@ export function planMarketDirectContinuous(
           roomName: lane.roomName,
         });
       }
+      if (laneInput.pricing && (policy.evaluatorVersion !== 3 ||
+        !Number.isFinite(laneInput.pricing.effectiveNetFloor) || laneInput.pricing.effectiveNetFloor <= 0 ||
+        !Number.isFinite(laneInput.pricing.minExecutableNotional) || laneInput.pricing.minExecutableNotional <= 0 ||
+        !["normal", "overflow", "liquidation"].includes(laneInput.pricing.tier))) {
+        return blockedResult(input, { reason: "invalid_input", entryId: policy.entryId, roomName: lane.roomName });
+      }
       if (authorization === "writable") {
         writableLanes.push(laneInput);
       } else {
@@ -1477,11 +1490,11 @@ export function planMarketDirectContinuous(
       : entry.book ?? entry.lanes[0]?.book;
     const usesOnlyV3ResourceBook =
       policy.evaluatorVersion === 3 &&
-      entry.lanes.every((laneInput) => laneInput.book === undefined);
+      entry.lanes.every((laneInput: MarketDirectContinuousLaneInput) => laneInput.book === undefined);
     let adapterBookConflict = !book;
     if (!usesOnlyV3ResourceBook) {
       const bookEvidence = canonicalBookEvidence(book);
-      adapterBookConflict ||= entry.lanes.some((laneInput) =>
+      adapterBookConflict ||= entry.lanes.some((laneInput: MarketDirectContinuousLaneInput) =>
         laneInput.book !== undefined &&
         canonicalBookEvidence(laneInput.book) !== bookEvidence);
     }
@@ -1491,7 +1504,7 @@ export function planMarketDirectContinuous(
       book.revision.length > 0 &&
       Array.isArray(book.orders) &&
       Array.isArray(book.ownOrderIds) &&
-      book.ownOrderIds.every((orderId) =>
+      book.ownOrderIds.every((orderId: unknown) =>
         typeof orderId === "string" && orderId.length > 0);
     if (!bookComplete) {
       if (writableLanes.length > 0) {
@@ -1669,7 +1682,8 @@ export function planMarketDirectContinuous(
           detail: "executable notional overflow",
         }, rejections);
       }
-      if (executableNotionalMilli < minExecutableNotionalMilli) {
+      if (executableNotionalMilli < Math.min(minExecutableNotionalMilli,
+        ...writableLanes.map(lane => priceToMilliUp(lane.pricing?.minExecutableNotional ?? policy.minExecutableNotional)))) {
         for (const laneInput of writableLanes) {
           rejections.push({
             entryId: policy.entryId,
@@ -1790,7 +1804,9 @@ export function planMarketDirectContinuous(
   const transactionEnergyMemo = new Map<string, number>();
   for (const prepared of preparedLanes) {
     const { preparedResource, laneInput } = prepared;
-    const { entry, effectiveNetFloorMilli } = preparedResource;
+    const { entry } = preparedResource;
+    const effectiveNetFloorMilli = laneInput.pricing
+      ? priceToMilliUp(laneInput.pricing.effectiveNetFloor) : preparedResource.effectiveNetFloorMilli;
     const { policy, quota } = entry;
     const { lane, protection, terminal } = laneInput;
     if (
@@ -1808,6 +1824,7 @@ export function planMarketDirectContinuous(
     }
 
     for (const eligible of preparedResource.eligibleOrders) {
+      if (eligible.executableNotionalMilli < priceToMilliUp(laneInput.pricing?.minExecutableNotional ?? policy.minExecutableNotional)) continue;
       let transactionEnergy: number;
       let worstCaseTransactionEnergy: number;
       try {
@@ -2019,6 +2036,7 @@ export function planMarketDirectContinuous(
         energyShadowCostMilli,
         netCreditsMilli,
         effectiveNetFloorMilli,
+        ...(laneInput.pricing ? { overflowTier: laneInput.pricing.tier } : {}),
         requiredNetCreditsMilli,
         worstCaseActualAmount: 1,
         worstCaseTransactionEnergy,

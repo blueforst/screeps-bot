@@ -10,9 +10,15 @@ const MEMORY_BRANCHES = {
   cfg: {
     declaration: "src/types/memory/cfg.d.ts",
     interfaceName: "ScreepsMemoryConfig",
-    schemaFingerprint: "37b13b84da74a619425e5188a485601d0c738891102f40d64d463355d6ae19f7",
-    imports: ["@/types/system:RoomType"],
+    // 外矿常驻防守按目标房、母房和玩家显式绑定。
+    schemaFingerprint: "3e3a4257649a51292f896adaa1e6119a6b1eab85f87c9ad7b8c6fd8935b8ebc6",
+    imports: ["@/runtime/depositHarvest:DepositHarvestConfig", "@/runtime/market/policy:CompactMarketConfig", "@/types/system:RoomType"],
     fields: [
+      "market",
+      "colonizationSupport",
+      "warGarrisons",
+      "warRebuildWatch",
+      "depositHarvest",
       "rooms",
       "worker",
       "energyPickup",
@@ -21,6 +27,9 @@ const MEMORY_BRANCHES = {
       "productionMonitor",
       "crossShard",
       "telemetry",
+      "movementMetrics",
+      "marketSaleDiagnostics",
+      "memoryStorage",
       "cpuProfiler",
       "synthesisControl",
       "homeDefense",
@@ -34,8 +43,14 @@ const MEMORY_BRANCHES = {
   runtime: {
     declaration: "src/types/memory/runtime.d.ts",
     interfaceName: "ScreepsMemoryRuntime",
-    schemaFingerprint: "87e699ad2b4cc8504207669f9ab96109b46f4d0e5f26fd78086ef8ab4ea8ee1b",
+    // 登记实际调度、独立 CPU 健康面包屑与有界生命周期事件；均由各自 owner 单写。
+    // powerBankSourceIndex 由 powerBankSourceIndex.ts 单写（高速房来源索引的紧凑备份）。
+    // 调度修复新增 source_protected 诊断枚举，根字段清单不变。
+    // factoryControl.rooms 可保留一次装料超时的配方和重试 tick。
+    schemaFingerprint: "5c475d42fca7d080ec2193573ae8b8cf63ab462cc1afd00cf9f23c9bc845d790",
     imports: [
+      "@/runtime/cpuTickHealth:CpuTickCheckpoint",
+      "@/runtime/cpuTickHealth:CpuTickHealthSummary",
       "@/runtime/hubPlanner:AllocationLedgerEntry",
       "@/runtime/hubPlanner:DirectRouteDecision",
       "@/runtime/hubPlanner:ProgressEdge",
@@ -43,10 +58,27 @@ const MEMORY_BRANCHES = {
       "@/runtime/hubPlanner:SynthesisRoomCapability",
       "@/runtime/hubProtectionSnapshot:HubCommittedProtectionSnapshot",
       "@/runtime/hubProtectionSnapshot:HubProtectionAttempt",
+      "@/runtime/processScheduler:ProcessSchedulerMemory",
+      "@/runtime/powerDistribution:PowerDistributionRuntime",
       "@/runtime/resourceControl:MarketTerminalEnergyReadinessObservation",
+      "@/runtime/runtimeEvents:RuntimeEventState",
+      "@/runtime/runtimeIsolation:DefenseFaultSummary",
     ],
     fields: [
+      "events",
+      "defenseFaults",
+      "processScheduler",
+      "cpuTickHealth",
+      "powerDistribution",
+      "colonizationSupport",
+      "warGarrisons",
+      "warRebuildWatch",
       "lastDeployTag",
+      "lastDeployCommit",
+      "lastDeployTree",
+      "lastDeployBundleHash",
+      "lastDeployBranch",
+      "lastDeployAt",
       "energyPickup",
       "spawnPlanner",
       "roomPlannerBuild",
@@ -67,14 +99,23 @@ const MEMORY_BRANCHES = {
       "powerBankObserver",
       "remoteMining",
       "transitDangerRooms",
+      "invaderSalvageDangerRooms",
       "powerBankPermanentDangerRooms",
+      "powerBankOwnedRoomIntel",
+      "powerBankSourceIndex",
     ],
   },
   data: {
     declaration: "src/types/memory/data.d.ts",
     interfaceName: "ScreepsMemoryData",
-    schemaFingerprint: "6dd4c88049dfdf31f86acb4d8095f219c068d9c0ccd735a283671d1dd9661bcb",
+    // war 的持久化契约统一归属 WarTask，兼容性由下方探针验证。
+    // roomPlanner 的控制器 Link 交接失败时记录下次尝试 tick。
+    // manualUpgraders 新增非 8 级房自 boost 升级标志与化合物字段。
+    schemaFingerprint: "4dd5e6e77f298728d4b1787206e478727290706301d7028124420ac15b9db164",
     imports: [
+      "@/runtime/market/state:CompactMarketState",
+      "@/runtime/depositHarvest:DepositHarvestTask",
+      "@/runtime/permitChainSegments:PermitChainStorageMemory",
       "@/runtime/marketActionArbiter:MarketAccountClaim",
       "@/runtime/marketActionArbiter:MarketActionJournalEntry",
       "@/runtime/marketBaseResourceAutomation:MarketBaseResourceV3RuntimeState",
@@ -86,9 +127,13 @@ const MEMORY_BRANCHES = {
       "@/runtime/marketSaleDirectPending:PendingDirectDeal",
       "@/runtime/marketSaleFeeLedger:MarketSaleFeeLedgerState",
       "@/runtime/remoteMining:RemoteMiningTask",
+      "@/runtime/war/store:WarTask",
       "@/types/system:CreepConfig",
     ],
     fields: [
+      "market",
+      "permitChainSegments",
+      "depositHarvest",
       "creepConfigs",
       "manualUpgraders",
       "marketSaleAutomation",
@@ -109,13 +154,14 @@ const MEMORY_BRANCHES = {
   analytics: {
     declaration: "src/types/memory/analytics.d.ts",
     interfaceName: "ScreepsMemoryAnalytics",
-    schemaFingerprint: "8dc56bc39214dd02906c02dba674664c2a2441d01a341a7d1a4bff1993f97245",
+    schemaFingerprint: "79923fb3e5f3c229ca1a34826e33d7a29a62298870b1d8625f1f90396d74cf4c",
     imports: [
       "@/runtime/cpuMonitor:CpuMonitorMemoryV2",
       "@/runtime/hubProgress:HubProgressSnapshot",
+      "@/runtime/powerBankPathDistance:PowerBankPathDiagnostics",
       "@/runtime/warControl:WarStatusTaskSnapshot",
     ],
-    fields: ["production", "war", "moduleCpu", "cpuMonitor", "hub"],
+    fields: ["production", "war", "cpuMonitor", "hub", "powerBankPathDiagnostics"],
   },
 } as const;
 
@@ -725,11 +771,26 @@ const configReceiverStorageThreshold: number | undefined =
   config.resourceControl?.capacityBalancing?.receiverStorageMinFreeCapacity;
 const runtimeCapacityReservationRemaining: number | undefined =
   runtime.resourceControl?.rooms["E1N1"]?.capacityReservation?.remaining;
+const runtimePowerBankObservationRequestTick: number | undefined =
+  runtime.powerBankObserver?.requestedRooms?.["E1N0"];
+const legacyPowerBankObserver: NonNullable<RuntimeRoot["powerBankObserver"]> = {
+  patrolIndex: 0, updatedAt: 0, lastObservedRooms: [], coveredRooms: [],
+};
 const dataBlockedReason:
   | "receiver_capacity"
   | "source_depleted"
+  | "source_protected"
   | "insufficient_terminal_resource_or_fee"
   | undefined = data.resourceControl?.tasks?.contract?.blockedReason;
+type Campaign = NonNullable<DataRoot["war"]>[string];
+const legacyWar: Campaign = {
+  targetRoom: "E2N1", sourceRoom: "E1N1", status: "staging", reason: "manual",
+  attempts: 1, createdAt: 10, updatedAt: 10,
+  activeGeneration: { id: 1, phase: "deployed", createdAt: 10, boostTaskId: "g1",
+    configNames: { meleeAttacker: "red", healer: "green" } },
+};
+type WarReviewAction = Expect<Equal<NonNullable<Campaign["review"]>["action"], "replace" | "reroute" | "stop">>;
+const colonySourceBlockedSince: number | undefined = data.colonization?.contract?.sourceBlockedSince;
 const analyticsStoredEnergy: number | undefined =
   analytics.production?.rooms?.["E1N1"]?.latest?.storedEnergy;
 const mergedExtension: "merged" | undefined = data.__memoryDeclarationBoundaryProbe;

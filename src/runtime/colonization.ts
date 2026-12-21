@@ -1,11 +1,22 @@
+import { creepEnergyCapacity } from "@/runtime/spawnEnergy";
+import { retireCreep } from "@/runtime/retirement";
+import { createTaskLifecycle } from "@/runtime/taskLifecycle";
+import { isDue } from "@/runtime/cadence";
+import { searchPlanningPath } from "@/movement/pathSearch";
+import { replaceSpawnQueue } from "@/runtime/spawnRequests";
+import { getGlobalOwnedRoomCount } from "@/runtime/globalRoomCount";
+import { enqueueConfig, ensureConfigStore, getBodyCost, getLiveCreepsByConfig, isConfigQueuedInSpawns, isConfigSpawning as hasSpawningConfig, removeQueuedSpawnConfig, selectLeastLoadedSpawn } from "@/runtime/spawnHelpers";
 import { runPlannerForRoom, savePlannerForRoom } from "@/modules/autoplanner";
 import { spawnProfiles } from "@/config/spawnProfiles";
 import { isRcl3ExtensionBuildoutComplete } from "@/runtime/roomPlannerConstruction";
 import { getCreepConfigService, getMemoryService, getTickContextService } from "@/runtime/runtimeServices";
 import { clearWarRoomTask, isWarRoomClearDone, requestWarRoomClear } from "@/runtime/warControl";
 import { isDefenseMode } from "@/runtime/defenseMode";
-import { getColonizationTravelPathKey } from "@/movement/routing";
-import type { CachedTravelPath, StoredRoomPosition } from "@/movement/types";
+import { canStartOutboundMission } from "@/runtime/outboundMissionPolicy";
+import { canUseColonizationTransit, colonizationTransitKey, runColonizationSupport, readColonizationSupportPolicy } from "@/runtime/colonizationSupport";
+import { COLONIZATION_TRAVEL_PATH_RETRY_INTERVAL, getCachedStaticTravelMatrix, getColonizationTravelPathKey } from "@/movement/routing";
+import { recordMovementMetric } from "@/movement/metrics";
+import { type CachedTravelPath, type StoredRoomPosition } from "@/movement/types";
 
 type ColonizationStatus = "claiming" | "clearing" | "waiting_plan" | "bootstrapping" | "managed";
 type ColonizationMode = "normal" | "npcStronghold";
@@ -16,10 +27,16 @@ interface ColonizationTask {
   status: ColonizationStatus;
   flagName: string;
   planReady: boolean;
+  blockedReason?: string;
+  blockedUntil?: number;
+  sourceBlockedSince?: number;
+  scoutStartedAt?: number;
   claimCompleted: boolean;
   scoutSafe?: boolean;
   scoutRouteRooms?: string[];
   cachedTravelPath?: CachedTravelPath;
+  travelPathRetryAt?: number;
+  travelPathRetryKey?: string;
   dangerousRooms?: string[];
   temporaryDangerousRooms?: Record<string, number>;
   permanentDangerousRooms?: string[];
@@ -54,10 +71,6 @@ const roomStatusCache = new Map<string, boolean>();
 let visibleDangerCacheTick = -1;
 const visibleDangerCache = new Map<string, boolean>();
 
-function getBodyCost(body: BodyPartConstant[]): number {
-  return body.reduce((sum, part) => sum + BODYPART_COST[part], 0);
-}
-
 function hasColonizationSquadProductionCapability(spawn: StructureSpawn): boolean {
   const minimumRequiredEnergyCapacity = Math.max(
     getBodyCost(SCOUT_BODY),
@@ -66,7 +79,7 @@ function hasColonizationSquadProductionCapability(spawn: StructureSpawn): boolea
     getBodyCost([WORK, CARRY, MOVE]),
   );
 
-  return spawn.isActive() && spawn.room.energyCapacityAvailable >= minimumRequiredEnergyCapacity;
+  return spawn.isActive() && creepEnergyCapacity(spawn.room) >= minimumRequiredEnergyCapacity;
 }
 
 function ensureColonizationStore(): Record<string, ColonizationTask> {
@@ -76,10 +89,6 @@ function ensureColonizationStore(): Record<string, ColonizationTask> {
   }
 
   return data.colonization;
-}
-
-function ensureConfigStore(): Record<string, import("@/types/system").CreepConfig> {
-  return getMemoryService().getCreepConfigStore();
 }
 
 function getOwnedSpawnRooms(): string[] {
@@ -99,7 +108,7 @@ function getOwnedSpawnRooms(): string[] {
 }
 
 function selectSourceRoom(targetRoom: string, preferredRoom?: string): string | null {
-  const ownedSpawnRooms = getOwnedSpawnRooms();
+  const ownedSpawnRooms = getOwnedSpawnRooms().filter(name => name !== targetRoom && canStartOutboundMission(name));
   if (ownedSpawnRooms.length === 0) {
     return null;
   }
@@ -160,72 +169,22 @@ function parseColonizationConfigName(configName: string): ParsedColonizationConf
   };
 }
 
-function getLiveCreepsByConfig(configName: string): Creep[] {
-  return getTickContextService().getCreepsByConfigName(configName);
-}
-
 function getSpawnsForRoom(roomName: string): StructureSpawn[] {
   return getTickContextService().getSpawnsByRoom(roomName);
-}
-
-function isConfigQueuedInSpawns(spawns: StructureSpawn[], configName: string): boolean {
-  return spawns.some((spawn) => spawn.memory.spawnList?.includes(configName) ?? false);
-}
-
-function getSpawnQueueLoad(spawn: StructureSpawn): number {
-  return (spawn.spawning ? 1 : 0) + (spawn.memory.spawnList?.length ?? 0);
-}
-
-function selectLeastLoadedSpawn(spawns: StructureSpawn[]): StructureSpawn | undefined {
-  if (spawns.length === 0) return undefined;
-
-  return [...spawns].sort((left, right) => {
-    const loadDiff = getSpawnQueueLoad(left) - getSpawnQueueLoad(right);
-    if (loadDiff !== 0) return loadDiff;
-    return left.name.localeCompare(right.name);
-  })[0];
 }
 
 function getSpawnForRoom(roomName: string): StructureSpawn | null {
   return getTickContextService().getPrimarySpawnByRoom(roomName) || null;
 }
 
-function enqueueConfig(spawn: StructureSpawn, configName: string, toFront: boolean): void {
-  const queue = spawn.memory.spawnList || [];
-  if (toFront) {
-    spawn.memory.spawnList = [configName, ...queue.filter((name) => name !== configName)];
-    return;
-  }
-
-  if (!queue.includes(configName)) {
-    spawn.addTask(configName);
-  }
-}
-
-function isConfigSpawning(configName: string): boolean {
-  const creepMemory = Memory.creeps || {};
-  const tickContext = getTickContextService();
-  for (const room of tickContext.getMyRooms()) {
-    for (const spawn of tickContext.getSpawnsByRoom(room.name)) {
-      if (!spawn.spawning) {
-        continue;
-      }
-
-      if (creepMemory[spawn.spawning.name]?.configName === configName) {
-        return true;
-      }
-    }
-  }
-
-  return false;
-}
+function isConfigSpawning(configName: string): boolean { const context = getTickContextService(); return context.getMyRooms().some(room => hasSpawningConfig(configName, context.getSpawnsByRoom(room.name))); }
 
 function upsertConfig(
   configName: string,
   config: import("@/types/system").CreepConfig,
 ): void {
   const store = ensureConfigStore();
-  store[configName] = config;
+  getCreepConfigService().set(configName, config);
 }
 
 function removeConfigWhenIdle(configName: string): void {
@@ -236,17 +195,11 @@ function removeConfigWhenIdle(configName: string): void {
 
   const store = ensureConfigStore();
   if (store[configName]) {
-    delete store[configName];
+    getCreepConfigService().remove(configName);
   }
 }
 
-function removeQueuedConfigFromSourceRoom(sourceRoom: string, configName: string): void {
-  for (const spawn of getTickContextService().getSpawnsByRoom(sourceRoom)) {
-    if (spawn.memory.spawnList) {
-      spawn.memory.spawnList = spawn.memory.spawnList.filter((name) => name !== configName);
-    }
-  }
-}
+function removeQueuedConfigFromSourceRoom(sourceRoom: string, configName: string): void { removeQueuedSpawnConfig(getSpawnsForRoom(sourceRoom), configName); }
 
 function removeQueuedConfig(task: ColonizationTask, configName: string): void {
   removeQueuedConfigFromSourceRoom(task.sourceRoom, configName);
@@ -258,7 +211,7 @@ function getMyUsername(): string | null {
     return firstSpawn.owner.username;
   }
 
-  const firstCreep = Object.values(Game.creeps)[0];
+  const firstCreep = getTickContextService().getAllCreeps()[0];
   if (firstCreep) {
     return firstCreep.owner.username;
   }
@@ -532,7 +485,7 @@ function estimateRouteLengthInner(task: ColonizationTask, routeRooms: string[]):
   const startPos = spawn ? spawn.pos : new RoomPosition(25, 25, task.sourceRoom);
   const targetPos = new RoomPosition(25, 25, task.targetRoom);
 
-  const search = PathFinder.search(
+  const search = searchPlanningPath(
     startPos,
     { pos: targetPos, range: 20 },
     {
@@ -545,7 +498,8 @@ function estimateRouteLengthInner(task: ColonizationTask, routeRooms: string[]):
           return false;
         }
 
-        return new PathFinder.CostMatrix();
+        // 与持久路径生成同一套静态矩阵，估算长度才会反映真实可走性。
+        return getCachedStaticTravelMatrix(roomName).clone();
       },
     },
   );
@@ -624,7 +578,7 @@ function findSafeRouteInner(task: ColonizationTask): string[] | null {
         return Infinity;
       }
 
-      if (isDangerousVisibleRoomCached(roomName, myUsername)) {
+      if (isDangerousVisibleRoomCached(roomName, myUsername) && !canUseColonizationTransit(task.sourceRoom, task.targetRoom, roomName)) {
         return Infinity;
       }
 
@@ -666,7 +620,7 @@ function findSafeRoute(task: ColonizationTask): string[] | null {
   }
 
   const dangerousRooms = [...(task.dangerousRooms ?? [])].sort();
-  const cacheKey = `${task.sourceRoom}->${task.targetRoom}:${dangerousRooms.join("|")}`;
+  const cacheKey = `${task.sourceRoom}->${task.targetRoom}:${dangerousRooms.join("|")}:${colonizationTransitKey(task.sourceRoom, task.targetRoom)}`;
   const cached = safeRouteCache.get(cacheKey);
   if (cached !== undefined) {
     return cached;
@@ -679,7 +633,7 @@ function findSafeRoute(task: ColonizationTask): string[] | null {
 
 function getSafeRouteRetryKey(task: ColonizationTask): string {
   const dangerousRooms = [...(task.dangerousRooms ?? [])].sort();
-  return `${task.sourceRoom}->${task.targetRoom}:${dangerousRooms.join("|")}`;
+  return `${task.sourceRoom}->${task.targetRoom}:${dangerousRooms.join("|")}:${colonizationTransitKey(task.sourceRoom, task.targetRoom)}`;
 }
 
 function clearSafeRouteRetry(task: ColonizationTask): void {
@@ -734,7 +688,12 @@ function createTravelPathRoomCallback(task: ColonizationTask, routeRooms: string
       return false;
     }
 
-    return new PathFinder.CostMatrix();
+    // 返回空 CostMatrix 不会让引擎补回默认障碍（Source/Mineral/Deposit/
+    // Controller/Portal/不可通行结构都会被穿过），持久路径必须与实时跨房
+    // 移动共用同一套静态矩阵。矩阵按拓扑指纹跨 tick 缓存且不含动态 creep
+    // （持久路径不能烘入当 tick 的 creep 位置）；不可见房间由其内部退化为
+    // terrain-only。PathFinder 可能改写返回的矩阵，因此传 clone。
+    return getCachedStaticTravelMatrix(roomName).clone();
   };
 }
 
@@ -749,9 +708,19 @@ function cacheColonizationTravelPath(task: ColonizationTask): void {
     return;
   }
 
+  // 生成失败 / 被运行时验证删除后的重试节流：同一 key 在窗口内不再执行
+  // 20000-op 的完整 search。路线被真实阻断的任务会持续 incomplete，若无
+  // 节流将每 tick 重搜（殖民系高 CPU 放大器）；节流命中期间 creep 走
+  // 实时寻路兜底。key 变化（路线/危险房/版本升级）立即重试。
+  const expectedKey = getExpectedTravelPathKey(task, routeRooms);
+  if (task.travelPathRetryKey === expectedKey && (task.travelPathRetryAt ?? 0) > Game.time) {
+    recordMovementMetric("colonizationPathRegeneratesThrottled", task.targetRoom);
+    return;
+  }
+
   const startPos = getColonizationStartPos(task);
   const targetPos = new RoomPosition(25, 25, task.targetRoom);
-  const search = PathFinder.search(startPos, { pos: targetPos, range: 1 }, {
+  const search = searchPlanningPath(startPos, { pos: targetPos, range: 1 }, {
     maxOps: 20000,
     maxRooms: Math.max(1, routeRooms.length),
     plainCost: 2,
@@ -761,6 +730,8 @@ function cacheColonizationTravelPath(task: ColonizationTask): void {
 
   if (search.incomplete || search.path.length === 0) {
     delete task.cachedTravelPath;
+    task.travelPathRetryKey = expectedKey;
+    task.travelPathRetryAt = Game.time + (search.reason === "budgetExhausted" && search.globalBudgetLimited ? 1 : COLONIZATION_TRAVEL_PATH_RETRY_INTERVAL);
     return;
   }
 
@@ -769,17 +740,22 @@ function cacheColonizationTravelPath(task: ColonizationTask): void {
     .map((pos) => ({ x: pos.x, y: pos.y, roomName: pos.roomName }));
   if (positions.length === 0) {
     delete task.cachedTravelPath;
+    task.travelPathRetryKey = expectedKey;
+    task.travelPathRetryAt = Game.time + COLONIZATION_TRAVEL_PATH_RETRY_INTERVAL;
     return;
   }
 
   task.cachedTravelPath = {
-    key: getExpectedTravelPathKey(task, routeRooms),
+    key: expectedKey,
     sourceRoom: task.sourceRoom,
     targetRoom: task.targetRoom,
     routeRooms: [...routeRooms],
     positions,
     generatedAt: Game.time,
   };
+  task.travelPathRetryKey = undefined;
+  task.travelPathRetryAt = undefined;
+  recordMovementMetric("colonizationPathRebuilds", task.targetRoom);
 }
 
 function tryFindSafeRoute(task: ColonizationTask): string[] | null {
@@ -923,6 +899,9 @@ function isScoutRouteInterruptedByDanger(task: ColonizationTask): boolean {
     if (dangerous.has(roomName)) {
       return true;
     }
+    const permission = Memory.cfg?.colonizationSupport?.[task.targetRoom];
+    if (permission?.enabled && permission.sourceRoom === task.sourceRoom && permission.allowedTransitRooms?.includes(roomName) &&
+        !canUseColonizationTransit(task.sourceRoom, task.targetRoom, roomName)) return true;
   }
 
   return false;
@@ -938,6 +917,7 @@ function requestScoutRescan(task: ColonizationTask, reason: string): void {
   task.scoutRouteRooms = undefined;
   delete task.cachedTravelPath;
   task.scoutedAt = undefined;
+  task.scoutStartedAt = Game.time;
 
   const claimerConfigName = getTaskConfigName(task, "claimer", "0");
   removeQueuedConfig(task, claimerConfigName);
@@ -945,7 +925,7 @@ function requestScoutRescan(task: ColonizationTask, reason: string): void {
 
   const scoutConfigName = getTaskConfigName(task, "scout", "0");
   for (const scout of getLiveCreepsByConfig(scoutConfigName)) {
-    scout.suicide();
+    retireCreep(scout, { owner: "colonization", mode: "suicide" });
   }
   removeQueuedConfig(task, scoutConfigName);
   removeConfigWhenIdle(scoutConfigName);
@@ -978,38 +958,17 @@ function ensureScout(task: ColonizationTask): void {
 }
 
 function abandonColonization(task: ColonizationTask, reason: string): void {
-  if (task.status === "clearing") {
-    clearWarRoomTask(task.targetRoom);
+  if (task.status === "clearing") clearWarRoomTask(task.targetRoom);
+  if (!Game.flags[task.flagName]) {
+    // 用户主动撤旗仍按既有取消语义清理；侦察超时不进入这个分支。
+    for (const name of getTaskConfigNames(task)) for (const creep of getLiveCreepsByConfig(name)) retireCreep(creep, { owner: "colonization", mode: "suicide" });
+    if (cleanupColonizationConfigs(task)) delete ensureColonizationStore()[task.targetRoom];
+    return;
   }
-  const configNames = getTaskConfigNames(task);
-  const store = ensureColonizationStore();
-  const configStore = ensureConfigStore();
-  let removedAll = true;
-
-  for (const configName of configNames) {
-    const liveCreeps = getLiveCreepsByConfig(configName);
-    for (const creep of liveCreeps) {
-      creep.suicide();
-    }
-    removeQueuedConfig(task, configName);
-
-    const config = configStore[configName];
-    if (config?.roomName) {
-      delete config.roomName;
-    }
-
-    if (isConfigSpawning(configName) || liveCreeps.length > 0) {
-      removedAll = false;
-      continue;
-    }
-
-    removeConfigWhenIdle(configName);
-  }
-
-  if (removedAll) {
-    delete store[task.targetRoom];
-  }
-  console.log(`[colonization] abandon ${task.targetRoom}: ${reason}`);
+  // 保留旗和活体；超时任务暂停，换旗名或源房后才重新开始侦察。
+  cleanupColonizationConfigs(task);
+  task.blockedReason = "scout_timeout";
+  console.log(`[colonization] paused ${task.targetRoom}: ${reason}`);
 }
 
 function cleanupOrphanedColonizationConfigs(tasks: Record<string, ColonizationTask>): void {
@@ -1027,25 +986,26 @@ function cleanupOrphanedColonizationConfigs(tasks: Record<string, ColonizationTa
     }
 
     const liveCreeps = getLiveCreepsByConfig(configName);
-    for (const creep of liveCreeps) {
-      creep.suicide();
-    }
-
     removeQueuedConfigFromSourceRoom(parsed.sourceRoom, configName);
     if (config.roomName) {
-      delete config.roomName;
+      getCreepConfigService().detachSpawn(configName);
     }
 
     if (isConfigSpawning(configName) || liveCreeps.length > 0) {
       continue;
     }
 
-    delete configStore[configName];
+    getCreepConfigService().remove(configName);
   }
 }
 
 function ensureScoutSafety(task: ColonizationTask): "pending" | "safe" | "abandon" {
+  if (!task.scoutSafe) {
+    task.scoutStartedAt ??= Game.time;
+    if (Game.time - task.scoutStartedAt >= 5000) return "abandon";
+  }
   if (task.scoutSafe) {
+    delete task.scoutStartedAt;
     clearSafeRouteRetry(task);
     return "safe";
   }
@@ -1090,6 +1050,7 @@ function ensureScoutSafety(task: ColonizationTask): "pending" | "safe" | "abando
     }
 
     task.scoutSafe = true;
+    delete task.scoutStartedAt;
     clearSafeRouteRetry(task);
     removeQueuedConfig(task, scoutConfigName);
     removeConfigWhenIdle(scoutConfigName);
@@ -1172,6 +1133,13 @@ function ensureClaimer(task: ColonizationTask): void {
 }
 
 function ensureBootstrapHarvester(task: ColonizationTask, sourceId: Id<Source>): void {
+  if (readColonizationSupportPolicy(task.targetRoom)) {
+    const name = getTaskConfigName(task, "harvester", sourceId);
+    const existing = ensureConfigStore()[name];
+    if (existing) getCreepConfigService().detachSpawn(name);
+    for (const spawn of getSpawnsForRoom(task.sourceRoom)) if (spawn.memory.spawnList?.includes(name)) replaceSpawnQueue(spawn, spawn.memory.spawnList.filter(item => item !== name));
+    return;
+  }
   const configName = getTaskConfigName(task, "harvester", sourceId);
   const encodedRouteRooms = task.scoutRouteRooms?.join("|") || "";
   upsertConfig(configName, {
@@ -1214,7 +1182,7 @@ function cleanupColonizationConfigs(task: ColonizationTask): boolean {
 
     const config = store[configName];
     if (config?.roomName) {
-      delete config.roomName;
+      getCreepConfigService().detachSpawn(configName);
     }
 
     if (isConfigSpawning(configName)) {
@@ -1244,7 +1212,7 @@ function hasLocalLiveSourceWorker(task: ColonizationTask, sourceId: string): boo
       return false;
     }
 
-    return getLiveCreepsByConfig(configName).length > 0;
+    return getLiveCreepsByConfig(configName).some((creep) => !creep.spawning);
   });
 }
 
@@ -1254,27 +1222,12 @@ function hasLocalSourceWorkerHandoff(task: ColonizationTask): boolean {
     return false;
   }
 
-  const sourceWorkerConfigs = getCreepConfigService().list(`${task.targetRoom}:`);
   const sources = targetRoom.find(FIND_SOURCES);
   if (sources.length === 0) {
     return false;
   }
 
-  return sources.every((source) => {
-    const sourceConfigNames = [
-      `${task.targetRoom}:harvester:${source.id}`,
-      `${task.targetRoom}:miner:${source.id}`,
-    ];
-
-    return sourceConfigNames.some((configName) => {
-      const config = sourceWorkerConfigs[configName];
-      if (!config?.roomName) {
-        return false;
-      }
-
-      return getLiveCreepsByConfig(configName).length > 0 || isConfigSpawning(configName);
-    });
-  });
+  return sources.every((source) => hasLocalLiveSourceWorker(task, source.id));
 }
 
 function retireHandedOffHarvesters(task: ColonizationTask): void {
@@ -1292,24 +1245,40 @@ function retireHandedOffHarvesters(task: ColonizationTask): void {
     }
 
     for (const creep of getLiveCreepsByConfig(configName)) {
-      creep.suicide();
+      retireCreep(creep, { owner: "colonization", mode: "suicide" });
     }
 
     removeQueuedConfig(task, configName);
     if (config.roomName) {
-      delete config.roomName;
+      getCreepConfigService().detachSpawn(configName);
     }
 
     if (isConfigSpawning(configName)) {
       continue;
     }
 
-    delete store[configName];
+    getCreepConfigService().remove(configName);
   }
 }
 
 function processTask(task: ColonizationTask): void {
-  if (isDefenseMode(task.sourceRoom)) return;
+  if (isDefenseMode(task.sourceRoom)) { delete task.scoutStartedAt; return; }
+  if (task.blockedReason === "scout_timeout") return;
+  const controller = Game.rooms[task.targetRoom]?.controller;
+  const myUsername = getSpawnsForRoom(task.sourceRoom)[0]?.owner?.username;
+  const reason = !controller?.my && Number.isFinite(Game.gcl?.level) &&
+      Game.gcl.level <= getGlobalOwnedRoomCount() ? "gcl_not_enough" :
+    controller?.owner && !controller.my ? "hostile_owner" :
+    controller?.reservation && controller.reservation.username !== myUsername && controller.reservation.username !== "Invader" ? "hostile_reservation" : undefined;
+  if (reason || !controller?.my && (task.blockedUntil ?? 0) > Game.time) {
+    if (reason && task.blockedReason !== reason) console.log(`[colonization] blocked ${task.targetRoom}: ${reason}`);
+    if (reason) task.blockedReason = reason;
+    delete task.scoutStartedAt;
+    cleanupColonizationConfigs(task);
+    return;
+  }
+  delete task.blockedReason;
+  delete task.blockedUntil;
 
   updateDangerousRoomsFromSquadDamage(task);
   ensurePlanReady(task);
@@ -1317,8 +1286,19 @@ function processTask(task: ColonizationTask): void {
   if (hasOwnedSpawnInTargetRoom(task)) {
     const targetRoomRcl = Game.rooms[task.targetRoom]?.controller?.level ?? 0;
     if (targetRoomRcl >= 3) {
-      task.status = "managed";
-      if (!isManagedColonizationExtensionReady(task)) {
+      taskLifecycle.transition(task, "managed");
+      const extensionsReady = isManagedColonizationExtensionReady(task);
+      // managed 仍可能由母房供能；每 tick 修复缺失/已解绑的矿工配置，
+      // 扩展完成后只补尚无已出生本地矿工的矿点，避免交接空档。
+      for (const source of Game.rooms[task.targetRoom].find(FIND_SOURCES)) {
+        if (!extensionsReady || !hasLocalLiveSourceWorker(task, source.id)) {
+          ensureBootstrapHarvester(task, source.id);
+        }
+      }
+      if (!extensionsReady) {
+        for (let i = 0; i < BOOTSTRAP_WORKER_COUNT; i++) {
+          ensureBootstrapWorker(task, i);
+        }
         return;
       }
 
@@ -1349,10 +1329,6 @@ function processTask(task: ColonizationTask): void {
       }
     }
 
-    const claimerConfigName = getTaskConfigName(task, "claimer", "0");
-    removeQueuedConfig(task, claimerConfigName);
-    removeConfigWhenIdle(claimerConfigName);
-
     const scoutSafety = ensureScoutSafety(task);
     if (scoutSafety === "abandon") {
       abandonColonization(task, "no safe route or route length exceeded 500");
@@ -1373,12 +1349,12 @@ function processTask(task: ColonizationTask): void {
       }
 
       clearWarRoomTask(task.targetRoom);
-      task.status = "claiming";
+      taskLifecycle.transition(task, "claiming");
       task.mode = "normal";
     }
 
     if (task.mode === "npcStronghold") {
-      task.status = "clearing";
+      taskLifecycle.transition(task, "clearing");
       requestWarRoomClear(task.targetRoom, task.sourceRoom, {
         routeRooms: task.scoutRouteRooms,
         reason: "npc_reservation",
@@ -1386,7 +1362,7 @@ function processTask(task: ColonizationTask): void {
       return;
     }
 
-    task.status = "claiming";
+    taskLifecycle.transition(task, "claiming");
 
     const scoutConfigName = getTaskConfigName(task, "scout", "0");
     removeQueuedConfig(task, scoutConfigName);
@@ -1404,12 +1380,17 @@ function processTask(task: ColonizationTask): void {
 
     cacheColonizationTravelPath(task);
 
+    if (!canStartOutboundMission(task.sourceRoom)) {
+      task.blockedReason = "reserve";
+      removeQueuedConfig(task, getTaskConfigName(task, "claimer", "0"));
+      return;
+    }
     ensureClaimer(task);
     return;
   }
 
   task.claimCompleted = true;
-  task.status = task.planReady ? "bootstrapping" : "waiting_plan";
+  taskLifecycle.transition(task, task.planReady ? "bootstrapping" : "waiting_plan");
   removeConfigWhenIdle(getTaskConfigName(task, "claimer", "0"));
 
   cacheColonizationTravelPath(task);
@@ -1435,7 +1416,26 @@ function processTask(task: ColonizationTask): void {
 function upsertColonizationTask(flag: Flag): boolean {
   const targetRoom = flag.pos.roomName;
   const preferredRoom = getPreferredSourceFromFlagName(flag.name);
-  const sourceRoom = selectSourceRoom(targetRoom, preferredRoom);
+  const existingTask = Memory.data?.colonization?.[targetRoom];
+  const previousSource = existingTask?.sourceRoom;
+  const previousSpawns = previousSource ? getTickContextService().getSpawnsByRoom(previousSource) : [];
+  const committed = !!existingTask && (
+    ["bootstrapping", "managed", "waiting_plan"].includes(existingTask.status) && Game.rooms[targetRoom]?.controller?.my === true ||
+    existingTask.status === "claiming" && getTickContextService().getCreepsByConfigName(getTaskConfigName(existingTask, "claimer", "0")).length > 0
+  );
+  const sourceReady = !!previousSource && !!Game.rooms[previousSource]?.controller?.my &&
+    !isDefenseMode(previousSource) && (committed || canStartOutboundMission(previousSource)) &&
+    previousSpawns.some(hasColonizationSquadProductionCapability);
+  if (existingTask) {
+    if (sourceReady) delete existingTask.sourceBlockedSince;
+    else existingTask.sourceBlockedSince ??= Game.time;
+  }
+  // 保留短暂阻塞的粘性；长时间不可用才尝试换源，不撤销已经出生的队伍。
+  const keepSource = previousSource && previousSource !== targetRoom && Game.rooms[previousSource]?.controller?.my &&
+    previousSpawns.length > 0 && (sourceReady || Game.time - (existingTask?.sourceBlockedSince ?? Game.time) < 500);
+  const explicitSource = preferredRoom && preferredRoom !== targetRoom && Game.rooms[preferredRoom]?.controller?.my &&
+    getTickContextService().getSpawnsByRoom(preferredRoom).some(hasColonizationSquadProductionCapability) ? preferredRoom : undefined;
+  const sourceRoom = explicitSource ?? (keepSource ? previousSource : selectSourceRoom(targetRoom, preferredRoom)) ?? (previousSource && Game.rooms[previousSource]?.controller?.my ? previousSource : undefined);
 
   if (!sourceRoom) {
     return false;
@@ -1458,10 +1458,16 @@ function upsertColonizationTask(flag: Flag): boolean {
     status: existing?.status ?? "claiming",
     flagName: flag.name,
     planReady: existing?.planReady ?? false,
+    blockedReason: existing?.sourceRoom === sourceRoom && existing.flagName === flag.name ? existing.blockedReason : undefined,
+    blockedUntil: existing?.blockedUntil,
+    sourceBlockedSince: existing?.sourceRoom === sourceRoom ? existing.sourceBlockedSince : undefined,
+    scoutStartedAt: existing?.sourceRoom === sourceRoom && existing.flagName === flag.name ? existing.scoutStartedAt : undefined,
     claimCompleted: existing?.claimCompleted ?? false,
-    scoutSafe: existing?.scoutSafe ?? false,
-    scoutRouteRooms: existing?.scoutRouteRooms,
+    scoutSafe: existing?.sourceRoom === sourceRoom && (existing.scoutSafe ?? false),
+    scoutRouteRooms: existing?.sourceRoom === sourceRoom ? existing.scoutRouteRooms : undefined,
     cachedTravelPath: existing?.sourceRoom === sourceRoom ? existing?.cachedTravelPath : undefined,
+    travelPathRetryAt: existing?.sourceRoom === sourceRoom ? existing?.travelPathRetryAt : undefined,
+    travelPathRetryKey: existing?.sourceRoom === sourceRoom ? existing?.travelPathRetryKey : undefined,
     dangerousRooms: existing?.dangerousRooms ?? [],
     temporaryDangerousRooms: existing?.temporaryDangerousRooms,
     permanentDangerousRooms: existing?.permanentDangerousRooms,
@@ -1486,9 +1492,11 @@ function upsertColonizationTask(flag: Flag): boolean {
 
 export function isColonizationBootstrapRoom(roomName: string): boolean {
   const task = Memory.data?.colonization?.[roomName];
-  if (!task || isDefenseMode(task.sourceRoom)) {
+  if (!task) {
     return false;
   }
+
+  if (!Game.rooms[task.sourceRoom]?.controller?.my || isDefenseMode(task.sourceRoom)) return false;
 
   if (task.status === "bootstrapping") {
     return true;
@@ -1501,7 +1509,7 @@ export function runColonizationByFlag(): void {
   const flags = getColonizationFlags();
   for (const flag of flags) {
     const scheduled = upsertColonizationTask(flag);
-    if (!scheduled && Game.time % 100 === 0) {
+    if (!scheduled && isDue(`colonization.retry:${flag.name}`, 100)) {
       console.log(`[colonization] flag pending: ${flag.name} room=${flag.pos.roomName} reason=no_source_room`);
     }
   }
@@ -1514,6 +1522,7 @@ export function runColonizationByFlag(): void {
     }
 
     if (isDefenseMode(task.sourceRoom)) {
+      delete task.scoutStartedAt;
       cleanupColonizationConfigs(task);
       if (task.status === "clearing") {
         clearWarRoomTask(task.targetRoom);
@@ -1527,4 +1536,12 @@ export function runColonizationByFlag(): void {
   }
 
   cleanupOrphanedColonizationConfigs(store);
+  runColonizationSupport();
+}
+
+const TASK_STATUSES = ["claiming","clearing","waiting_plan","bootstrapping","managed"] as const;
+const taskLifecycle = createTaskLifecycle<ColonizationStatus, ColonizationTask>("colonization", { claiming: TASK_STATUSES, clearing: TASK_STATUSES, waiting_plan: TASK_STATUSES, bootstrapping: TASK_STATUSES, managed: TASK_STATUSES }, task => task.targetRoom);
+
+export function getColonizationTargetRoomNames(): ReadonlySet<string> {
+  return new Set(Object.keys(Memory.data?.colonization ?? {}));
 }

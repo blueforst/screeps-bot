@@ -1,6 +1,13 @@
+import { runIsolatedRoutineRoomOperation } from "@/runtime/runtimeIsolation";
+export { getSourceContainerPositionsForRoom } from "@/runtime/sourceWorkPosition";
+import { searchRoomPath } from "@/movement/roomPath";
+import { getPlannedSourceContainerPos } from "@/runtime/sourceWorkPosition";
+export { getPlannedSourceContainerPos } from "@/runtime/sourceWorkPosition";
 import { runPlannerForRoom, savePlannerForRoom } from "@/modules/autoplanner";
 import { getMemoryService, getTickContextService } from "@/runtime/runtimeServices";
 import { hasSourceAdjacentLink } from "@/runtime/sourceLink";
+import { claimHeavyPlanningSlot, hasPlanningCpuHeadroom } from "@/runtime/planningCpuBudget";
+import { addRemoteEntranceLinkPlans, REMOTE_ENTRANCE_LINK_LAYOUT_KEY } from "@/runtime/remoteEntranceLink";
 
 const CONSTRUCTION_PRIORITY: BuildableStructureConstant[] = [
   STRUCTURE_SPAWN,
@@ -68,8 +75,9 @@ const LAYOUT_WORK_POS = 'work_pos';
 
 const LINK_PRIORITY_STORAGE = 0;
 const LINK_PRIORITY_SOURCE = 1;
-const LINK_PRIORITY_OTHER = 2;
-const LINK_PRIORITY_CONTROLLER = 3;
+const LINK_PRIORITY_REMOTE = 2;
+const LINK_PRIORITY_OTHER = 3;
+const LINK_PRIORITY_CONTROLLER = 4;
 
 interface PlannedLinkOrder {
   pos: { x: number; y: number };
@@ -217,7 +225,8 @@ function getPrimaryRoomAnchor(room: Room, layout: PlannedLayout): RoomPosition {
 }
 
 function getPathDistance(from: RoomPosition, to: RoomPosition): number {
-  const path = from.findPathTo(to, { ignoreCreeps: true, swampCost: 2, maxOps: 2000 });
+  const result = searchRoomPath(from, to, { swampCost: 2, maxOps: 2000 });
+  const path = result.incomplete ? [] : result.path;
   if (path.length > 0) {
     return path.length;
   }
@@ -290,6 +299,10 @@ function getSortedLinkPlannedPositions(room: Room, layout: PlannedLayout): { x: 
         commuteDistance: getPathDistance(anchor, nearestSource.pos),
         referenceDistance,
       };
+    }
+
+    if ((layout[REMOTE_ENTRANCE_LINK_LAYOUT_KEY] ?? []).some(p => p.x === pos.x && p.y === pos.y)) {
+      return { pos, priority: LINK_PRIORITY_REMOTE, commuteDistance: 0, referenceDistance };
     }
 
     return {
@@ -524,7 +537,6 @@ function getControllerLinkPosFromLayout(room: Room, layout: PlannedLayout): { x:
 }
 
 export function getPlannedControllerLinkPos(room: Room): RoomPosition | null {
-  if (room.storage) return null;
   const layout = Memory.data?.roomPlanner?.[room.name]?.layout;
   if (!layout) return null;
   const pos = getControllerLinkPosFromLayout(room, layout);
@@ -533,7 +545,6 @@ export function getPlannedControllerLinkPos(room: Room): RoomPosition | null {
 }
 
 export function getProtoControllerLinkContainer(room: Room): StructureContainer | null {
-  if (room.storage) return null;
   const layout = Memory.data?.roomPlanner?.[room.name]?.layout;
   if (!layout) return null;
   const pos = getControllerLinkPosFromLayout(room, layout);
@@ -573,11 +584,17 @@ function runProtoControllerLinkContainerManagement(room: Room, layout: PlannedLa
   const pos = getControllerLinkPosFromLayout(room, layout);
   if (!pos) return;
 
-  if (room.storage || canBuildAtControllerLevel(STRUCTURE_STORAGE, controllerLevel) ||
-      hasExactStructureOrSiteAt(room, pos.x, pos.y, STRUCTURE_LINK)) {
+  if (new RoomPosition(pos.x, pos.y, room.name).lookFor(LOOK_STRUCTURES).some(s => s.structureType === STRUCTURE_LINK)) {
     destroyContainerAt(room, pos);
     return;
   }
+
+  const linkOrder = getSortedLinkPlannedPositions(room, layout);
+  const linkIndex = linkOrder.findIndex(link => link.x === pos.x && link.y === pos.y);
+  const linkQuota = getAllowedCount(STRUCTURE_LINK, controllerLevel);
+  const retryAt = Memory.data?.roomPlanner?.[room.name]?.controllerLinkRetryAt ?? 0;
+  if (Game.time >= retryAt && linkIndex >= 0 && linkIndex < linkQuota &&
+      countExisting(room, STRUCTURE_LINK) + countSites(room, STRUCTURE_LINK) < linkQuota) return;
 
   // Don't place if container already exists or is under construction
   if (hasStructureOrSiteAt(room, pos.x, pos.y, STRUCTURE_CONTAINER)) return;
@@ -689,127 +706,7 @@ function queueMissingPlannedRamparts(
   return { roomAdded: added, globalRemaining };
 }
 
-// Per-tick cache for getSourceContainerPositionsForRoom. The function is called
-// repeatedly from pathing/routing while building cost matrices; the underlying
-// room.find(FIND_SOURCES / FIND_MINERALS) and mineral findInRange work is
-// identical within a tick. Cache resets when Game.time changes.
-let sourceContainerPositionsCache: {
-  tick: number;
-  entries: Map<string, { x: number; y: number }[]>;
-} = { tick: -1, entries: new Map() };
 
-function computeSourceContainerPositionsForRoom(roomName: string): { x: number; y: number }[] {
-  const remoteContainerPositions = getRemoteMiningContainerPositionsForRoom(roomName);
-  const layout = Memory.data?.roomPlanner?.[roomName]?.layout;
-  const room = Game.rooms[roomName];
-  if (!layout || !room) return remoteContainerPositions;
-  const sources = room.find(FIND_SOURCES);
-
-  // Containers explicitly planned (no link at source).
-  const fromContainers = (layout[STRUCTURE_CONTAINER] ?? []).filter((pos) =>
-    sources.some((s) => Math.abs(pos.x - s.pos.x) <= 1 && Math.abs(pos.y - s.pos.y) <= 1),
-  );
-
-  // Work positions for sources that have a planned link (proto container lives here).
-  const containerKeys = new Set(fromContainers.map((p) => `${p.x}:${p.y}`));
-  const fromWorkPos = (layout[LAYOUT_WORK_POS] ?? []).filter((wp) => {
-    if (containerKeys.has(`${wp.x}:${wp.y}`)) return false;
-    return sources.some((s) => Math.abs(wp.x - s.pos.x) <= 1 && Math.abs(wp.y - s.pos.y) <= 1);
-  });
-
-  const minerals = room.find(FIND_MINERALS);
-  const mineralPositions: { x: number; y: number }[] = [];
-  for (const mineral of minerals) {
-    mineralPositions.push({ x: mineral.pos.x, y: mineral.pos.y });
-    const containers = mineral.pos.findInRange(FIND_STRUCTURES, 1).filter(
-      (s) => s.structureType === STRUCTURE_CONTAINER,
-    );
-    for (const c of containers) {
-      mineralPositions.push({ x: c.pos.x, y: c.pos.y });
-    }
-  }
-
-  const seen = new Set<string>();
-  const unique: { x: number; y: number }[] = [];
-  for (const pos of [...fromContainers, ...fromWorkPos, ...mineralPositions, ...remoteContainerPositions]) {
-    const key = `${pos.x}:${pos.y}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      unique.push(pos);
-    }
-  }
-  return unique;
-}
-
-export function getSourceContainerPositionsForRoom(roomName: string): { x: number; y: number }[] {
-  if (sourceContainerPositionsCache.tick !== Game.time) {
-    sourceContainerPositionsCache = { tick: Game.time, entries: new Map() };
-  }
-
-  const cached = sourceContainerPositionsCache.entries.get(roomName);
-  if (cached) {
-    // Defensive copy so callers iterating/pushing cannot mutate the cached array.
-    return cached.slice();
-  }
-
-  const computed = computeSourceContainerPositionsForRoom(roomName);
-  sourceContainerPositionsCache.entries.set(roomName, computed);
-  return computed.slice();
-}
-
-function getRemoteMiningContainerPositionsForRoom(roomName: string): { x: number; y: number }[] {
-  const tasks = Memory.data?.remoteMining;
-  if (!tasks) return [];
-  if (Game.rooms[roomName]?.controller?.my) return [];
-
-  const seen = new Set<string>();
-  const positions: { x: number; y: number }[] = [];
-  for (const task of Object.values(tasks)) {
-    if (task.status !== "active" || task.targetRoom !== roomName) continue;
-
-    for (const pos of Object.values(task.containerPositions ?? {})) {
-      if (pos.roomName !== roomName) continue;
-
-      const key = `${pos.x}:${pos.y}`;
-      if (seen.has(key)) continue;
-
-      seen.add(key);
-      positions.push({ x: pos.x, y: pos.y });
-    }
-  }
-
-  return positions;
-}
-
-export function getPlannedSourceContainerPos(source: Source): RoomPosition | null {
-  const roomName = source.room?.name ?? source.pos.roomName;
-  const remoteTask = Memory.data?.remoteMining?.[roomName];
-  const remoteContainerPos =
-    remoteTask?.status === "active" &&
-    remoteTask.targetRoom === roomName &&
-    !Game.rooms[roomName]?.controller?.my
-      ? remoteTask.containerPositions?.[source.id]
-      : undefined;
-  if (remoteContainerPos?.roomName === roomName) {
-    return new RoomPosition(remoteContainerPos.x, remoteContainerPos.y, roomName);
-  }
-
-  const layout = Memory.data?.roomPlanner?.[roomName]?.layout;
-  if (!layout) return null;
-
-  // Container explicitly in layout (autoplanner chose no link for this source).
-  const containerPos = (layout[STRUCTURE_CONTAINER] ?? []).find(
-    (c) => Math.abs(c.x - source.pos.x) <= 1 && Math.abs(c.y - source.pos.y) <= 1,
-  );
-  if (containerPos) return new RoomPosition(containerPos.x, containerPos.y, roomName);
-
-  // Source has a planned link — the autoplanner recorded a work_pos instead.
-  // A proto container is placed there until the link is built.
-  const workPos = (layout[LAYOUT_WORK_POS] ?? []).find(
-    (wp) => Math.abs(wp.x - source.pos.x) <= 1 && Math.abs(wp.y - source.pos.y) <= 1,
-  );
-  return workPos ? new RoomPosition(workPos.x, workPos.y, roomName) : null;
-}
 
 export function runRoomPlannerConstruction(): void {
   if (Memory.cfg?.roomPlannerBuild?.enabled === false) {
@@ -821,23 +718,31 @@ export function runRoomPlannerConstruction(): void {
     return;
   }
 
-  const rooms = getTickContextService().getMyRooms();
+  const roomRuns = ensureRoomPlannerBuildRuntime().rooms;
+  const rooms = getTickContextService().getMyRooms().slice().sort((left, right) =>
+    (roomRuns[left.name]?.lastRunAt ?? -1) - (roomRuns[right.name]?.lastRunAt ?? -1) ||
+    left.name.localeCompare(right.name));
   const configuredMaxNewSitesPerRoom = Memory.cfg?.roomPlannerBuild?.maxNewSitesPerRoom ?? DEFAULT_MAX_NEW_SITES_PER_ROOM;
   const maxNewSitesPerRoom = Math.min(configuredMaxNewSitesPerRoom, MAX_NEW_SITES_PER_ROOM_PER_RUN);
   let globalRemaining = GLOBAL_SITE_SOFT_CAP - currentGlobalSiteCount;
+  let roomsProcessed = 0;
 
   for (const room of rooms) {
+    const isolationResult = runIsolatedRoutineRoomOperation("runRoomPlannerConstruction", room.name, () => {
     if (globalRemaining <= 0) {
-      return;
+      { return 2 as const; }
     }
 
     if (!isRoomPlannerConstructionDue(room.name)) {
-      continue;
+      return 0 as const;
     }
 
+    let roomPlan = Memory.data?.roomPlanner?.[room.name];
+    if (roomsProcessed >= 1 || !hasPlanningCpuHeadroom()) return 1 as const;
+    if (!roomPlan?.layout && !claimHeavyPlanningSlot()) return 0 as const;
+    roomsProcessed += 1;
     markRoomPlannerConstructionRun(room.name);
 
-    let roomPlan = Memory.data?.roomPlanner?.[room.name];
     if (!roomPlan?.layout) {
       const planned = runPlannerForRoom(room.name);
       if (planned) {
@@ -851,11 +756,12 @@ export function runRoomPlannerConstruction(): void {
     }
 
     if (!roomPlan?.layout) {
-      continue;
+      return 0 as const;
     }
 
     const controllerLevel = room.controller?.level ?? 0;
     const layout = roomPlan.layout;
+    if (addRemoteEntranceLinkPlans(room, layout)) roomPlan.savedAt = Game.time;
 
     runProtoSourceContainerManagement(room.name);
     runProtoStorageManagement(room, layout, controllerLevel);
@@ -864,7 +770,7 @@ export function runRoomPlannerConstruction(): void {
     const { allowedTypes, targetOverrides } = getBuildPolicy(room, layout, controllerLevel);
 
     if (allowedTypes.size === 0) {
-      continue;
+      return 0 as const;
     }
 
     let newSites = 0;
@@ -924,8 +830,24 @@ export function runRoomPlannerConstruction(): void {
           continue;
         }
 
+        // 只有控制器 link 已获得本轮配额且即将落工地时才交接，保留早期升级补给。
+        const controllerLink = structureType === STRUCTURE_LINK ? getControllerLinkPosFromLayout(room, layout) : null;
+        const isControllerLink = controllerLink?.x === pos.x && controllerLink.y === pos.y;
+        if (isControllerLink) {
+          if ((roomPlan.controllerLinkRetryAt ?? 0) > Game.time) continue;
+          const tile = new RoomPosition(pos.x, pos.y, room.name);
+          if (tile.lookFor(LOOK_CONSTRUCTION_SITES).some(site => site.structureType !== STRUCTURE_CONTAINER)) continue;
+          if (!hasExactStructureOrSiteAt(room, pos.x, pos.y, STRUCTURE_LINK)) destroyContainerAt(room, pos);
+        }
         if (!hasStructureOrSiteAt(room, pos.x, pos.y, structureType)) {
           const code = tryPlaceSite(room, structureType, pos.x, pos.y);
+          if (isControllerLink) {
+            if (code === OK) delete roomPlan.controllerLinkRetryAt;
+            else {
+              roomPlan.controllerLinkRetryAt = Game.time + 500;
+              runProtoControllerLinkContainerManagement(room, layout, controllerLevel);
+            }
+          }
           if (code === OK) {
             newSites += 1;
             globalRemaining -= 1;
@@ -958,5 +880,51 @@ export function runRoomPlannerConstruction(): void {
       globalRemaining = rampartQueued.globalRemaining;
       console.log(`[roomPlanner] ${room.name} queued ${rampartQueued.roomAdded} rampart site(s)`);
     }
+  
+      return 0 as const;
+    });
+    if (isolationResult === 1) break;
+    if (isolationResult === 2) return;
   }
+}
+
+
+export function cleanupRoomPlannerMemory(ownedRooms: ReadonlySet<string>, colonizationTargets: ReadonlySet<string>): number {
+  if (!Memory.data?.roomPlanner) {
+    return 0;
+  }
+
+  let removed = 0;
+  for (const [roomName, data] of Object.entries(Memory.data.roomPlanner)) {
+    const staleByRoom = !ownedRooms.has(roomName) && !colonizationTargets.has(roomName);
+    const staleByTime = Game.time - data.savedAt > 50_000;
+
+    if (staleByRoom && staleByTime) {
+      delete Memory.data.roomPlanner[roomName];
+      removed += 1;
+    }
+  }
+
+  return removed;
+}
+
+export function cleanupRoomPlannerBuildRuntimeMemory(ownedRooms: ReadonlySet<string>): number {
+  const roomPlannerBuildRooms = Memory.runtime?.roomPlannerBuild?.rooms;
+  if (!roomPlannerBuildRooms) {
+    return 0;
+  }
+
+  let removed = 0;
+  for (const roomName of Object.keys(roomPlannerBuildRooms)) {
+    if (!ownedRooms.has(roomName)) {
+      delete roomPlannerBuildRooms[roomName];
+      removed += 1;
+    }
+  }
+
+  if (Object.keys(roomPlannerBuildRooms).length === 0 && Memory.runtime?.roomPlannerBuild) {
+    delete Memory.runtime.roomPlannerBuild;
+  }
+
+  return removed;
 }

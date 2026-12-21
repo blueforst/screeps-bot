@@ -1,3 +1,6 @@
+import { runIsolatedRoutineRoomOperation } from "@/runtime/runtimeIsolation";
+import { isDue } from "@/runtime/cadence";
+import { countCarrierCargo } from "@/runtime/carrierCargo";
 import { limitActionLog } from "@/runtime/actionLog";
 import {
   listCarrierTasksByRoom,
@@ -19,14 +22,14 @@ import {
   collectResourceControlSnapshots,
   getResourceControlDonorAvailable,
   type ResourceControlSnapshot,
-} from "@/runtime/resourceControl";
+} from "@/runtime/resourceControlReadModel";
 import {
   getReservedProductionAmountExcludingHolder,
   listProductionReservations,
   releaseProductionReservation,
   reserveProductionResource,
 } from "@/runtime/resourceReservation";
-import { resolveRoomEnergyPolicy } from "@/runtime/roomEnergyPolicy";
+import { resolveRoomEnergyPolicyForRoom } from "@/runtime/roomEnergyPolicy";
 import { isRoomInReserveMode } from "@/runtime/roomReserve";
 import { getMemoryService, getTickContextService } from "@/runtime/runtimeServices";
 
@@ -71,10 +74,8 @@ function getReservationHolderId(
 }
 
 export function getOwnedNuker(room: Room): StructureNuker | null {
-  return room.find(FIND_MY_STRUCTURES).find(
-    (structure): structure is StructureNuker =>
-      structure.structureType === STRUCTURE_NUKER,
-  ) || null;
+  return (getTickContextService().getRoomContext(room)
+    ?.getMyStructuresByType(STRUCTURE_NUKER)[0] as StructureNuker | undefined) ?? null;
 }
 
 export function getNukerGhodiumProductionDemand(): number {
@@ -138,23 +139,7 @@ function getOtherCarrierCommitments(
   return { total, bySourceId };
 }
 
-function getCarriedAmountToNuker(
-  nukerId: string,
-  resource: ResourceConstant,
-): number {
-  let amount = 0;
-  for (const creep of Object.values(Game.creeps)) {
-    const state = getCreepAssignmentState(creep.name);
-    if (
-      state?.synthesisCarrierPendingToId !== nukerId ||
-      state.synthesisCarrierPendingResource !== resource
-    ) {
-      continue;
-    }
-    amount += creep.store.getUsedCapacity(resource);
-  }
-  return amount;
-}
+const getCarriedAmountToNuker = countCarrierCargo;
 
 function allocateSupplySteps(params: {
   room: Room;
@@ -273,9 +258,7 @@ function buildEnergyDraft(
   );
   const commitments = getOtherCarrierCommitments(room.name, RESOURCE_ENERGY);
   const holderId = getReservationHolderId(nuker, RESOURCE_ENERGY);
-  const policy = resolveRoomEnergyPolicy(
-    Memory.cfg?.resourceControl?.rooms?.[room.name],
-  );
+  const policy = resolveRoomEnergyPolicyForRoom(room.name);
   const outgoing = createResourceTransferTaskAmountIndex().getOutgoing(
     room.name,
     RESOURCE_ENERGY,
@@ -521,7 +504,7 @@ function getDonorAvailableGhodium(
   const safeStock = getSnapshotSafeGhodiumStock(snapshot);
   const floor = snapshot.mineralFloor[RESOURCE_GHODIUM] || 0;
   const baseAvailable = Math.min(
-    getResourceControlDonorAvailable(snapshot, RESOURCE_GHODIUM),
+    getResourceControlDonorAvailable(snapshot, RESOURCE_GHODIUM, false),
     Math.max(0, safeStock - floor),
   );
   const ownNukerDeficit = ownPlan?.ghodiumDeficit || 0;
@@ -576,7 +559,8 @@ function planCrossRoomGhodiumTransfers(
   ]));
   if (![...remainingByRoom.values()].some((amount) => amount > 0)) return;
 
-  const snapshots = collectResourceControlSnapshots();
+  if (!isDue("nuker.plan", 25)) return;
+  const snapshots = collectResourceControlSnapshots([RESOURCE_GHODIUM]);
   const planByRoom = new Map(
     plans.map((plan) => [plan.room.name, plan]),
   );
@@ -684,23 +668,31 @@ export function runNukerControl(): void {
   const validHolderIds = new Set<string>();
   const actions: string[] = [];
 
+  const failedRooms = new Set<string>();
   for (const room of getTickContextService().getMyRooms()) {
-    const nuker = getOwnedNuker(room);
-    if (!nuker) {
-      replaceCarrierTasksForProducerRoom(
-        NUKER_CARRIER_TASK_PRODUCER,
-        room.name,
-        [],
-      );
-      continue;
+    const completed = runIsolatedRoutineRoomOperation("nukerControl", room.name, () => {
+      const nuker = getOwnedNuker(room);
+      if (!nuker) {
+        replaceCarrierTasksForProducerRoom(NUKER_CARRIER_TASK_PRODUCER, room.name, []);
+        return true;
+      }
+      const plan = planRoomNuker(room, nuker);
+      for (const holderId of publishRoomPlan(plan, actions)) validHolderIds.add(holderId);
+      validRoomNames.add(room.name);
+      plans.push(plan);
+      return true;
+    });
+    if (!completed) { failedRooms.add(room.name); validRoomNames.add(room.name); }
+  }
+  // 单房输入未知时保留其旧任务与预约；不把部分需求发布成新的全局基线。
+  if (failedRooms.size) {
+    for (const reservation of listProductionReservations()) {
+      if (failedRooms.has(reservation.roomName) && reservation.holderId.startsWith(NUKER_RESERVATION_PREFIX)) {
+        reserveProductionResource(reservation.roomName, reservation.resource, reservation.amount,
+          reservation.holderId, NUKER_RESERVATION_TTL);
+      }
     }
-
-    validRoomNames.add(room.name);
-    const plan = planRoomNuker(room, nuker);
-    plans.push(plan);
-    for (const holderId of publishRoomPlan(plan, actions)) {
-      validHolderIds.add(holderId);
-    }
+    return;
   }
 
   pruneCarrierTasksForProducer(

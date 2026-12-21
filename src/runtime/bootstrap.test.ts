@@ -14,7 +14,7 @@ function createSource(id: string, roomName: string, hasLink = false): Source {
     id,
     room: { name: roomName } as Room,
     pos: {
-      findInRange: () => (hasLink ? ([{ structureType: STRUCTURE_LINK }] as StructureLink[]) : []),
+      findInRange: () => (hasLink ? ([{ structureType: STRUCTURE_LINK, isActive: () => true, pos: { x: 11, y: 10, roomName, getRangeTo: () => 1 } }] as unknown as StructureLink[]) : []),
       findClosestByRange: (targets: StructureLink[]) => targets[0] || null,
     } as unknown as RoomPosition,
   } as Source;
@@ -22,7 +22,7 @@ function createSource(id: string, roomName: string, hasLink = false): Source {
 
 function createMineral(
   id: string,
-  options: { hasExtractor?: boolean; hasContainer?: boolean; amount?: number } = {},
+  options: { hasExtractor?: boolean; hasContainer?: boolean; amount?: number; mineralType?: MineralConstant } = {},
 ): Mineral {
   const structures: Structure[] = [];
   if (options.hasExtractor) structures.push({ structureType: STRUCTURE_EXTRACTOR } as StructureExtractor);
@@ -30,6 +30,7 @@ function createMineral(
   return {
     id,
     mineralAmount: options.amount ?? 1000,
+    mineralType: options.mineralType ?? RESOURCE_UTRIUM,
     pos: { findInRange: () => structures } as unknown as RoomPosition,
   } as Mineral;
 }
@@ -68,7 +69,7 @@ function createRoom(options: {
 }
 
 function createSpawn(room: Room, queue: string[] = []): StructureSpawn {
-  return { room, memory: { spawnList: [...queue] } } as StructureSpawn;
+  return { room, memory: { spawnList: [...queue] } } as unknown as StructureSpawn;
 }
 
 function createOwnedStructure(structureType: StructureConstant): Structure {
@@ -159,7 +160,44 @@ describe("bootstrapRooms", () => {
     expect(getCreepConfigService().get("W8N8:worker:1")).toBeUndefined();
   });
 
-  it("fails closed for reserved room types while RESERVE flags drain only worker ownership", () => {
+  it("orphans a live mineral harvester and clears its replacement queue when storage is under capacity pressure", () => {
+    const room = createRoom({
+      minerals: [createMineral("mineral-x", {
+        hasExtractor: true,
+        hasContainer: true,
+        mineralType: RESOURCE_CATALYST,
+      })],
+    });
+    room.storage = {
+      store: { getUsedCapacity: () => 2_942_223, getFreeCapacity: () => 99_999 },
+    } as unknown as StructureStorage;
+    const configName = "W1N1:mineralHarvester:mineral-x";
+    const spawn = createSpawn(room, [configName, "manual:keep"]);
+    Game.rooms[room.name] = room;
+    Game.spawns.Spawn1 = spawn;
+    Memory.data = {
+      creepConfigs: {
+        [configName]: { role: "mineralHarvester", args: ["mineral-x"], roomName: room.name },
+      },
+    } as Memory["data"];
+    Game.creeps.mineralLive = {
+      name: "mineralLive",
+      room,
+      memory: { role: "mineralHarvester", configName },
+    } as unknown as Creep;
+
+    bootstrapRooms();
+
+    expect(getCreepConfigService().get(configName)?.roomName).toBeUndefined();
+    expect(spawn.memory.spawnList).toEqual(["manual:keep"]);
+
+    delete Game.creeps.mineralLive;
+    Game.time += 1;
+    bootstrapRooms();
+    expect(getCreepConfigService().get(configName)).toBeUndefined();
+  });
+
+  it("fails closed for reserved room types while RESERVE flags retain one maintenance worker", () => {
     Memory.cfg = { rooms: { W1N1: { type: "reserved" } } };
     const reservedRoom = createRoom({ name: "W1N1", sources: [createSource("reserved-source", "W1N1")] });
     const reserveFlagRoom = createRoom({
@@ -192,14 +230,15 @@ describe("bootstrapRooms", () => {
     bootstrapRooms();
 
     expect(getCreepConfigService().get("W1N1:harvester:reserved-source")).toBeUndefined();
-    expect(getCreepConfigService().get("W5N5:worker:0")?.roomName).toBeUndefined();
+    expect(getCreepConfigService().get("W5N5:worker:0")?.roomName).toBe("W5N5");
     expect(getCreepConfigService().get("W5N5:harvester:source-a")?.roomName).toBe("W5N5");
     expect(getCreepConfigService().get("W5N5:carrier:0")?.roomName).toBe("W5N5");
-    expect(reserveSpawn.memory.spawnList).toEqual(["manual:keep"]);
+    expect(reserveSpawn.memory.spawnList).toEqual(["W5N5:worker:0", "manual:keep"]);
     expect(Game.creeps.workerLive.suicide).not.toHaveBeenCalled();
   });
 
   it("keeps colony source assistance until the planned RCL3 extension boundary is complete", () => {
+    Game.rooms.W9N9 = createRoom({ name: "W9N9", level: 8 });
     const structures = Array.from({ length: 9 }, () => createOwnedStructure(STRUCTURE_EXTENSION));
     const constructionSites = [createConstructionSite(STRUCTURE_EXTENSION)];
     const room = createRoom({
@@ -246,4 +285,90 @@ describe("bootstrapRooms", () => {
       roomName: "W1N1",
     });
   });
+  it("skips unchanged reconciliation but repairs owner revision changes and newly accepted queues", () => {
+    const room = createRoom({ sources: [createSource("source-a", "W1N1")] });
+    Game.rooms[room.name] = room;
+    const spawn = createSpawn(room); Game.spawns.Spawn1 = spawn;
+    bootstrapRooms();
+    const service = getCreepConfigService();
+    const spy = jest.spyOn(service, "upsert");
+    Game.time++;
+    bootstrapRooms();
+    expect(spy).not.toHaveBeenCalled();
+    service.remove("W1N1:harvester:source-a");
+    bootstrapRooms();
+    expect(service.get("W1N1:harvester:source-a")).toBeDefined();
+    spy.mockRestore();
+  });
+
+  it("忽略非本地岗位的成员轮换，同时识别本地解绑工人的消失和同前缀异房", () => {
+    const room = createRoom({ name: "E1N5", level: 8 });
+    Game.rooms[room.name] = room;
+    const service = getCreepConfigService();
+    const remote = "E1N5:remoteMine:E1N6:worker:0";
+    const retired = "E1N5:worker:2";
+    const neighbor = "E1N50:worker:2";
+    service.set(remote, { role: "remoteWorker", roomName: room.name, args: ["E1N6"] });
+    service.set(retired, { role: "worker", args: [] });
+    service.set(neighbor, { role: "worker", args: [], roomName: room.name });
+    Game.creeps.old = { name: "old", room, memory: { role: "worker", configName: retired } } as Creep;
+    bootstrapRooms();
+    const spy = jest.spyOn(service, "upsert");
+    Game.time++;
+    Game.creeps.other = { name: "other", room, memory: { role: "remoteWorker", configName: remote } } as Creep;
+    bootstrapRooms();
+    expect(spy).not.toHaveBeenCalled();
+    expect(service.get(retired)).toBeDefined();
+    Game.time++;
+    delete Game.creeps.old;
+    bootstrapRooms();
+    expect(spy).toHaveBeenCalled();
+    expect(service.get(retired)).toBeUndefined();
+    expect(service.get(neighbor)).toBeDefined();
+    expect(service.get(remote)).toBeDefined();
+    spy.mockRestore();
+  });
+
+  it("同帧按各房新快照清理旧岗位，保留采矿交接并按角色处理在岗单位", () => {
+    const a = createRoom({ name: "E1N5", level: 8 });
+    const b = createRoom({ name: "E1N50", level: 8 });
+    Game.rooms = { [a.name]: a, [b.name]: b };
+    const service = getCreepConfigService();
+    const roles = ["harvester", "miner", "mineralHarvester", "worker", "carrier"] as const;
+    for (const role of roles) {
+      const key = `${b.name}:${role}:9`;
+      service.set(key, { roomName: b.name, role, args: [] });
+      Game.creeps[role] = { name: role, room: b, memory: { role, configName: key } } as Creep;
+    }
+    bootstrapRooms();
+    expect(service.get("E1N5:worker:0")?.roomName).toBe(a.name);
+    expect(service.get("E1N50:worker:0")?.roomName).toBe(b.name);
+    expect(service.get("E1N50:miner:9")?.roomName).toBe(b.name);
+    expect(service.get("E1N50:harvester:9")?.roomName).toBe(b.name);
+    expect(service.get("E1N50:worker:9")).toEqual({ role: "worker", args: [] });
+    expect(service.get("E1N50:mineralHarvester:9")).toEqual({ role: "mineralHarvester", args: [] });
+    expect(service.get("E1N50:carrier:9")).toBeUndefined();
+    service.set("E1N50:worker:8", { roomName: b.name, role: "worker", args: [] });
+    bootstrapRooms();
+    expect(service.get("E1N50:worker:8")).toBeUndefined();
+    Game.creeps = {};
+    Game.time++;
+    bootstrapRooms();
+    for (const role of roles) expect(service.get(`${b.name}:${role}:9`)).toBeUndefined();
+  });
+
+  it("continues later rooms after a workforce input fails, then retries the failed room", () => {
+    const bad = createRoom({ name: "W1N1", sources: [createSource("a", "W1N1")] });
+    const good = createRoom({ name: "W2N2", sources: [createSource("b", "W2N2")] });
+    const original = bad.find;
+    bad.find = jest.fn(() => { throw new Error("broken room input"); });
+    Game.rooms[bad.name] = bad; Game.rooms[good.name] = good;
+    bootstrapRooms();
+    expect(getCreepConfigService().get("W2N2:harvester:b")).toBeDefined();
+    expect(getCreepConfigService().get("W1N1:harvester:a")).toBeUndefined();
+    bad.find = original; Game.time++;
+    bootstrapRooms();
+    expect(getCreepConfigService().get("W1N1:harvester:a")).toBeDefined();
+  });
+
 });

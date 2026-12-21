@@ -24,6 +24,8 @@ export function getPowerBankBoostPrep(taskId: string): BoostPrepMemory | undefin
 export function getActivePowerBankBoostLabIds(sourceRoomName: string, excludeTaskId?: string): Set<string> {
   const store = ensurePowerBankBoostPrepStore();
   const labIds = new Set<string>();
+  const defenseLab = Memory.cfg?.homeDefense?.rooms?.[sourceRoomName]?.boostLabId;
+  if (defenseLab) labIds.add(defenseLab);
   for (const prep of Object.values(store)) {
     if (prep.sourceRoomName !== sourceRoomName) continue;
     if (excludeTaskId && prep.taskId === excludeTaskId) continue;
@@ -44,4 +46,29 @@ export function getAssignedPowerBankBoostLabId(
     if (assignment.compound === compound) return assignment.labId;
   }
   return undefined;
+}
+
+export function cleanupPowerBankBoostMemory(activeTaskIds: ReadonlySet<string>): number {
+  const runtime = Memory.runtime;
+  if (!runtime) {
+    return 0;
+  }
+
+  let removed = 0;
+
+  if (runtime.powerBankBoost) {
+    for (const taskId of Object.keys(runtime.powerBankBoost)) {
+      if (activeTaskIds.has(taskId)) {
+        continue;
+      }
+      delete runtime.powerBankBoost[taskId];
+      removed += 1;
+    }
+
+    if (Object.keys(runtime.powerBankBoost).length === 0) {
+      delete runtime.powerBankBoost;
+    }
+  }
+
+  return removed;
 }

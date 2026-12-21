@@ -5,6 +5,7 @@ import {
   getWorkerCap,
 } from "@/runtime/roomWorkforce";
 import { clearWorkerTaskBoardForTest, getWorkerTasksByRoom } from "@/runtime/workerTaskPool";
+import { getCreepConfigService } from "@/runtime/runtimeServices";
 import type { WorkerTask } from "@/types/system";
 
 function createSource(id: string, roomName: string, hasLink = false): Source {
@@ -12,7 +13,7 @@ function createSource(id: string, roomName: string, hasLink = false): Source {
     id,
     room: { name: roomName } as Room,
     pos: {
-      findInRange: () => (hasLink ? ([{ structureType: STRUCTURE_LINK }] as StructureLink[]) : []),
+      findInRange: () => (hasLink ? ([{ structureType: STRUCTURE_LINK, isActive: () => true, pos: { x: 11, y: 10, roomName, getRangeTo: () => 1 } }] as unknown as StructureLink[]) : []),
     } as unknown as RoomPosition,
   } as Source;
 }
@@ -21,13 +22,15 @@ function createMineral(
   id: string,
   options: {
     hasExtractor?: boolean;
+    extractorActive?: boolean;
     hasContainer?: boolean;
     amount?: number;
+    mineralType?: MineralConstant;
   } = {},
 ): Mineral {
   const structures: Structure[] = [];
   if (options.hasExtractor) {
-    structures.push({ structureType: STRUCTURE_EXTRACTOR } as StructureExtractor);
+    structures.push({ structureType: STRUCTURE_EXTRACTOR, isActive: () => options.extractorActive !== false } as StructureExtractor);
   }
   if (options.hasContainer) {
     structures.push({ structureType: STRUCTURE_CONTAINER } as StructureContainer);
@@ -36,6 +39,7 @@ function createMineral(
   return {
     id,
     mineralAmount: options.amount ?? 1000,
+    mineralType: options.mineralType ?? RESOURCE_UTRIUM,
     pos: {
       findInRange: () => structures,
     } as unknown as RoomPosition,
@@ -93,6 +97,77 @@ function getInventoryConfigNames(room: Room): string[] {
 describe("roomWorkforce", () => {
   beforeEach(() => {
     clearWorkerTaskBoardForTest();
+  });
+
+  it("RCL2 出生点堆积实卸能量后才加工人，保留孵化补能并遵守人员上限", () => {
+    const room = createRoom({ level: 2 });
+    Object.assign(room, { energyCapacityAvailable: 550 });
+    Memory.cfg = { remoteMining: { earlyRooms: [room.name] } };
+    const task = { sourceRoom: room.name, targetRoom: "W1N2", status: "active" as const,
+      assignedAt: 1, updatedAt: Game.time, sourceIds: [], lastHomeUnloadAt: Game.time };
+    const pile = { resourceType: RESOURCE_ENERGY, amount: 4497, pos: { x: 26 } };
+    const spawn = { pos: { inRangeTo: (pos: { x: number }) => Math.abs(pos.x - 25) <= 2 } };
+    const original = room.find.bind(room);
+    room.find = ((type: FindConstant) => {
+      if (type === FIND_MY_SPAWNS) return [spawn];
+      if (type === FIND_DROPPED_RESOURCES) return [pile, { ...pile, amount: 10000, pos: { x: 4 } },
+        { ...pile, amount: 10000, resourceType: RESOURCE_UTRIUM }];
+      return original(type);
+    }) as Room["find"];
+
+    expect(getDesiredWorkerCount(room)).toBe(4);
+    Memory.data = { remoteMining: { W1N2: task } } as Memory["data"];
+    expect(getDesiredWorkerCount(room)).toBe(5);
+    pile.amount = 2500;
+    expect(getDesiredWorkerCount(room)).toBe(4);
+    getCreepConfigService().set(room.name + ":worker:4", { roomName: room.name, role: "worker", args: [] });
+    expect(getDesiredWorkerCount(room)).toBe(5);
+    pile.amount = 9000;
+    expect(getDesiredWorkerCount(room)).toBe(6);
+    Memory.cfg = { ...Memory.cfg, worker: { maxPerRoom: 5 } };
+    expect(getDesiredWorkerCount(room)).toBe(5);
+    task.lastHomeUnloadAt = Game.time - CREEP_LIFE_TIME - 1;
+    expect(getDesiredWorkerCount(room)).toBe(4);
+  });
+
+  it("图11第11165 tick，控制器容器积满且出生点留足补能时增配一名工人", () => {
+    Game.time = 11165;
+    const room = createRoom({ name: "E13S17", level: 2 });
+    Memory.cfg = { remoteMining: { earlyRooms: [room.name] } };
+    const origin = (x: number, y: number) => ({
+      x, y, inRangeTo: (pos: RoomPosition, range: number) =>
+        Math.max(Math.abs(x - pos.x), Math.abs(y - pos.y)) <= range,
+    });
+    Object.assign(room.controller!, { my: true, pos: origin(36, 21) });
+    Object.assign(room, { energyAvailable: 208, energyCapacityAvailable: 550 });
+    Memory.data = { remoteMining: { E13S16: {
+      sourceRoom: room.name, targetRoom: "E13S16", status: "active", assignedAt: 60,
+      updatedAt: 11149, lastHomeUnloadAt: 11143, sourceIds: [],
+    } } } as Memory["data"];
+    const spawn = { pos: origin(18, 37) };
+    const piles = [[35, 43, 3157], [10, 20, 2591], [19, 37, 1610], [19, 36, 752],
+      [19, 38, 576], [33, 21, 1064], [23, 35, 286]].map(([x, y, amount]) =>
+      ({ pos: origin(x, y), resourceType: RESOURCE_ENERGY, amount }));
+    const boxes = [[33, 21], [34, 20]].map(([x, y]) => ({
+      structureType: STRUCTURE_CONTAINER, pos: origin(x, y),
+      store: { getUsedCapacity: (resource: ResourceConstant) => resource === RESOURCE_ENERGY ? 2000 : 0 },
+    }));
+    const original = room.find.bind(room);
+    room.find = ((type: FindConstant) => {
+      if (type === FIND_MY_SPAWNS) return [spawn];
+      if (type === FIND_DROPPED_RESOURCES) return piles;
+      if (type === FIND_STRUCTURES) return boxes;
+      return original(type);
+    }) as Room["find"];
+
+    expect(getDesiredWorkerCount(room)).toBe(5);
+    // 把容器移到外侧矿口后，库存尚未到工位。
+    for (const box of boxes) box.pos = origin(10, 20);
+    expect(getDesiredWorkerCount(room)).toBe(4);
+    for (const box of boxes) box.pos = origin(33, 21);
+    // 出生点连一次满额补能都没有时，保留常规阵容。
+    for (const pile of piles) pile.amount = 0;
+    expect(getDesiredWorkerCount(room)).toBe(4);
   });
 
   it("clamps worker cap to the supported range", () => {
@@ -229,6 +304,21 @@ describe("roomWorkforce", () => {
     expect(rcl8Room.memory.workerConstructionTier).toBe(0);
   });
 
+  it("只有持续攻城的来源房增配运输兵，战役结束即恢复平时岗位数", () => {
+    const room=createRoom({name:"W6N1",level:8});
+    const previous=Memory.data?.war;
+    const target="W6N2";
+    Memory.data ??= {} as NonNullable<typeof Memory.data>;
+    const war = {targetRoom:target,sourceRoom:room.name,squad:"siege",reason:"manual",status:"clearing",
+      oneShot:false,createdAt:1,updatedAt:1,attempts:1} as const;
+    try {
+      Memory.data.war = {[target]: war};
+      expect(buildRoomWorkforceInventory(room).configs.filter(c=>c.kind==="carrier")).toHaveLength(3);
+      Memory.data.war[target].status="done";
+      expect(buildRoomWorkforceInventory(room).configs.filter(c=>c.kind==="carrier")).toHaveLength(1);
+    } finally { Memory.data.war=previous; }
+  });
+
   it("builds typed source, mineral, carrier, and worker inventory with capacity cutovers", () => {
     const room = createRoom({
       level: 5,
@@ -293,6 +383,30 @@ describe("roomWorkforce", () => {
     ]);
   });
 
+  it("提取器失活期间不派矿物采集者，恢复后重新派工", () => {
+    const options = { hasExtractor: true, hasContainer: true, extractorActive: false };
+    const room = createRoom({ minerals: [createMineral("mineral-x", options)] });
+    expect(getInventoryConfigNames(room)).not.toContain("W1N1:mineralHarvester:mineral-x");
+    options.extractorActive = true;
+    Game.time++;
+    expect(getInventoryConfigNames(room)).toContain("W1N1:mineralHarvester:mineral-x");
+  });
+
+  it("stops scheduling a replacement harvester while storage is under capacity pressure", () => {
+    const room = createRoom({
+      minerals: [createMineral("mineral-x", {
+        mineralType: RESOURCE_CATALYST,
+        hasExtractor: true,
+        hasContainer: true,
+      })],
+    });
+    room.storage = {
+      store: { getUsedCapacity: () => 300_000, getFreeCapacity: () => 99_999 },
+    } as unknown as StructureStorage;
+
+    expect(getInventoryConfigNames(room)).not.toContain("W1N1:mineralHarvester:mineral-x");
+  });
+
   it("keeps inventory observation pure until effects apply and preserves Reserve state", () => {
     const rcl8Room = createRoom({
       name: "W8N7",
@@ -324,7 +438,16 @@ describe("roomWorkforce", () => {
     expect(getInventoryConfigNames(reserveRoom)).toEqual([
       "W1N6:harvester:source-a",
       "W1N6:carrier:0",
+      "W1N6:worker:0",
     ]);
+    expect(reserveRoom.memory.workerConstructionTier).toBe(3);
+
+    const previousFind = reserveRoom.find;
+    reserveRoom.find = ((kind: FindConstant) => kind === FIND_MY_CONSTRUCTION_SITES
+      ? [{ structureType: STRUCTURE_EXTENSION }] : previousFind.call(reserveRoom, kind)) as Room["find"];
+    const criticalInventory = buildRoomWorkforceInventory(reserveRoom);
+    expect(criticalInventory.configs.filter(config => config.kind === "worker")).toHaveLength(4);
+    expect(Game.flags.RESERVE_W1N6).toBeDefined();
     expect(reserveRoom.memory.workerConstructionTier).toBe(3);
 
     const observedRoom = createRoom({ name: "W2N2", level: 5 });

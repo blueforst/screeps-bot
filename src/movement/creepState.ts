@@ -1,13 +1,20 @@
 import type { MovePathState, TravelState, WorkAnchor } from "@/movement/types";
 import { isStandardCreep } from "@/movement/common";
-import { recordMovementMetric } from "@/movement/metrics";
 
 export interface CreepMovementState {
   movePathState?: MovePathState;
   travelState?: TravelState;
   movementPushedAt?: number;
+  defenseStep?: { x: number; y: number; room: string; since: number; at: number };
   pathingRequestedAt?: number;
+  lastPathFailure?: { at: number; reason: "staticBlocked" | "dynamicBlocked" | "policyDenied" | "budgetExhausted" | "invalidPath" };
+  /** 业务下一步许可暂未满足；观察等待不等同于几何卡死。 */
+  stepPolicyWaitAt?: number;
   workAnchor?: WorkAnchor;
+  /** PB 跟随连续无路时允许领队回靠；只保留 heap 状态，随单位清理。 */
+  pairFollowFailure?: { attackerId: string; at: number; count: number };
+  /** 只保留上一帧近战目标的位置，区分对手撤离和自己后退。 */
+  meleeTrack?: { id: string; room: string; x: number; y: number; tick: number; receding: boolean };
 }
 
 type MovementStateStore = Record<string, CreepMovementState>;
@@ -65,20 +72,7 @@ function pruneLiveTravelState(state: CreepMovementState, roomName: string): void
     delete state.travelState;
     return;
   }
-  const segment = travelState.multiRoomSegment;
-  if (
-    segment &&
-    (
-      segment.currentRoom !== roomName ||
-      !Number.isFinite(segment.expiresAt) ||
-      !Number.isFinite(segment.hardExpiresAt) ||
-      segment.expiresAt <= Game.time ||
-      segment.hardExpiresAt <= Game.time
-    )
-  ) {
-    delete travelState.multiRoomSegment;
-    recordMovementMetric("multiRoomSegmentInvalidations", roomName);
-  }
+
 }
 
 export function pruneDeadCreepMovementState(): number {

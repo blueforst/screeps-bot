@@ -1,3 +1,4 @@
+import { createOutboundLifecycle, deferOutboundTask, outboundStageEnded } from "@/runtime/outboundMissionLifecycle";
 import { POWER_BANK_STATUS } from "@/runtime/powerBankConstants";
 
 const DEFAULT_STAGE_TIMEOUTS: Partial<Record<PowerBankHarvestStatus, number>> = {
@@ -8,14 +9,12 @@ const DEFAULT_STAGE_TIMEOUTS: Partial<Record<PowerBankHarvestStatus, number>> = 
   [POWER_BANK_STATUS.BOOSTING]: 400,
 };
 
-const ATTACK_PROGRESS_TIMEOUT = 100;
+export const ATTACK_PROGRESS_TIMEOUT = 100;
 const VISIBILITY_GRACE_TICKS = 75;
 const HAULING_TIMEOUT_TICKS = 1200;
 
 export function isTerminalPowerBankStatus(status: PowerBankHarvestStatus): boolean {
-  return status === POWER_BANK_STATUS.FAILED ||
-    status === POWER_BANK_STATUS.ABORTED ||
-    status === POWER_BANK_STATUS.COMPLETE;
+  return outboundStageEnded("powerBank", status);
 }
 
 export function initializePowerBankTaskRuntime(task: PowerBankHarvestTask): void {
@@ -55,7 +54,7 @@ export function transitionPowerBankTask(
   reason?: string,
 ): void {
   if (task.status !== status) {
-    task.status = status;
+    lifecycle.transition(task, status);
     task.stageEnteredAt = Game.time;
     task.lastProgressAt = Game.time;
   }
@@ -84,18 +83,28 @@ export function setPowerBankBlocker(
   blocker: string,
   retryAfter = 1,
 ): void {
-  task.blocker = blocker;
-  task.nextAttemptAt = Game.time + Math.max(1, retryAfter);
+  deferOutboundTask(task, blocker, retryAfter);
 }
 
 export function getPowerBankStageTimeout(task: PowerBankHarvestTask): number | undefined {
   if (task.status === POWER_BANK_STATUS.TRAVELLING) {
-    return Math.max(250, Math.ceil((task.routeDistance ?? 5) * 50) + 250);
+    return Math.max(250, Math.ceil(task.combatTravelTicks ?? ((task.routeDistance ?? 5) * 50)) + 250);
   }
   if (task.status === POWER_BANK_STATUS.HAULING) {
     return HAULING_TIMEOUT_TICKS;
   }
   return DEFAULT_STAGE_TIMEOUTS[task.status];
+}
+
+/** 尚未投入的发现任务可能在等待视野、测路或母房恢复。清理和阶段超时使用同一判断。 */
+export function isWaitingForPowerBankAdmission(task: PowerBankHarvestTask): boolean {
+  if (task.status !== POWER_BANK_STATUS.DISCOVERED) return false;
+  if (task.blocker === "source_outbound_blocked") {
+    // 只保留有明确重试时间和绝对截止时间的未选源任务，不能让残缺记录永久占位。
+    return task.sourceRoom === "" && Number.isSafeInteger(task.nextAttemptAt) && Number.isSafeInteger(task.bankExpiresAt);
+  }
+  return task.blocker === "target_not_visible" || task.blocker === "target_bank_unconfirmed" ||
+    task.blocker === "target_combat_threat" || task.blocker === "path_measurement_pending";
 }
 
 export function getPowerBankLifecycleFailure(task: PowerBankHarvestTask): string | undefined {
@@ -109,6 +118,9 @@ export function getPowerBankLifecycleFailure(task: PowerBankHarvestTask): string
     return "bank_expired";
   }
 
+  // 绝对衰减时间优先，正常等待不受旧的 500 tick 准备超时影响。
+  if (isWaitingForPowerBankAdmission(task)) return undefined;
+
   const timeout = getPowerBankStageTimeout(task);
   if (
     timeout !== undefined &&
@@ -121,7 +133,8 @@ export function getPowerBankLifecycleFailure(task: PowerBankHarvestTask): string
   if (
     task.status === POWER_BANK_STATUS.ATTACKING &&
     task.lastBankProgressAt !== undefined &&
-    Game.time - task.lastBankProgressAt > ATTACK_PROGRESS_TIMEOUT
+    Game.time - task.lastBankProgressAt > ATTACK_PROGRESS_TIMEOUT &&
+    (task.combatRecoveryProgressAt === undefined || Game.time - task.combatRecoveryProgressAt > ATTACK_PROGRESS_TIMEOUT)
   ) {
     return "attack_no_progress";
   }
@@ -159,8 +172,22 @@ export function updatePowerBankObservation(
 
   if (task.lastBankHits === undefined || bank.hits < task.lastBankHits) {
     task.lastBankProgressAt = Game.time;
-    markPowerBankProgress(task);
+    if (task.status === POWER_BANK_STATUS.DISCOVERED) {
+      // Observer 看到他人攻击也属于观测进展，不代表本任务已经通过视野、
+      // 威胁或测路门。保留准入等待与重试时间，避免恢复旧 500-tick 超时。
+      task.lastProgressAt = Game.time;
+    } else {
+      markPowerBankProgress(task);
+    }
   }
   task.lastBankHits = bank.hits;
   task.hits = bank.hits;
 }
+
+const activeStates = Object.values(POWER_BANK_STATUS);
+const transitions: Record<PowerBankHarvestStatus, readonly PowerBankHarvestStatus[]> = {
+  discovered: activeStates, preparing_boosts: activeStates, spawning: activeStates, renewing: activeStates,
+  boosting: activeStates, travelling: activeStates, attacking: activeStates, hauling: activeStates,
+  complete: ["complete"], failed: ["failed"], aborted: ["aborted"],
+};
+const lifecycle = createOutboundLifecycle<"powerBank", PowerBankHarvestTask>("powerBank", transitions, task => task.id);

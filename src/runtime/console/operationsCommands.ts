@@ -1,31 +1,12 @@
-import {
-  spawnMaxCarrier as spawnMaxCarrierCore,
-  spawnMaxCarrierRaw as spawnMaxCarrierRawCore,
-  type SpawnMaxCarrierResult,
-} from "@/runtime/emergencySpawning";
-import {
-  getUpgraderStatus,
-  startUpgrader,
-  stopUpgrader,
-} from "@/runtime/hubUpgradeControl";
-import { getCreepConfigService, getMemoryService, getTickContextService } from "@/runtime/runtimeServices";
-import {
-  getWarStatus,
-  releaseWarTaskOwner,
-  startWarPatrol,
-  startWarRoom,
-  stopWarRoom,
-  type StartWarOptions,
-  type StartWarPatrolOptions,
-  type StartWarPatrolResult,
-  type StartWarResult,
-  type StopWarOptions,
-  type StopWarResult,
-  type WarBoostTier,
-  type WarSquad,
-  type WarStatusSnapshot,
-} from "@/runtime/warControl";
-import type { CreepConfig } from "@/types/system";
+import { retireCreep } from "@/runtime/retirement";
+import { replaceSpawnQueue } from "@/runtime/spawnRequests";
+import { jsonCommand } from "@/runtime/console/jsonCommand";
+import { ensureConfigStore } from "@/runtime/spawnHelpers";
+import { spawnMaxCarrier as spawnMaxCarrierCore, spawnMaxCarrierRaw as spawnMaxCarrierRawCore, type SpawnMaxCarrierResult } from "@/runtime/emergencySpawning";
+import { getUpgraderStatus, startUpgrader, stopUpgrader } from "@/runtime/hubUpgradeControl";
+import { getCreepConfigService, getTickContextService } from "@/runtime/runtimeServices";
+import { getWarStatus, configureWarRebuildWatch, releaseWarTaskOwner, startWarPatrol, startWarRoom, stopWarRoom, type StartWarOptions, type StartWarPatrolOptions, type StartWarPatrolResult, type StartWarResult, type StopWarOptions, type StopWarResult, type WarBoostTier, type WarSquad, type WarStatusSnapshot } from "@/runtime/warControl";
+
 
 interface StopColonizationResult {
   ok: true;
@@ -38,10 +19,6 @@ interface StopColonizationResult {
   removedQueuedTasks: number;
   cancelledSpawns: number;
   suicidedCreeps: number;
-}
-
-function ensureConfigStore(): Record<string, CreepConfig> {
-  return getMemoryService().getCreepConfigStore();
 }
 
 function collectConfigNamesByPrefix(prefix: string): string[] {
@@ -60,7 +37,7 @@ function removeConfigFromSpawnQueue(configName: string): number {
 
       const next = queue.filter((name) => name !== configName);
       if (next.length !== queue.length) {
-        spawn.memory.spawnList = next;
+        replaceSpawnQueue(spawn, next);
         removed += queue.length - next.length;
       }
     }
@@ -101,8 +78,7 @@ function suicideCreepsByConfig(configName: string): number {
       continue;
     }
 
-    const code = creep.suicide();
-    if (code === OK) {
+    if (retireCreep(creep, { owner: "operator", mode: "suicide" })) {
       suicided += 1;
     }
   }
@@ -116,11 +92,11 @@ function removeConfig(configName: string): number {
     return 0;
   }
 
-  delete store[configName];
+  getCreepConfigService().remove(configName);
   return 1;
 }
 
-function getCrossShardTaskConfigNames(task: NonNullable<Memory["data"]>["crossShardColonization"] extends Record<string, infer T> ? T : never): string[] {
+function getCrossShardTaskConfigNames(task: NonNullable<NonNullable<Memory["data"]>["crossShardColonization"]> extends Record<string, infer T> ? T : never): string[] {
   const names = new Set<string>();
 
   if (task.claimerConfigName) {
@@ -224,21 +200,11 @@ export function stopColonization(targetRoom?: string): StopColonizationResult | 
   };
 }
 
-function formatStopColonizationResult(result: StopColonizationResult | string): string {
-  if (typeof result === "string") {
-    return result;
-  }
-
-  return JSON.stringify(result);
-}
-
 export function stopColonizationRaw(targetRoom?: string): StopColonizationResult | string {
   return stopColonization(targetRoom);
 }
 
-export function stopColonizationCommand(targetRoom?: string): string {
-  return formatStopColonizationResult(stopColonization(targetRoom));
-}
+export const stopColonizationCommand = jsonCommand((targetRoom?: string) => stopColonization(targetRoom), undefined, true);
 
 function formatWarResult(result: StartWarResult | StartWarPatrolResult | StopWarResult | WarStatusSnapshot | string): string {
   if (typeof result === "string") {
@@ -267,10 +233,12 @@ export function startWarRaw(targetRoom: string, sourceRoom: string, options: Sta
 export function startWarCommand(
   targetRoom: string,
   sourceRoom: string,
-  squad: WarSquad = "t3Duo",
+  squad?: WarSquad,
   routeRooms?: string[] | string,
   oneShot = true,
 ): string {
+  // 默认单次出击仍为双人队。持续任务未指定编组时，交给战争调度按目标房自动选择。
+  if (squad === undefined && oneShot) squad = "t3Duo";
   const boostTier: WarBoostTier | undefined = squad === "t3Duo" ? "t3" : undefined;
   return formatWarResult(startWarRaw(targetRoom, sourceRoom, {
     squad,
@@ -309,57 +277,35 @@ export function warStatusRaw(targetRoom?: string): WarStatusSnapshot {
   return getWarStatus(targetRoom);
 }
 
-export function warStatusCommand(targetRoom?: string): string {
-  return formatWarResult(warStatusRaw(targetRoom));
-}
+export const warStatusCommand = jsonCommand((targetRoom?: string) => warStatusRaw(targetRoom), 2, true);
 
 export function spawnMaxCarrier(roomName: string): SpawnMaxCarrierResult | string {
   return spawnMaxCarrierCore(roomName);
-}
-
-function formatSpawnMaxCarrierResult(result: SpawnMaxCarrierResult | string): string {
-  if (typeof result === "string") {
-    return result;
-  }
-
-  return JSON.stringify(result);
 }
 
 export function spawnMaxCarrierRaw(roomName: string): SpawnMaxCarrierResult | string {
   return spawnMaxCarrierRawCore(roomName);
 }
 
-export function spawnMaxCarrierCommand(roomName: string): string {
-  return formatSpawnMaxCarrierResult(spawnMaxCarrier(roomName));
-}
-
-function formatUpgraderResult(result: ReturnType<typeof startUpgrader> | ReturnType<typeof stopUpgrader> | ReturnType<typeof getUpgraderStatus>): string {
-  return typeof result === "string" ? result : JSON.stringify(result);
-}
+export const spawnMaxCarrierCommand = jsonCommand((roomName: string) => spawnMaxCarrier(roomName), undefined, true);
 
 export function startUpgraderRaw(roomName: string): ReturnType<typeof startUpgrader> {
   return startUpgrader(roomName);
 }
 
-export function startUpgraderCommand(roomName: string): string {
-  return formatUpgraderResult(startUpgraderRaw(roomName));
-}
+export const startUpgraderCommand = jsonCommand((roomName: string) => startUpgraderRaw(roomName), undefined, true);
 
 export function stopUpgraderRaw(roomName: string): ReturnType<typeof stopUpgrader> {
   return stopUpgrader(roomName);
 }
 
-export function stopUpgraderCommand(roomName: string): string {
-  return formatUpgraderResult(stopUpgraderRaw(roomName));
-}
+export const stopUpgraderCommand = jsonCommand((roomName: string) => stopUpgraderRaw(roomName), undefined, true);
 
 export function upgraderStatusRaw(roomName?: string): ReturnType<typeof getUpgraderStatus> {
   return getUpgraderStatus(roomName);
 }
 
-export function upgraderStatusCommand(roomName?: string): string {
-  return formatUpgraderResult(upgraderStatusRaw(roomName));
-}
+export const upgraderStatusCommand = jsonCommand((roomName?: string) => upgraderStatusRaw(roomName), undefined, true);
 
 export function registerOperationsConsoleCommands(): void {
   global.spawnMaxCarrier = spawnMaxCarrierCommand;
@@ -374,6 +320,8 @@ export function registerOperationsConsoleCommands(): void {
   global.stopColonizationRaw = stopColonizationRaw;
   global.stopWar = stopWarCommand;
   global.stopWarRaw = stopWarRaw;
+  global.startWarRebuildWatch = (sourceRoom: string, targetRooms: string[], enemyUsername: string, intervalTicks = 100, sharedSquad = false) =>
+    JSON.stringify(configureWarRebuildWatch(sourceRoom, targetRooms, enemyUsername, intervalTicks, sharedSquad));
   global.startWar = startWarCommand;
   global.startWarRaw = startWarRaw;
   global.startWarPatrol = startWarPatrolCommand;

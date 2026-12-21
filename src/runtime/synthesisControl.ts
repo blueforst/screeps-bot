@@ -1,3 +1,8 @@
+import { collectResourceControlSnapshots, getResourceControlDonorAvailable } from "@/runtime/resourceControlReadModel";
+import { runIsolatedRoutineRoomOperation } from "@/runtime/runtimeIsolation";
+import { isDue } from "@/runtime/cadence";
+import { countCarrierCargo } from "@/runtime/carrierCargo";
+import { getProductionSupplyStock, getTerminalAmountOutsideMarketSaleExposure } from "@/runtime/marketSaleExposure";
 import {
   countsResourceTransferTaskTowardDemand,
   createAutomaticResourceTransferTask,
@@ -11,6 +16,7 @@ import {
   mapLegacyTransferPriority,
   peekLogisticsControlStore,
   replaceLatestLogisticsDemandsForProducer,
+  invalidateLogisticsProducerSnapshot,
   resolveLogisticsControlConfig,
   type LatestLogisticsDemandDraft,
   type LogisticsPriorityClass,
@@ -21,6 +27,7 @@ import { limitActionLog } from "@/runtime/actionLog";
 import { runSynthesisTaskPlanningCompatibility } from "@/runtime/synthesisCompatibilityPlanning";
 import { recordFixedCpuAction } from "@/runtime/cpuPhaseProfiler";
 import {
+  listCarrierTasksByRoom,
   pruneCarrierTasksForProducer,
   replaceCarrierTasksForProducerRoom,
   type CarrierTaskDraft,
@@ -28,41 +35,28 @@ import {
 } from "@/runtime/carrierTaskBoard";
 import { getMemoryService, getTickContextService } from "@/runtime/runtimeServices";
 import { getCreepAssignmentState } from "@/runtime/creepAssignmentState";
+import { inspectTreasuryContinuousOHProcurement } from "@/runtime/treasuryContinuousOHControl";
 import { getReservedProductionAmountExcludingHolder } from "@/runtime/resourceReservation";
 import { getActivePowerBankBoostLabIds } from "@/runtime/powerBankBoostMemory";
-import { normalizeBoolean, normalizeNumber, normalizeRoomNameList } from "@/runtime/configNormalize";
+import { normalizeNumber } from "@/runtime/configNormalize";
 import { getProductReagents, roundUpReactionAmount } from "@/runtime/reactionMap";
-import { isTargetSatisfiedByReactionGranularity, markLoadingStart, isLoadingTimedOut } from "@/runtime/productionStateMachine";
+import {
+  isTargetSatisfiedByReactionGranularity,
+  markLoadingStart,
+  isLoadingTimedOut,
+} from "@/runtime/productionStateMachine";
 import { resolveTerminalStorageTarget, terminalStorageKind } from "@/runtime/carrierTaskHelpers";
 import {
   beginSynthesisShadowEpochCapture,
   isResourceControlFullPlanningTick,
   type SynthesisShadowEpochCaptureSession,
-} from "@/runtime/resourceControl";
+} from "@/runtime/resourceControlReadModel";
+import { roomResourceAmount, DEFAULT_BATCH_SIZE, normalizeConfig } from "@/runtime/synthesisReadModel";
+import type { SynthesisReactionPlan, SynthesisRoomConfig, SynthesisControlConfig } from "@/runtime/synthesisReadModel";
+export { inspectConfiguredSynthesisTransferDemand, inspectSynthesisTransferNeed } from "@/runtime/synthesisReadModel";
+
 
 type SynthesisStage = "idle" | "acquiring" | "loading" | "synthesizing" | "unloading" | "blocked";
-
-interface SynthesisReactionPlan {
-  product: ResourceConstant;
-  targetAmount: number;
-  batchSize: number;
-  donorRoomNames: string[];
-}
-
-interface SynthesisRoomConfig {
-  enabled: boolean;
-  batchSize: number;
-  donorRoomNames: string[];
-  reagentLabIds: string[];
-  reactions: SynthesisReactionPlan[];
-}
-
-interface SynthesisControlConfig {
-  enabled: boolean;
-  sampleInterval: number;
-  defaultBatchSize: number;
-  rooms: Record<string, SynthesisRoomConfig>;
-}
 
 interface SynthesisBinding {
   fromRoomName: string;
@@ -276,13 +270,6 @@ function createSynthesisTransferTaskIndex(
   };
 }
 
-const DEFAULT_SAMPLE_INTERVAL = 10;
-const DEFAULT_BATCH_SIZE = 500;
-const MIN_SAMPLE_INTERVAL = 5;
-const MAX_SAMPLE_INTERVAL = 100;
-const MIN_BATCH_SIZE = LAB_REACTION_AMOUNT;
-const MAX_BATCH_SIZE = 3000;
-
 const SYNTHESIS_BINDING_LEASE_TICKS = 200;
 const SYNTHESIS_BINDING_STICKY_BONUS = 5;
 const SYNTHESIS_BINDING_SWITCH_ADVANTAGE_RATIO = 1.2;
@@ -381,82 +368,6 @@ function withdrawSynthesisLogisticsShadow(): void {
   );
 }
 
-function normalizeReactionPlan(raw: unknown, roomCfg: SynthesisRoomConfig, defaultBatchSize: number): SynthesisReactionPlan | null {
-  if (!raw || typeof raw !== "object") {
-    return null;
-  }
-
-  const record = raw as Record<string, unknown>;
-  const product = typeof record.product === "string" ? (record.product as ResourceConstant) : null;
-  if (!product || !getProductReagents(product)) {
-    return null;
-  }
-
-  const targetAmount = normalizeNumber(record.targetAmount, 0, 0, 500_000);
-  if (targetAmount <= 0) {
-    return null;
-  }
-
-  const batchSize = normalizeNumber(record.batchSize, roomCfg.batchSize || defaultBatchSize, MIN_BATCH_SIZE, MAX_BATCH_SIZE);
-  const donorRoomNames = normalizeRoomNameList(record.donorRoomNames);
-  return {
-    product,
-    targetAmount,
-    batchSize,
-    donorRoomNames,
-  };
-}
-
-function normalizeRoomConfig(
-  _roomName: string,
-  raw: unknown,
-  defaultBatchSize: number,
-): SynthesisRoomConfig {
-  const record = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-  const roomCfg: SynthesisRoomConfig = {
-    enabled: normalizeBoolean(record.enabled, true),
-    batchSize: normalizeNumber(record.batchSize, defaultBatchSize, MIN_BATCH_SIZE, MAX_BATCH_SIZE),
-    donorRoomNames: normalizeRoomNameList(record.donorRoomNames),
-    reagentLabIds: normalizeRoomNameList(record.reagentLabIds),
-    reactions: [],
-  };
-
-  if (roomCfg.reagentLabIds.length > 2) {
-    roomCfg.reagentLabIds = roomCfg.reagentLabIds.slice(0, 2);
-  }
-
-  const reactionsRaw = Array.isArray(record.reactions) ? record.reactions : [];
-  roomCfg.reactions = reactionsRaw
-    .map((entry) => normalizeReactionPlan(entry, roomCfg, defaultBatchSize))
-    .filter((entry): entry is SynthesisReactionPlan => !!entry);
-
-  if (roomCfg.reagentLabIds.length > 0 && roomCfg.reagentLabIds.length < 2) {
-    roomCfg.enabled = false;
-  }
-
-  return roomCfg;
-}
-
-function normalizeConfig(): SynthesisControlConfig {
-  const raw = Memory.cfg?.synthesisControl;
-  const enabled = normalizeBoolean(raw?.enabled, false);
-  const sampleInterval = normalizeNumber(raw?.sampleInterval, DEFAULT_SAMPLE_INTERVAL, MIN_SAMPLE_INTERVAL, MAX_SAMPLE_INTERVAL);
-  const defaultBatchSize = normalizeNumber(raw?.defaultBatchSize, DEFAULT_BATCH_SIZE, MIN_BATCH_SIZE, MAX_BATCH_SIZE);
-
-  const roomsRaw = raw?.rooms && typeof raw.rooms === "object" ? (raw.rooms as Record<string, unknown>) : {};
-  const rooms: Record<string, SynthesisRoomConfig> = {};
-  for (const [roomName, roomCfg] of Object.entries(roomsRaw)) {
-    rooms[roomName] = normalizeRoomConfig(roomName, roomCfg, defaultBatchSize);
-  }
-
-  return {
-    enabled,
-    sampleInterval,
-    defaultBatchSize,
-    rooms,
-  };
-}
-
 function getRuntimeState(): SynthesisRuntimeState {
   const runtime = getMemoryService().ensureRuntime();
   runtime.synthesisControl = runtime.synthesisControl || {
@@ -474,28 +385,6 @@ function getRuntimeState(): SynthesisRuntimeState {
   return runtime.synthesisControl;
 }
 
-function roomResourceAmount(room: Room, resource: ResourceConstant): number {
-  let total = 0;
-  if (room.storage) {
-    total += room.storage.store.getUsedCapacity(resource);
-  }
-  if (room.terminal) {
-    total += room.terminal.store.getUsedCapacity(resource);
-  }
-
-  const structures = room.find(FIND_MY_STRUCTURES, {
-    filter: (structure) =>
-      structure.structureType === STRUCTURE_LAB ||
-      structure.structureType === STRUCTURE_FACTORY ||
-      structure.structureType === STRUCTURE_POWER_SPAWN,
-  }) as AnyStoreStructure[];
-  for (const structure of structures) {
-    total += structure.store.getUsedCapacity(resource);
-  }
-
-  return total;
-}
-
 function roomTransferableAmount(room: Room, resource: ResourceConstant): number {
   let total = 0;
   if (room.storage) {
@@ -507,20 +396,7 @@ function roomTransferableAmount(room: Room, resource: ResourceConstant): number 
   return total;
 }
 
-function countInFlightSynthesisCargo(labId: string, resource: ResourceConstant): number {
-  let total = 0;
-  for (const creep of Object.values(Game.creeps)) {
-    const state = getCreepAssignmentState(creep.name);
-    if (!state) continue;
-    if (state.synthesisCarrierPendingToId !== labId) continue;
-    if (state.synthesisCarrierPendingResource !== resource) continue;
-    const carried = creep.store.getUsedCapacity(resource);
-    if (carried > 0) {
-      total += carried;
-    }
-  }
-  return total;
-}
+const countInFlightSynthesisCargo = countCarrierCargo;
 
 function getResourceReserve(roomName: string, resource: ResourceConstant): number {
   const roomCfg = Memory.cfg?.resourceControl?.rooms?.[roomName];
@@ -563,9 +439,30 @@ function setBinding(bindings: SynthesisBindingStore, targetRoomName: string, res
   };
 }
 
+function getDonorOwnSynthesisReserve(roomName: string, resource: ResourceConstant): number {
+  const roomState = Memory.runtime?.synthesisControl?.rooms?.[roomName];
+  if (!roomState || roomState.boostPause !== undefined) {
+    return 0;
+  }
+  if (roomState.stage !== "acquiring" && roomState.stage !== "loading" && roomState.stage !== "synthesizing") {
+    return 0;
+  }
+  const batch = typeof roomState.batchSize === "number" && Number.isFinite(roomState.batchSize) && roomState.batchSize > 0
+    ? roomState.batchSize
+    : 0;
+  if (batch <= 0) {
+    return 0;
+  }
+  let need = 0;
+  if (roomState.reagentA === resource) need += batch;
+  if (roomState.reagentB === resource) need += batch;
+  return need;
+}
+
 function selectDonor(
   targetRoom: Room,
   resource: ResourceConstant,
+  product: ResourceConstant,
   amount: number,
   donorRoomNames: string[],
   bindings: SynthesisBindingStore,
@@ -575,36 +472,43 @@ function selectDonor(
   const candidates: DonorCandidate[] = [];
 
   for (const room of getTickContextService().getMyRooms()) {
-    if (room.name === targetRoom.name || !room.terminal || room.terminal.cooldown > 0) {
-      continue;
-    }
-    if (donorRoomNames.length > 0 && !donorRoomNames.includes(room.name)) {
-      continue;
-    }
+    const candidate = runIsolatedRoutineRoomOperation("synthesisDonor", room.name, () => {
+      if (room.name === targetRoom.name || !room.terminal || room.terminal.cooldown > 0) {
+        return undefined;
+      }
+      if (donorRoomNames.length > 0 && !donorRoomNames.includes(room.name)) {
+        return undefined;
+      }
 
-    const total = roomResourceAmount(room, resource);
-    const reserve = getResourceReserve(room.name, resource);
-    const outgoing = transferTasks.getOutgoingAmount(room.name, resource);
-    const holderId = `synthesis:${targetRoom.name}:${resource}`;
-    const reserved = getReservedProductionAmountExcludingHolder(room.name, resource, holderId);
-    const exportable = Math.max(0, total - reserve - outgoing - reserved);
-    if (exportable <= 0) {
-      continue;
-    }
+      const total = roomResourceAmount(room, resource);
+      const reserve = getResourceReserve(room.name, resource);
+      const ownSynthesisReserve = getDonorOwnSynthesisReserve(room.name, resource);
+      const outgoing = transferTasks.getOutgoingAmount(room.name, resource);
+      const holderId = `synthesis:${targetRoom.name}:${resource}`;
+      const reserved = getReservedProductionAmountExcludingHolder(room.name, resource, holderId);
+      const snapshot = collectResourceControlSnapshots([resource], [room])[0];
+      const exportable = Math.max(0, Math.min(total - reserve - reserved - ownSynthesisReserve,
+        snapshot ? getResourceControlDonorAvailable(snapshot, resource) : 0) - outgoing);
+      if (exportable <= 0) {
+        return undefined;
+      }
 
-    const terminalAmount = room.terminal.store.getUsedCapacity(resource);
-    const sendable = Math.min(exportable, terminalAmount);
-    if (sendable <= 0) {
-      continue;
-    }
+      const terminalAmount = room.terminal.store.getUsedCapacity(resource);
+      const continuous = inspectTreasuryContinuousOHProcurement(room.name, targetRoom.name, resource, product, amount);
+      const sendable = Math.min(exportable, continuous.ownsRoute ? continuous.amount : terminalAmount);
+      if (sendable <= 0) {
+        return undefined;
+      }
 
-    const scoreAmount = Math.max(1, Math.min(amount, sendable));
-    const transferCost = Game.market.calcTransactionCost(scoreAmount, room.name, targetRoom.name);
-    const transferCostRatio = transferCost / scoreAmount;
-    const queuePenalty = transferTasks.getPendingOutgoingCount(room.name) * 0.6;
-    const stickyBonus = binding?.fromRoomName === room.name ? SYNTHESIS_BINDING_STICKY_BONUS : 0;
-    const score = sendable / scoreAmount - transferCostRatio * 6 - queuePenalty + stickyBonus;
-    candidates.push({ room, sendable, score });
+      const scoreAmount = Math.max(1, Math.min(amount, sendable));
+      const transferCost = Game.market.calcTransactionCost(scoreAmount, room.name, targetRoom.name);
+      const transferCostRatio = transferCost / scoreAmount;
+      const queuePenalty = transferTasks.getPendingOutgoingCount(room.name) * 0.6;
+      const stickyBonus = binding?.fromRoomName === room.name ? SYNTHESIS_BINDING_STICKY_BONUS : 0;
+      const score = sendable / scoreAmount - transferCostRatio * 6 - queuePenalty + stickyBonus;
+      return { room, sendable, score };
+    });
+    if (candidate) candidates.push(candidate);
   }
 
   if (candidates.length === 0) {
@@ -638,9 +542,11 @@ function getConfiguredLab(room: Room, id: string): StructureLab | null {
 }
 
 function resolveLabTopology(room: Room, roomCfg: SynthesisRoomConfig): LabTopology | null {
-  const labs = room.find(FIND_MY_STRUCTURES, {
+  // 显式指定的防御 boost lab 独占，不能被常规合成清料或补成其它矿物。
+  const boostLabId = Memory.cfg?.homeDefense?.rooms?.[room.name]?.boostLabId;
+  const labs = (room.find(FIND_MY_STRUCTURES, {
     filter: (structure) => structure.structureType === STRUCTURE_LAB,
-  }) as StructureLab[];
+  }) as StructureLab[]).filter(lab => lab.id !== boostLabId);
   if (labs.length < 3) {
     return null;
   }
@@ -648,7 +554,7 @@ function resolveLabTopology(room: Room, roomCfg: SynthesisRoomConfig): LabTopolo
   if (roomCfg.reagentLabIds.length === 2) {
     const first = getConfiguredLab(room, roomCfg.reagentLabIds[0]);
     const second = getConfiguredLab(room, roomCfg.reagentLabIds[1]);
-    if (first && second) {
+    if (first && second && labs.includes(first) && labs.includes(second)) {
       const productLabs = labs.filter(
         (lab) =>
           lab.id !== first.id &&
@@ -731,7 +637,7 @@ function isLabContaminatedForExpected(lab: StructureLab, expectedMineral: Resour
     return false;
   }
 
-  if (lab.store.getUsedCapacity(mineralType) <= 0) {
+  if ((lab.store.getUsedCapacity(mineralType) ?? 0) <= 0) {
     return false;
   }
 
@@ -744,7 +650,7 @@ function isReagentReady(lab: StructureLab, reagent: ResourceConstant): boolean {
     return false;
   }
 
-  return lab.store.getUsedCapacity(reagent) >= LAB_REACTION_AMOUNT;
+  return (lab.store.getUsedCapacity(reagent) ?? 0) >= LAB_REACTION_AMOUNT;
 }
 
 function canAcceptProduct(lab: StructureLab, product: ResourceConstant): boolean {
@@ -753,7 +659,7 @@ function canAcceptProduct(lab: StructureLab, product: ResourceConstant): boolean
     return false;
   }
 
-  const used = mineralType ? lab.store.getUsedCapacity(mineralType) : 0;
+  const used = mineralType ? (lab.store.getUsedCapacity(mineralType) ?? 0) : 0;
   return used < LAB_MINERAL_CAPACITY;
 }
 
@@ -762,7 +668,7 @@ function reagentAssignmentPenalty(lab: StructureLab, reagent: ResourceConstant):
   if (!mineralType) {
     return 0;
   }
-  if (mineralType === reagent || lab.store.getUsedCapacity(mineralType) <= 0) {
+  if (mineralType === reagent || (lab.store.getUsedCapacity(mineralType) ?? 0) <= 0) {
     return 0;
   }
   return 100;
@@ -857,7 +763,7 @@ function resolveCleanupTargetStructure(room: Room, resource: ResourceConstant): 
 }
 
 function resolveSupplySourceStructure(room: Room, resource: ResourceConstant): StructureTerminal | StructureStorage | null {
-  const terminalAmount = room.terminal?.store.getUsedCapacity(resource) || 0;
+  const terminalAmount = room.terminal ? getTerminalAmountOutsideMarketSaleExposure(room.terminal, resource, room.name) : 0;
   const storageAmount = room.storage?.store.getUsedCapacity(resource) || 0;
   if (terminalAmount <= 0 && storageAmount <= 0) {
     return null;
@@ -900,14 +806,15 @@ function generateCleanupTask(
       continue;
     }
 
-    const amount = lab.store.getUsedCapacity(mineralType);
+    const amount = (lab.store.getUsedCapacity(mineralType) ?? 0);
     if (amount <= 0) {
       continue;
     }
 
     const target = resolveCleanupTargetStructure(room, mineralType);
     if (!target) {
-      if (Memory.cfg.hub?.hubRoomName === room.name) {
+      if (Memory.cfg?.hub?.hubRoomName === room.name) {
+        Memory.runtime ??= {};
         if (!Memory.runtime.hub) Memory.runtime.hub = {};
         Memory.runtime.hub.lastError = "lab_cleanup_destination_full";
       }
@@ -958,14 +865,15 @@ function generateProductUnloadTask(
     if (lab.mineralType !== product) {
       continue;
     }
-    const amount = lab.store.getUsedCapacity(product);
+    const amount = (lab.store.getUsedCapacity(product) ?? 0);
     if (amount < minLabAmount) {
       continue;
     }
 
     const target = resolveProductUnloadTargetStructure(room, product);
     if (!target) {
-      if (Memory.cfg.hub?.hubRoomName === room.name) {
+      if (Memory.cfg?.hub?.hubRoomName === room.name) {
+        Memory.runtime ??= {};
         if (!Memory.runtime.hub) Memory.runtime.hub = {};
         Memory.runtime.hub.lastError = "lab_product_unload_destination_full";
       }
@@ -1008,7 +916,7 @@ function generateStrandedProductUnloadTask(
   for (const lab of productLabs) {
     const mineralType = lab.mineralType;
     if (!mineralType) continue;
-    const amount = lab.store.getUsedCapacity(mineralType);
+    const amount = (lab.store.getUsedCapacity(mineralType) ?? 0);
     if (amount < minLabAmount) continue;
 
     const target = resolveProductUnloadTargetStructure(room, mineralType);
@@ -1067,7 +975,7 @@ function generateReagentCleanupTask(
     if (excludedLabIds.has(lab.id)) continue;
     const mineralType = lab.mineralType;
     if (!mineralType) continue;
-    const amount = lab.store.getUsedCapacity(mineralType);
+    const amount = (lab.store.getUsedCapacity(mineralType) ?? 0);
     if (amount <= 0) continue;
 
     const target = resolveProductUnloadTargetStructure(room, mineralType);
@@ -1113,11 +1021,11 @@ function generateSupplyTask(
     const lab = orderedReagentLabs[index];
     const reagent = reagents[index];
     const mineralType = lab.mineralType as ResourceConstant | undefined;
-    if (mineralType && mineralType !== reagent && lab.store.getUsedCapacity(mineralType) > 0) {
+    if (mineralType && mineralType !== reagent && (lab.store.getUsedCapacity(mineralType) ?? 0) > 0) {
       continue;
     }
 
-    const currentAmount = mineralType === reagent ? lab.store.getUsedCapacity(reagent) : 0;
+    const currentAmount = mineralType === reagent ? (lab.store.getUsedCapacity(reagent) ?? 0) : 0;
     const inFlightAmount = countInFlightSynthesisCargo(lab.id, reagent);
     const effectiveCurrentAmount = currentAmount + inFlightAmount;
     if (effectiveCurrentAmount > 2200) continue;
@@ -1134,7 +1042,9 @@ function generateSupplyTask(
       continue;
     }
 
-    const available = source.store.getUsedCapacity(reagent);
+    const available = source.structureType === STRUCTURE_TERMINAL
+      ? getTerminalAmountOutsideMarketSaleExposure(source, reagent, room.name)
+      : source.store.getUsedCapacity(reagent);
     const amount = Math.min(deficit, available);
     const isAmountPartialTopUp = amount > 0 && amount < LAB_REACTION_AMOUNT
       && desiredLabAmount >= LAB_REACTION_AMOUNT
@@ -1227,9 +1137,10 @@ function maybeGenerateSupplyTasks(
         return sum;
       }
 
-      return sum + lab.store.getUsedCapacity(reagent);
+      return sum + (lab.store.getUsedCapacity(reagent) ?? 0);
     }, 0);
-    const current = roomTransferableAmount(room, reagent) + bufferedInLabs;
+    const current = getProductionSupplyStock(room, reagent) + bufferedInLabs +
+      topology.reagentLabs.reduce((sum, lab) => sum + countCarrierCargo(lab.id, reagent), 0);
     const incoming = transferTasks.getIncomingAmount(room.name, reagent);
     const deficit = Math.max(0, needAmount - current - incoming);
     const reason = `synthesis:${room.name}:${reactionPlan.product}`;
@@ -1296,6 +1207,7 @@ function maybeGenerateSupplyTasks(
     const donor = selectDonor(
       room,
       reagent,
+      reactionPlan.product,
       deficit,
       mergedDonors,
       runtime.bindings,
@@ -1516,7 +1428,7 @@ function signalHubNeedsPlan(roomName: string): void {
     if (Game.time - lastPlanTick < planInterval) return;
   }
 
-  if (!Memory.runtime) Memory.runtime = {} as any;
+  if (!Memory.runtime) Memory.runtime = {};
   if (!Memory.runtime.hub) {
     Memory.runtime.hub = { needsPlan: true, updatedAt: Game.time };
   } else {
@@ -1701,6 +1613,7 @@ function handleRoom(
   let stage = roomState.stage;
   let nextReactionAt = planChanged ? undefined : roomState.nextReactionAt;
   if (planChanged) {
+    roomState.loadingSinceTick = undefined;
     stage = "acquiring";
     roomState.lastTransitionAt = Game.time;
   }
@@ -1732,7 +1645,7 @@ function handleRoom(
   const productUnloadTask = !hasContamination && stage !== "acquiring" && stage !== "loading"
     ? generateProductUnloadTask(room, topology.productLabs, activePlan.product, activePlan.targetAmount, stage === "synthesizing" ? 701 : 1)
     : null;
-  const prevProductUnloadTask = roomState.activeProduct && roomState.activeProduct !== activePlan.product && roomState.targetAmount
+  const prevProductUnloadTask = !hasContamination && roomState.activeProduct && roomState.activeProduct !== activePlan.product && roomState.targetAmount
     ? generateProductUnloadTask(room, topology.productLabs, roomState.activeProduct as ResourceConstant, roomState.targetAmount as number, 1)
     : null;
   const boardTasks = hasContamination
@@ -1885,6 +1798,22 @@ export function isSynthesisPaused(roomName: string): boolean {
   return !!roomState?.boostPause;
 }
 
+/** 接管 lab 的当帧撤销旧合成步骤，保留未预留 lab 的残留清理。 */
+export function withdrawSynthesisCarrierTasksForBoost(roomName: string): void {
+  const reservedLabIds = getActivePowerBankBoostLabIds(roomName);
+  if (reservedLabIds.size === 0) return;
+  const tasks = listCarrierTasksByRoom(roomName).filter((task) => task.producer === SYNTHESIS_CARRIER_TASK_PRODUCER);
+  if (!tasks.some((task) => task.steps.some((step) => reservedLabIds.has(step.fromId) || reservedLabIds.has(step.toId)))) return;
+  const drafts: CarrierTaskDraft[] = tasks.map((task) => ({
+    id: task.id,
+    type: task.type,
+    priority: task.priority,
+    dispatchClass: task.dispatchClass,
+    steps: task.steps.filter((step) => !reservedLabIds.has(step.fromId) && !reservedLabIds.has(step.toId)),
+  })).filter((task) => task.steps.length > 0);
+  replaceCarrierTasksForProducerRoom(SYNTHESIS_CARRIER_TASK_PRODUCER, roomName, drafts);
+}
+
 export function pauseSynthesisForBoost(roomName: string, taskId: string): boolean {
   const runtime = getRuntimeState();
   if (!Game.rooms[roomName]) {
@@ -1917,6 +1846,9 @@ export function pauseSynthesisForBoost(roomName: string, taskId: string): boolea
     pausedPlan,
     pausedStage: roomState.stage,
   };
+
+  // 合成在 tick 中先于 boost 调度，不能让先前发布的装载/清理继续执行到下一帧。
+  replaceCarrierTasksForProducerRoom(SYNTHESIS_CARRIER_TASK_PRODUCER, roomName, []);
 
   // Clear active production — this triggers reagent cleanup on next tick
   roomState.stage = "idle";
@@ -1987,7 +1919,8 @@ export function runSynthesisControl(): void {
   const cfg = normalizeConfig();
   const logisticsCfg = resolveLogisticsControlConfig();
   const actions: string[] = [];
-  const planningTick = Game.time % cfg.sampleInterval === 0;
+  // 与运输读模型同相，复用本 tick 的 transfer 索引；其它独立生产任务仍各自错峰。
+  const planningTick = isDue("resourceControl.plan", cfg.sampleInterval);
   const shadowEnabled = cfg.enabled
     && Memory.cfg?.resourceControl?.enabled !== false
     && logisticsCfg.valid
@@ -2013,9 +1946,10 @@ export function runSynthesisControl(): void {
     return;
   }
 
-  const shadowBatch: SynthesisLogisticsShadowBatch | undefined =
-    planningTick && shadowEnabled && resourceControlPlanningTick
-      ? measureLogisticsShadowCpu("producer", () => {
+  const needsShadowCapture = planningTick && shadowEnabled && resourceControlPlanningTick;
+  const capture = needsShadowCapture
+    ? runIsolatedRoutineRoomOperation("synthesisShadowCapture", "epoch", () => ({
+        batch: measureLogisticsShadowCpu("producer", () => {
           const captureResources = [...new Set(
             Object.values(cfg.rooms)
               .filter((room) => room.enabled)
@@ -2033,8 +1967,10 @@ export function runSynthesisControl(): void {
                 overflowCount: 0,
               }
             : undefined;
-        })
-      : undefined;
+        }),
+      }))
+    : undefined;
+  const shadowBatch: SynthesisLogisticsShadowBatch | undefined = capture?.batch;
   const roomEntries = new Map(Object.entries(cfg.rooms));
   const transferTasks = createSynthesisTransferTaskIndex(
     !!shadowBatch,
@@ -2045,8 +1981,10 @@ export function runSynthesisControl(): void {
   runtime.failedTaskCount = 0;
   runtime.successfulRunCount = 0;
 
+  // 全局 shadow 输入未知时继续逐房业务，但旧 producer 不能继续代表完整规划。
+  let roomsComplete = !needsShadowCapture || !!shadowBatch;
   for (const [roomName, roomCfg] of roomEntries.entries()) {
-    const result = handleRoom(
+    const result = runIsolatedRoutineRoomOperation("synthesisControl", roomName, () => handleRoom(
       roomName,
       roomCfg,
       planningTick,
@@ -2055,7 +1993,8 @@ export function runSynthesisControl(): void {
       transferTasks,
       null,
       shadowBatch,
-    );
+    ));
+    if (!result) { roomsComplete = false; continue; }
     runtime.generatedTaskCount += result.generated;
     runtime.failedTaskCount += result.failed;
     runtime.successfulRunCount += result.runs;
@@ -2064,13 +2003,14 @@ export function runSynthesisControl(): void {
 
   runtime.updatedAt = Game.time;
   runtime.lastActions = limitActionLog(actions);
-  if (shadowBatch) {
-    measureLogisticsShadowCpu("producer", () => {
+  if (!roomsComplete) invalidateLogisticsProducerSnapshot(SYNTHESIS_ROOM_LOGISTICS_PRODUCER);
+  if (shadowBatch && roomsComplete) {
+    const published = runIsolatedRoutineRoomOperation("synthesisShadowPublish", "epoch", () => measureLogisticsShadowCpu("producer", () => {
       const factBuild = shadowBatch.epochCapture.buildRoomFacts(
         [...new Set(shadowBatch.demands.map((demand) => demand.resource))].sort(),
       );
       if (factBuild.ok) {
-        replaceLatestLogisticsDemandsForProducer(
+        return replaceLatestLogisticsDemandsForProducer(
           SYNTHESIS_ROOM_LOGISTICS_PRODUCER,
           shadowBatch.demands,
           shadowBatch.observations,
@@ -2092,8 +2032,69 @@ export function runSynthesisControl(): void {
               ttl: Math.max(1, expiresAt - observedAt),
             })),
           },
-        );
+        ).ok;
       }
-    });
+      return false;
+    }));
+    if (!published) invalidateLogisticsProducerSnapshot(SYNTHESIS_ROOM_LOGISTICS_PRODUCER);
   }
+}
+
+
+export function cleanupSynthesisControlMemory(ownedRooms: ReadonlySet<string>): number {
+  if (!Memory.runtime?.synthesisControl) {
+    return 0;
+  }
+
+  let removed = 0;
+  for (const roomName of Object.keys(Memory.runtime.synthesisControl.rooms)) {
+    if (!ownedRooms.has(roomName)) {
+      delete Memory.runtime.synthesisControl.rooms[roomName];
+      removed += 1;
+    }
+  }
+
+  for (const [key, binding] of Object.entries(Memory.runtime.synthesisControl.bindings)) {
+    const targetRoomName = key.split(":", 1)[0];
+    const donorRoomName = binding.fromRoomName;
+    const expired = binding.expiresAt < Game.time;
+    if (expired || !ownedRooms.has(targetRoomName) || !ownedRooms.has(donorRoomName)) {
+      delete Memory.runtime.synthesisControl.bindings[key];
+      removed += 1;
+    }
+  }
+
+  if (
+    Object.keys(Memory.runtime.synthesisControl.rooms).length === 0 &&
+    Object.keys(Memory.runtime.synthesisControl.bindings).length === 0
+  ) {
+    delete Memory.runtime.synthesisControl;
+  }
+
+  return removed;
+}
+
+export function cleanupSynthesisBoostPause(activeTaskIds: ReadonlySet<string>): number {
+  let removed = 0;
+  const runtime = Memory.runtime;
+  if (!runtime) return 0;
+  const synthesisRooms = runtime.synthesisControl?.rooms;
+  if (!synthesisRooms) {
+    return removed;
+  }
+
+  for (const roomState of Object.values(synthesisRooms)) {
+    const pause = roomState.boostPause;
+    if (!pause) continue;
+    const activePauseTaskIds = (pause.taskIds || [pause.taskId]).filter((taskId) => activeTaskIds.has(taskId));
+    if (activePauseTaskIds.length > 0) {
+      pause.taskId = activePauseTaskIds[0];
+      pause.taskIds = activePauseTaskIds;
+    } else {
+      delete roomState.boostPause;
+      removed += 1;
+    }
+  }
+
+  return removed;
 }

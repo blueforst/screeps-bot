@@ -9,6 +9,10 @@ import {
   claimTerminalAmountOutsideMarketSaleExposure,
   claimTerminalSendOutsideMarketSaleExposure,
 } from "@/runtime/marketSaleExposure";
+import { hasTreasuryTerminalFence } from "@/runtime/treasuryTaskCommitmentBridge";
+import { isPermitChainStorageReady } from "@/runtime/permitChainStorageGuard";
+import { compactMarketOwnsExecution, validCompactLiveState } from "@/runtime/market/liveState";
+import { treasuryTerminalNativeGrantAllows, treasuryTerminalSendGrantAllows } from "@/runtime/treasuryTerminalDispatchAuthority";
 
 export type TerminalActionKind = "market_deal" | "terminal_send";
 export type MarketAccountActionKind =
@@ -65,6 +69,8 @@ export interface PreparedDirectMarketDealRequest
  * ORDER_SELL 表示本方买入 resourceType。
  */
 export interface MarketDealExposureContext {
+  price?: number;
+  creditReserve?: number;
   orderType: ORDER_BUY | ORDER_SELL;
   resourceType: ResourceConstant;
   orderRoomName: string;
@@ -83,10 +89,33 @@ export interface TerminalSendRequest {
   description?: string;
 }
 
+function blockedByTreasuryT1(roomName: string, actor: string, destinationRoomName?: string): boolean {
+  if (treasuryTerminalNativeGrantAllows(roomName, actor)) return false;
+  return hasTreasuryTerminalFence(roomName) || destinationRoomName !== undefined && hasTreasuryTerminalFence(destinationRoomName);
+}
+
+let creditBaseline: number | undefined;
+let committedCredits = 0;
+export function resolveMarketCreditReserve(value?: unknown): number {
+  const globalValue = Memory.cfg?.resourceControl?.market?.creditReserve;
+  const shared = typeof globalValue === "number" && Number.isFinite(globalValue) && globalValue >= 0 ? globalValue : 10_000;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.max(shared, value) : shared;
+}
+export function getAvailableMarketCredits(reserve = resolveMarketCreditReserve()): number {
+  syncClaimTick();
+  const current = Number.isFinite(Game.market?.credits) ? Game.market.credits : 0;
+  creditBaseline ??= current;
+  return Math.max(0, Math.min(current, creditBaseline - committedCredits) - reserve);
+}
+
 let claimTick: number | undefined;
 let claimGame: Game | undefined;
 const terminalClaims = new Map<string, TerminalActionClaim>();
 const terminalActionsInFlight = new Set<string>();
+// A prior send can change either endpoint when the engine applies arrivals.
+// Native calls from other rooms only claim their source in terminalClaims.
+const terminalSendAffectedRooms = new Set<string>();
+const terminalCargoAffectedRooms = new Set<string>();
 let marketAccountClaim: MarketAccountClaim | undefined;
 let corruptPersistentMarketAccountClaim = false;
 
@@ -109,6 +138,10 @@ function isValidTick(value: unknown): value is number {
 }
 
 function getAutomationArbiterData(create: boolean): UnknownRecord | undefined {
+  if (compactMarketOwnsExecution()) {
+    const live = Memory.data?.market?.live;
+    return validCompactLiveState(live) ? live.arbiter : undefined;
+  }
   const memory = Memory as unknown as { data?: unknown };
   if (memory.data === undefined) {
     if (!create) return undefined;
@@ -228,8 +261,12 @@ function syncClaimTick(): void {
   if (claimTick === Game.time && claimGame === Game) return;
   claimTick = Game.time;
   claimGame = Game;
+  creditBaseline = undefined;
+  committedCredits = 0;
   terminalClaims.clear();
   terminalActionsInFlight.clear();
+  terminalSendAffectedRooms.clear();
+  terminalCargoAffectedRooms.clear();
   marketAccountClaim = undefined;
   corruptPersistentMarketAccountClaim = false;
 
@@ -275,9 +312,22 @@ export function getTerminalActionClaims(): TerminalActionClaim[] {
   return Array.from(terminalClaims.values(), claim => ({ ...claim }));
 }
 
+/** Carrier native intents can mutate a terminal before the Treasury dispatcher. */
+export function recordTerminalCargoEffectThisTick(roomName: string): void {
+  syncClaimTick(); terminalCargoAffectedRooms.add(roomName);
+}
+export function hasTerminalCargoEffectThisTick(roomName: string): boolean {
+  syncClaimTick(); return terminalCargoAffectedRooms.has(roomName);
+}
+
 export function hasTerminalActionClaim(roomName: string): boolean {
   syncClaimTick();
   return terminalClaims.has(roomName);
+}
+
+export function hasTerminalSendEffectThisTick(roomName: string): boolean {
+  syncClaimTick();
+  return terminalSendAffectedRooms.has(roomName);
 }
 
 export function getMarketAccountClaim(): MarketAccountClaim | undefined {
@@ -312,6 +362,7 @@ export function declareMarketActionIntent(
   kind: MarketAccountActionKind = "market_deal",
   roomName?: string,
 ): boolean {
+  if (!isPermitChainStorageReady()) return false;
   syncClaimTick();
   const blocked = corruptPersistentMarketAccountClaim || !!marketAccountClaim;
   appendMarketActionJournal({
@@ -343,6 +394,7 @@ function isSameDirectClaim(
 export function claimPreparedDirectMarketClaims(
   request: PreparedDirectMarketClaimRequest,
 ): boolean {
+  if (!isPermitChainStorageReady()) return false;
   if (
     !isNonEmptyString(request.requestId) ||
     !isValidRoomName(request.roomName) ||
@@ -353,6 +405,7 @@ export function claimPreparedDirectMarketClaims(
   ) {
     return false;
   }
+  if (blockedByTreasuryT1(request.roomName, request.actor)) return false;
 
   syncClaimTick();
   if (corruptPersistentMarketAccountClaim) return false;
@@ -437,7 +490,9 @@ export function executeTerminalAction(
   kind: TerminalActionKind,
   action: () => ScreepsReturnCode,
 ): ScreepsReturnCode {
+  if (!isPermitChainStorageReady()) return ERR_BUSY;
   syncClaimTick();
+  if (blockedByTreasuryT1(roomName, actor)) return ERR_BUSY;
   if (terminalClaims.has(roomName) || terminalActionsInFlight.has(roomName)) return ERR_BUSY;
 
   terminalActionsInFlight.add(roomName);
@@ -459,6 +514,7 @@ export function executeMarketDeal(
   actor: string,
   exposureContext: MarketDealExposureContext,
 ): ScreepsReturnCode {
+  if (!isPermitChainStorageReady()) return ERR_BUSY;
   syncClaimTick();
   if (corruptPersistentMarketAccountClaim || marketAccountClaim) {
     appendMarketActionJournal({
@@ -578,6 +634,16 @@ export function executeMarketDeal(
     return ERR_NOT_ENOUGH_RESOURCES;
   }
 
+  let purchaseCost = 0;
+  if (exposureContext.orderType === ORDER_SELL) {
+    const price = exposureContext.price ?? Game.market.getOrderById?.(orderId)?.price;
+    if (typeof price !== "number" || !Number.isFinite(price) || price < 0) { exposureClaim.release(); return ERR_INVALID_ARGS; }
+    purchaseCost = amount * price;
+    if (!Number.isFinite(purchaseCost) || purchaseCost > getAvailableMarketCredits(resolveMarketCreditReserve(exposureContext.creditReserve))) {
+      exposureClaim.release(); return ERR_NOT_ENOUGH_RESOURCES;
+    }
+    committedCredits += purchaseCost;
+  }
   try {
     const code = executeTerminalAction(
       roomName,
@@ -595,6 +661,7 @@ export function executeMarketDeal(
     });
     if (code !== OK) {
       exposureClaim.release();
+      if (isExplicitMarketNonOkReturnCode(code)) committedCredits -= purchaseCost;
     }
     return code;
   } catch (error) {
@@ -690,6 +757,11 @@ export function executePreparedDirectMarketDeal(
 export function executeTerminalSend(
   request: TerminalSendRequest,
 ): ScreepsReturnCode {
+  if (!isPermitChainStorageReady()) return ERR_BUSY;
+  if (request.actor.startsWith("treasury:") && !treasuryTerminalSendGrantAllows(request.terminal, request.resourceType, request.amount, request.transactionCost, request.destinationRoomName, request.actor)) return ERR_BUSY;
+  if (blockedByTreasuryT1(request.terminal.room.name, request.actor, request.destinationRoomName)) {
+    return ERR_BUSY;
+  }
   const exposureClaim = claimTerminalSendOutsideMarketSaleExposure(
     request.terminal,
     request.resourceType,
@@ -711,11 +783,19 @@ export function executeTerminalSend(
           request.description,
         ),
     );
+    // Unknown native returns are also treated as possibly executed. A later
+    // T1 admission in this tick must not assume either endpoint is untouched.
+    if (code === OK || !Number.isSafeInteger(code) || code > 0) {
+      terminalSendAffectedRooms.add(request.terminal.room.name);
+      terminalSendAffectedRooms.add(request.destinationRoomName);
+    }
     if (code !== OK) {
       exposureClaim.release();
     }
     return code;
   } catch (error) {
+    terminalSendAffectedRooms.add(request.terminal.room.name);
+    terminalSendAffectedRooms.add(request.destinationRoomName);
     exposureClaim.release();
     throw error;
   }
@@ -727,6 +807,7 @@ function executeAccountMarketAction(
   action: () => ScreepsReturnCode,
   orderId?: string,
 ): ScreepsReturnCode {
+  if (!isPermitChainStorageReady()) return ERR_BUSY;
   syncClaimTick();
   if (corruptPersistentMarketAccountClaim || marketAccountClaim) {
     appendMarketActionJournal({
@@ -814,6 +895,8 @@ export function clearMarketActionArbiterForTest(
   claimGame = undefined;
   terminalClaims.clear();
   terminalActionsInFlight.clear();
+  terminalSendAffectedRooms.clear();
+  terminalCargoAffectedRooms.clear();
   marketAccountClaim = undefined;
   corruptPersistentMarketAccountClaim = false;
   if (!preservePersistent) {

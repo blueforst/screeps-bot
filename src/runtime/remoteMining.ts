@@ -1,6 +1,20 @@
+import { creepEnergyCapacity } from "@/runtime/spawnEnergy";
+import { runIsolatedRoomOperation } from "@/runtime/runtimeIsolation";
+import { createOutboundLifecycle, orderOutboundWork } from "@/runtime/outboundMissionLifecycle";
+import { earlyRemoteMiningEnabled } from "@/runtime/openingRemoteEconomy";
+import { getHarvesterBody } from "@/config/spawnProfiles";
+import { retireCreep } from "@/runtime/retirement";
+import { isDue } from "@/runtime/cadence";
+import { searchPlanningPath } from "@/movement/pathSearch";
+import { replaceSpawnQueue } from "@/runtime/spawnRequests";
 import { getCreepConfigService, getMemoryService, getTickContextService } from "@/runtime/runtimeServices";
 import { isOwnedManagedRoom } from "@/runtime/roomTypes";
-import { isDefenseMode } from "@/runtime/defenseMode";
+import { canStartOutboundMission } from "@/runtime/outboundMissionPolicy";
+import { requestRemoteObservation } from "@/runtime/powerBankObserver";
+import { remoteGuardEnemy } from "@/runtime/remoteMiningMissionPolicy";
+import { claimHeavyPlanningSlot, hasPlanningCpuHeadroom } from "@/runtime/planningCpuBudget";
+import { assessRemoteThreat, REMOTE_CORE_BUSTER_MIN_CAPACITY } from "@/runtime/remoteDefensePolicy";
+import { REMOTE_ENTRANCE_LINK_LAYOUT_KEY } from "@/runtime/remoteEntranceLink";
 
 export type RemoteMiningStatus = "scouting" | "active" | "suspended" | "defending" | "abandoned";
 
@@ -17,6 +31,7 @@ export type RemoteDefenseReason = "npc_invader" | "npc_invader_core" | "player_a
 export interface DamageSnapshot {
   tick: number;
   hits: number;
+  ticksToDecay?: number;
 }
 
 export interface DamageSnapshots {
@@ -32,6 +47,8 @@ export interface RemoteMiningTask {
   assignedAt: number;
   updatedAt: number;
   lastVerifiedAt?: number;
+  lastHomeUnloadAt?: number;
+  workerIdleSince?: number;
   suspendReason?: RemoteSuspendReason | string;
   suspendedAt?: number;
   lastThreatAt?: number;
@@ -43,10 +60,12 @@ export interface RemoteMiningTask {
     generatedAt: number;
   };
   containerPositions?: Record<string, { x: number; y: number; roomName: string }>;
+  sourceDistances?: Record<string, number>;
   defendingSince?: number;
   lastDefenseThreatAt?: number;
   defenseReason?: RemoteDefenseReason;
   lastDefenseSafeAt?: number;
+  lastSnapshotAt?: number;
   damageSnapshots?: DamageSnapshots;
 }
 
@@ -71,8 +90,12 @@ export const REMOTE_MINING_DEFAULTS: RemoteMiningConfig = {
   maintenanceReserveEnergy: 100,
   maxRemoteSitesPerRun: 2,
   remoteSafeTicksToResume: 100,
-  remoteReservationRenewAt: 3000,
+  remoteReservationRenewAt: 1800,
 };
+
+const NPC_SAFE_TICKS_TO_RESUME = 5;
+const REMOTE_WORKER_DISPATCH_HITS_RATIO = 0.8;
+const BASELINE_SNAPSHOT_INTERVAL = 10;
 
 /**
  * RCL7 满扩展容量。当前 remoteDefender profile 在该容量下生成
@@ -81,6 +104,91 @@ export const REMOTE_MINING_DEFAULTS: RemoteMiningConfig = {
  */
 export const REMOTE_INVADER_CORE_MIN_SOURCE_CAPACITY = 5300;
 const INVADER_USERNAME = "Invader";
+const REMOTE_OBSERVER_SCOUT_GRACE = 25;
+const REMOTE_OBSERVER_LEASE_LIMIT = 64;
+const REMOTE_OBSERVER_LEASE_TTL = 500;
+
+interface RemoteObserverLease {
+  sourceRoom: string;
+  targetRoom: string;
+  assignedAt: number;
+  firstAcceptedAt: number;
+  lastRequestedAt: number;
+  lastSeenAt?: number;
+}
+
+// 临时租约不写入 Memory；排队成功只给一次宽限，实际视野才续租。
+const remoteObserverLeases = new Map<string, RemoteObserverLease>();
+let remoteObserverGame: Game | undefined;
+let remoteObserverTick: number | undefined;
+let remoteObserverShard: string | undefined;
+
+function syncRemoteObserverLeases(store: Record<string, RemoteMiningTask>): void {
+  const now = Game.time;
+  const shard = Game.shard?.name;
+  // 正常前进的 tick 可以重建 Game；同 tick 换世界或时间倒退才清空租约。
+  if (
+    remoteObserverTick !== undefined &&
+    (now < remoteObserverTick ||
+      (now === remoteObserverTick && Game !== remoteObserverGame) ||
+      shard !== remoteObserverShard)
+  ) {
+    remoteObserverLeases.clear();
+  }
+  remoteObserverGame = Game;
+  remoteObserverTick = now;
+  remoteObserverShard = shard;
+
+  for (const [key, lease] of remoteObserverLeases) {
+    const task = store[lease.targetRoom];
+    if (
+      now - lease.lastRequestedAt > REMOTE_OBSERVER_LEASE_TTL ||
+      lease.firstAcceptedAt > now ||
+      !task ||
+      task.status === "abandoned" ||
+      task.sourceRoom !== lease.sourceRoom ||
+      task.assignedAt !== lease.assignedAt
+    ) {
+      remoteObserverLeases.delete(key);
+    } else if (Game.rooms[lease.targetRoom]) {
+      lease.lastSeenAt = now;
+    }
+  }
+}
+
+function observerCanReplaceScout(sourceRoom: string, targetRoom: string): boolean {
+  const store = ensureRemoteMiningStore();
+  syncRemoteObserverLeases(store);
+  const key = `${sourceRoom}:${targetRoom}`;
+  if (!requestRemoteObservation(targetRoom)) {
+    remoteObserverLeases.delete(key);
+    return false;
+  }
+
+  const task = store[targetRoom];
+  if (!task || task.status === "abandoned" || task.sourceRoom !== sourceRoom) {
+    return false;
+  }
+  let lease = remoteObserverLeases.get(key);
+  if (!lease) {
+    // 满额时直接回退，不淘汰活跃租约来反复重开首次宽限。
+    if (remoteObserverLeases.size >= REMOTE_OBSERVER_LEASE_LIMIT) return false;
+    lease = {
+      sourceRoom,
+      targetRoom,
+      assignedAt: task.assignedAt,
+      firstAcceptedAt: Game.time,
+      lastRequestedAt: Game.time,
+    };
+    remoteObserverLeases.set(key, lease);
+  }
+  lease.lastRequestedAt = Game.time;
+  if (Game.rooms[targetRoom]) lease.lastSeenAt = Game.time;
+  return (
+    (lease.lastSeenAt !== undefined && Game.time - lease.lastSeenAt <= REMOTE_OBSERVER_SCOUT_GRACE) ||
+    Game.time - lease.firstAcceptedAt <= REMOTE_OBSERVER_SCOUT_GRACE
+  );
+}
 
 // Only cardinal neighbours (1/3/5/7) are candidates — diagonal rooms require multi-hop
 // logistics and are excluded to keep CPU and carrier travel time bounded.
@@ -153,8 +261,9 @@ export function getRemoteWorkerConfigName(
 export function getRemoteDefenderConfigName(
   sourceRoom: string,
   targetRoom: string,
+  index: number = 0,
 ): string {
-  return `${sourceRoom}:remoteMine:${targetRoom}:defender:0`;
+  return `${sourceRoom}:remoteMine:${targetRoom}:defender:${index}`;
 }
 
 function isRouteDirect(sourceRoom: string, targetRoom: string): boolean {
@@ -168,10 +277,32 @@ function isRouteDirect(sourceRoom: string, targetRoom: string): boolean {
 function isRoomStatusNormal(roomName: string): boolean {
   return Game.map.getRoomStatus(roomName).status === "normal";
 }
+function getRoomHostileCreeps(room: Room): Creep[] {
+  const ctx = getTickContextService().getRoomContext(room);
+  return ctx ? ctx.getHostileCreeps() : room.find(FIND_HOSTILE_CREEPS);
+}
+
+function getRoomHostileStructures(room: Room): Structure[] {
+  const ctx = getTickContextService().getRoomContext(room);
+  return ctx ? ctx.getHostileStructures() : room.find(FIND_HOSTILE_STRUCTURES);
+}
+
+function getRoomStructures(room: Room): Structure[] {
+  const ctx = getTickContextService().getRoomContext(room);
+  return ctx ? ctx.getStructures() : room.find(FIND_STRUCTURES);
+}
+
+function getRoomContainers(room: Room): StructureContainer[] {
+  const ctx = getTickContextService().getRoomContext(room);
+  if (ctx) return ctx.getContainers();
+  return room.find(FIND_STRUCTURES, {
+    filter: (structure): structure is StructureContainer => structure.structureType === STRUCTURE_CONTAINER,
+  }) as StructureContainer[];
+}
+
 export function getRemoteThreatReason(room: Room): RemoteSuspendReason | null {
   const controller = room.controller;
   const invaderCores = getInvaderCores(room);
-  const hasSupportedCore = invaderCores.some(core => core.level === 0);
 
   if (controller?.owner && !controller.my) {
     return "hostile_owner";
@@ -180,7 +311,7 @@ export function getRemoteThreatReason(room: Room): RemoteSuspendReason | null {
   if (
     controller?.reservation &&
     controller.reservation.username !== getMyUsername() &&
-    !(hasSupportedCore && controller.reservation.username === INVADER_USERNAME)
+    controller.reservation.username !== INVADER_USERNAME
   ) {
     return "hostile_reservation";
   }
@@ -192,9 +323,9 @@ export function getRemoteThreatReason(room: Room): RemoteSuspendReason | null {
     return "hostile_structures";
   }
 
-  const keeperLairs = room.find(FIND_STRUCTURES, {
-    filter: (structure) => structure.structureType === STRUCTURE_KEEPER_LAIR,
-  });
+  const keeperLairs = getRoomStructures(room).filter(
+    structure => structure.structureType === STRUCTURE_KEEPER_LAIR,
+  );
   if (keeperLairs.length > 0) {
     return "source_keeper";
   }
@@ -203,9 +334,9 @@ export function getRemoteThreatReason(room: Room): RemoteSuspendReason | null {
 }
 
 function getInvaderCores(room: Room): StructureInvaderCore[] {
-  return room.find(FIND_HOSTILE_STRUCTURES, {
-    filter: (structure) => structure.structureType === STRUCTURE_INVADER_CORE,
-  }) as StructureInvaderCore[];
+  return getRoomHostileStructures(room).filter(
+    structure => structure.structureType === STRUCTURE_INVADER_CORE,
+  ) as StructureInvaderCore[];
 }
 
 function getSupportedInvaderCore(room: Room): StructureInvaderCore | null {
@@ -220,17 +351,17 @@ function hasActiveInvaderCoreInvulnerability(core: StructureInvaderCore): boolea
 
 function hasInvaderCoreClearanceCapacity(task: RemoteMiningTask): boolean {
   const sourceRoom = Game.rooms[task.sourceRoom];
-  return !!sourceRoom && sourceRoom.energyCapacityAvailable >= REMOTE_INVADER_CORE_MIN_SOURCE_CAPACITY;
+  return !!sourceRoom && creepEnergyCapacity(sourceRoom) >= REMOTE_CORE_BUSTER_MIN_CAPACITY;
 }
 
 function hasNpcInvaderCreep(room: Room): boolean {
-  const hostiles = room.find(FIND_HOSTILE_CREEPS);
-  return hostiles.some(c => (c.owner as { username: string } | undefined)?.username === INVADER_USERNAME);
+  return getRoomHostileCreeps(room).some(
+    c => (c.owner as { username: string } | undefined)?.username === INVADER_USERNAME,
+  );
 }
 
 function hasPlayerHostileCreeps(room: Room): boolean {
-  const hostiles = room.find(FIND_HOSTILE_CREEPS);
-  return hostiles.some(c => {
+  return getRoomHostileCreeps(room).some(c => {
     const username = (c.owner as { username: string } | undefined)?.username;
     return username && username !== INVADER_USERNAME;
   });
@@ -268,26 +399,30 @@ function snapshotCreepHits(
   }
 }
 
-function hasContainersNearSources(task: RemoteMiningTask, room: Room): boolean {
+function getSourceContainers(task: RemoteMiningTask, room: Room): StructureContainer[] {
+  const allContainers = getRoomContainers(room);
+  if (allContainers.length === 0) return [];
+  const sourcePositions: RoomPosition[] = [];
   for (const sourceId of task.sourceIds) {
     const source = Game.getObjectById?.(sourceId as Id<Source>) ?? null;
-    if (!source) continue;
-    const containers = room.find(FIND_STRUCTURES).filter(
-      s =>
-        s.structureType === STRUCTURE_CONTAINER &&
-        Math.abs(s.pos.x - source.pos.x) <= 2 &&
-        Math.abs(s.pos.y - source.pos.y) <= 2,
-    );
-    if (containers.length > 0) return true;
+    if (source) sourcePositions.push(source.pos);
   }
-  return false;
+  if (sourcePositions.length === 0) return [];
+  return allContainers.filter(container =>
+    sourcePositions.some(
+      sourcePos =>
+        Math.abs(container.pos.x - sourcePos.x) <= 2 &&
+        Math.abs(container.pos.y - sourcePos.y) <= 2,
+    ),
+  );
 }
 
 function snapshotContainerHits(
   task: RemoteMiningTask,
   room: Room,
 ): void {
-  if (!task.damageSnapshots && !hasContainersNearSources(task, room)) return;
+  const containers = getSourceContainers(task, room);
+  if (!task.damageSnapshots && containers.length === 0) return;
   if (!task.damageSnapshots) {
     task.damageSnapshots = { creeps: {}, containers: {} };
   }
@@ -295,26 +430,9 @@ function snapshotContainerHits(
   const now = Game.time;
   const validIds = new Set<string>();
 
-  for (const sourceId of task.sourceIds) {
-    const source = Game.getObjectById?.(sourceId as Id<Source>) ?? null;
-    if (!source) continue;
-
-    const containers = room.find(FIND_STRUCTURES).filter(
-      s =>
-        s.structureType === STRUCTURE_CONTAINER &&
-        Math.abs(s.pos.x - source.pos.x) <= 2 &&
-        Math.abs(s.pos.y - source.pos.y) <= 2,
-    ) as StructureContainer[];
-
-    for (const container of containers) {
-      validIds.add(container.id);
-      const prev = snapshots.containers[container.id];
-      if (prev && now - prev.tick >= SNAPSHOT_STALE_TICKS) {
-        snapshots.containers[container.id] = { tick: now, hits: container.hits };
-      } else {
-        snapshots.containers[container.id] = { tick: now, hits: container.hits };
-      }
-    }
+  for (const container of containers) {
+    validIds.add(container.id);
+    snapshots.containers[container.id] = { tick: now, hits: container.hits, ticksToDecay: container.ticksToDecay };
   }
 
   for (const id of Object.keys(snapshots.containers)) {
@@ -340,30 +458,19 @@ function detectPlayerAggression(
     if (creep.hits < prev.hits) return true;
   }
 
-  for (const sourceId of task.sourceIds) {
-    const source = Game.getObjectById?.(sourceId as Id<Source>) ?? null;
-    if (!source) continue;
-
-    const containers = room.find(FIND_STRUCTURES).filter(
-      s =>
-        s.structureType === STRUCTURE_CONTAINER &&
-        Math.abs(s.pos.x - source.pos.x) <= 2 &&
-        Math.abs(s.pos.y - source.pos.y) <= 2,
-    ) as StructureContainer[];
-
-    for (const container of containers) {
-      const prev = snapshots.containers[container.id];
-      if (!prev) continue;
-      if (now - prev.tick >= SNAPSHOT_STALE_TICKS) continue;
-      if (container.hits < prev.hits) {
-        const isOwnedRoom = room.controller?.my === true;
-        const decayInterval = isOwnedRoom ? CONTAINER_DECAY_TIME_OWNED : CONTAINER_DECAY_TIME;
-        const ticksSinceSnapshot = now - prev.tick;
-        const decayIntervals = Math.floor(ticksSinceSnapshot / decayInterval);
-        const expectedDecay = decayIntervals * CONTAINER_DECAY;
-        const actualLoss = prev.hits - container.hits;
-        if (actualLoss > expectedDecay) return true;
-      }
+  for (const container of getSourceContainers(task, room)) {
+    const prev = snapshots.containers[container.id];
+    if (!prev) continue;
+    if (now - prev.tick >= SNAPSHOT_STALE_TICKS) continue;
+    if (container.hits < prev.hits) {
+      const isOwnedRoom = room.controller?.my === true;
+      const decayInterval = isOwnedRoom ? CONTAINER_DECAY_TIME_OWNED : CONTAINER_DECAY_TIME;
+      const ticksSinceSnapshot = now - prev.tick;
+      const firstDecay = prev.ticksToDecay ?? (container.ticksToDecay >= decayInterval - ticksSinceSnapshot ? ticksSinceSnapshot : decayInterval);
+      const decayIntervals = ticksSinceSnapshot >= firstDecay ? 1 + Math.floor((ticksSinceSnapshot - firstDecay) / decayInterval) : 0;
+      const expectedDecay = decayIntervals * CONTAINER_DECAY;
+      const actualLoss = prev.hits - container.hits;
+      if (actualLoss > expectedDecay) return true;
     }
   }
 
@@ -373,7 +480,7 @@ function detectPlayerAggression(
 function getOwnRemoteCreeps(task: RemoteMiningTask): Creep[] {
   const prefix = `${task.sourceRoom}:remoteMine:${task.targetRoom}:`;
   const result: Creep[] = [];
-  for (const creep of Object.values(Game.creeps)) {
+  for (const creep of getTickContextService().getAllCreeps()) {
     const configName = creep.memory.configName;
     if (configName && configName.startsWith(prefix)) {
       result.push(creep);
@@ -385,34 +492,48 @@ function getOwnRemoteCreeps(task: RemoteMiningTask): Creep[] {
 /**
  * Determines whether a remote mining room requires active defense.
  *
- * Player aggression policy: player presence alone, regardless of body parts
- * (ATTACK, RANGED_ATTACK, HEAL, etc.), is NEVER sufficient to trigger a state
- * change. Only observed damage to our creeps or source containers (via hit
- * point snapshots) constitutes player aggression. This is a deliberate design
- * choice to avoid overreacting to passing players who are not attacking us.
+ * 普通外矿沿用受损证据，路过的玩家不触发停产。
+ * 指定常驻防守的外矿只对点名对手的有效近攻、远攻部件提前预警。
  */
-export function getActiveDefenseReason(room: Room, task: RemoteMiningTask): RemoteDefenseReason | null {
+export function getActiveDefenseReason(
+  room: Room,
+  task: RemoteMiningTask,
+  ownCreepsOverride?: Creep[],
+): RemoteDefenseReason | null {
   if (hasNpcInvaderCreep(room)) {
     return "npc_invader";
   }
 
-  const ownCreeps = getOwnRemoteCreeps(task);
+  const enemy = remoteGuardEnemy(task);
+  if (enemy && getRoomHostileCreeps(room).some(c => c.owner?.username === enemy &&
+      (c.getActiveBodyparts(ATTACK) > 0 || c.getActiveBodyparts(RANGED_ATTACK) > 0))) {
+    return "player_aggression";
+  }
 
   // Player present: detect aggression BEFORE updating snapshots so the
   // comparison uses the previous baseline. Damage snapshots are required;
   // player presence alone does not trigger defending.
   if (hasPlayerHostileCreeps(room)) {
+    const ownCreeps = ownCreepsOverride ?? getOwnRemoteCreeps(task);
     const playerAggressive = detectPlayerAggression(task, ownCreeps, room);
 
     snapshotCreepHits(task, ownCreeps);
     snapshotContainerHits(task, room);
+    task.lastSnapshotAt = Game.time;
 
     if (playerAggressive) {
       return "player_aggression";
     }
-  } else {
+  } else if (
+    !task.damageSnapshots ||
+    task.lastSnapshotAt === undefined ||
+    Game.time < task.lastSnapshotAt ||
+    Game.time - task.lastSnapshotAt >= BASELINE_SNAPSHOT_INTERVAL
+  ) {
+    const ownCreeps = ownCreepsOverride ?? getOwnRemoteCreeps(task);
     snapshotCreepHits(task, ownCreeps);
     snapshotContainerHits(task, room);
+    task.lastSnapshotAt = Game.time;
   }
 
   return getSupportedInvaderCore(room) ? "npc_invader_core" : null;
@@ -429,7 +550,7 @@ export function getMyUsername(): string | null {
   if (firstSpawn) {
     return firstSpawn.owner.username;
   }
-  const firstCreep = Object.values(Game.creeps)[0];
+  const firstCreep = getTickContextService().getAllCreeps()[0];
   if (firstCreep) {
     return firstCreep.owner.username;
   }
@@ -439,7 +560,7 @@ export function getMyUsername(): string | null {
 function countSourceRoomRemotes(store: Record<string, RemoteMiningTask>, sourceRoom: string): number {
   let count = 0;
   for (const task of Object.values(store)) {
-    if (task.sourceRoom === sourceRoom && (task.status === "active" || task.status === "scouting")) {
+    if (task.sourceRoom === sourceRoom && task.status !== "abandoned") {
       count++;
     }
   }
@@ -447,6 +568,10 @@ function countSourceRoomRemotes(store: Record<string, RemoteMiningTask>, sourceR
 }
 
 export function upsertScoutConfig(sourceRoom: string, targetRoom: string): void {
+  if (observerCanReplaceScout(sourceRoom, targetRoom)) {
+    removeScoutConfigAndSpawnQueues(sourceRoom, targetRoom);
+    return;
+  }
   const configName = getRemoteMiningScoutConfigName(sourceRoom, targetRoom);
   getCreepConfigService().upsert(configName, "scout", [targetRoom], sourceRoom);
 }
@@ -460,7 +585,7 @@ function removeScoutConfig(sourceRoom: string, targetRoom: string): void {
   if (liveCreeps.length > 0) {
     const config = creepConfigs.get(configName);
     if (config) {
-      delete config.roomName;
+      getCreepConfigService().detachSpawn(configName);
     }
   } else {
     creepConfigs.remove(configName);
@@ -480,7 +605,7 @@ function removeScoutFromSpawnQueues(sourceRoom: string, targetRoom: string): voi
     if (!queue || queue.length === 0) {
       continue;
     }
-    spawn.memory.spawnList = queue.filter(name => name !== configName);
+    replaceSpawnQueue(spawn, queue.filter(name => name !== configName));
   }
 }
 
@@ -488,7 +613,7 @@ function abandonTask(
   task: RemoteMiningTask,
   reason: "not_dual_source" | "unsafe" | "not_normal" | "not_direct" | "scout_timeout" | "owned_room",
 ): void {
-  task.status = "abandoned";
+  taskLifecycle.transition(task, "abandoned");
   task.abandonedReason = reason;
   task.updatedAt = Game.time;
   task.nextRetryAt = Game.time + 5000;
@@ -497,74 +622,82 @@ function abandonTask(
 function processScoutLifecycle(store: Record<string, RemoteMiningTask>, config: RemoteMiningConfig): void {
   const now = Game.time;
 
-  for (const task of Object.values(store)) {
-    if (task.status !== "scouting") {
-      continue;
+  const scouting = Object.values(store).filter(task => task.status === "scouting");
+  for (const task of orderOutboundWork("remoteMining", scouting, (a, b) => a.assignedAt - b.assignedAt)) {
+    runIsolatedRoomOperation("processScoutLifecycle", `${task.sourceRoom}:${task.targetRoom}`, () => {
+    const blocker = remoteSourceBlocker(task.sourceRoom);
+    if (blocker) {
+      suspendRemoteTask(task, blocker);
+      removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
+      return 0 as const;
     }
 
     if (now - task.assignedAt > config.scoutTimeout) {
       abandonTask(task, "scout_timeout");
       removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
       removeScoutConfig(task.sourceRoom, task.targetRoom);
-      continue;
+      return 0 as const;
     }
 
     upsertScoutConfig(task.sourceRoom, task.targetRoom);
 
     const visibleRoom = Game.rooms[task.targetRoom];
     if (!visibleRoom) {
-      continue;
+      return 0 as const;
     }
 
     if (!isRouteDirect(task.sourceRoom, task.targetRoom)) {
       abandonTask(task, "not_direct");
       removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
       removeScoutConfig(task.sourceRoom, task.targetRoom);
-      continue;
+      return 0 as const;
     }
 
     if (!isRoomStatusNormal(task.targetRoom)) {
       abandonTask(task, "not_normal");
       removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
       removeScoutConfig(task.sourceRoom, task.targetRoom);
-      continue;
+      return 0 as const;
     }
 
     const sources = visibleRoom.find(FIND_SOURCES);
-    if (sources.length !== 2) {
+    if (!canMineSourceCount(task.sourceRoom, sources.length)) {
       abandonTask(task, "not_dual_source");
       removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
       removeScoutConfig(task.sourceRoom, task.targetRoom);
-      continue;
+      return 0 as const;
     }
 
     if (visibleRoom.controller?.my) {
       abandonTask(task, "owned_room");
       removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
       removeScoutConfig(task.sourceRoom, task.targetRoom);
-      continue;
+      return 0 as const;
     }
 
     if (!isRemoteRoomSafe(visibleRoom)) {
       abandonTask(task, "unsafe");
       removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
       removeScoutConfig(task.sourceRoom, task.targetRoom);
-      continue;
+      return 0 as const;
     }
 
-    task.status = "active";
+    taskLifecycle.transition(task, "active");
     task.sourceIds = sources.map((s) => s.id);
     task.updatedAt = now;
     task.lastVerifiedAt = now;
 
     removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
     removeScoutConfig(task.sourceRoom, task.targetRoom);
+  
+      return 0 as const;
+    });
   }
 }
 
 // ─── Remote road/container construction ─────────────────────────────
 
-const GLOBAL_SITE_SOFT_CAP = 95;
+const GLOBAL_SITE_SOFT_CAP = 75;
 const REMOTE_ROAD_PATH_MAX_OPS = 10000;
 const REMOTE_ROAD_PATH_MAX_ROOMS = 16;
 
@@ -707,9 +840,37 @@ function hasContainerNearPosition(
   return sites.length > 0;
 }
 
+function getActiveEntranceLinkPosForRemote(
+  sourceRoom: Room,
+  path: readonly RoomPosition[],
+): RoomPosition | null {
+  const markers = Memory.data?.roomPlanner?.[sourceRoom.name]?.layout?.[REMOTE_ENTRANCE_LINK_LAYOUT_KEY];
+  if (!markers || markers.length === 0) return null;
+  const ctx = getTickContextService().getRoomContext(sourceRoom);
+  const links = ctx?.getLinks() ?? [];
+  if (!sourceRoom.storage || !links.some(link => link.isActive() && link.pos.getRangeTo(sourceRoom.storage!.pos) <= 2)) {
+    return null;
+  }
+  const homeExit = path.find(
+    pos => pos.roomName === sourceRoom.name && (pos.x === 0 || pos.x === 49 || pos.y === 0 || pos.y === 49),
+  );
+  if (!homeExit) return null;
+  const matched = links.find(
+    link =>
+      link.isActive() &&
+      markers.some(marker => marker.x === link.pos.x && marker.y === link.pos.y) &&
+      link.pos.getRangeTo(homeExit) <= 6,
+  );
+  return matched?.pos ?? null;
+}
+
 function generateRoadPlan(
   task: RemoteMiningTask,
-): { positions: Array<{ x: number; y: number; roomName: string }>; containers: Record<string, { x: number; y: number; roomName: string }> } | null {
+): {
+  positions: Array<{ x: number; y: number; roomName: string }>;
+  containers: Record<string, { x: number; y: number; roomName: string }>;
+  sourceDistances: Record<string, number>;
+} | null {
   const sourceRoom = Game.rooms[task.sourceRoom];
   if (!sourceRoom) {
     return null;
@@ -722,6 +883,7 @@ function generateRoadPlan(
 
   const allPositions: Array<{ x: number; y: number; roomName: string }> = [];
   const containers: Record<string, { x: number; y: number; roomName: string }> = {};
+  const sourceDistances: Record<string, number> = {};
   // Track planned road positions from earlier source paths so later paths prefer them
   const plannedKeys = new Set<string>();
   // Track container tiles claimed by earlier sources so close neighbours get distinct containers
@@ -758,7 +920,8 @@ function generateRoadPlan(
       return cm;
     };
 
-    const result = PathFinder.search(
+    if (!hasPlanningCpuHeadroom()) return null;
+    const result = searchPlanningPath(
       startPos,
       { pos: source.pos, range: 1 },
       {
@@ -774,13 +937,25 @@ function generateRoadPlan(
       return null;
     }
 
+    let targetSteps = 0;
     for (const pos of result.path) {
       if (pos.roomName === task.targetRoom) {
+        targetSteps++;
         const key = `${pos.x}:${pos.y}`;
         plannedKeys.add(key);
         allPositions.push({ x: pos.x, y: pos.y, roomName: pos.roomName });
       }
     }
+
+    const entranceLinkPos = getActiveEntranceLinkPosForRemote(sourceRoom, result.path);
+    const homeExit = entranceLinkPos
+      ? result.path.find(
+          pos => pos.roomName === sourceRoom.name && (pos.x === 0 || pos.x === 49 || pos.y === 0 || pos.y === 49),
+        )
+      : undefined;
+    sourceDistances[sourceId] = entranceLinkPos && homeExit
+      ? Math.max(1, targetSteps + entranceLinkPos.getRangeTo(homeExit) + 1)
+      : Math.max(1, result.path.length);
 
     const containerPos = selectContainerPosition(source, allPositions, plannedContainerKeys);
     if (containerPos) {
@@ -800,7 +975,16 @@ function generateRoadPlan(
     }
   }
 
-  return { positions: deduped, containers };
+  return { positions: deduped, containers, sourceDistances };
+}
+
+let roadPlanningGame: Game | undefined;
+let roadPlanningTick = -1;
+let roadPlanningCursor = 0;
+
+function isRoadPlanDue(task: RemoteMiningTask, config: RemoteMiningConfig): boolean {
+  return !task.roadPlan || Game.time < task.roadPlan.generatedAt ||
+    Game.time - task.roadPlan.generatedAt >= config.roadInterval;
 }
 
 export function processRemoteConstruction(
@@ -811,22 +995,61 @@ export function processRemoteConstruction(
     return;
   }
 
+  const activePositions = new Set(Object.values(store).filter(task => task.status !== "abandoned").flatMap(task => [
+    ...(task.roadPlan?.positions ?? []), ...Object.values(task.containerPositions ?? {})
+  ]).map(pos => `${pos.roomName}:${pos.x}:${pos.y}`));
+  const sitesByPosition = new Map<string, ConstructionSite[]>();
+  for (const site of Object.values(Game.constructionSites ?? {})) {
+    const key = `${site.pos.roomName}:${site.pos.x}:${site.pos.y}`;
+    const entries = sitesByPosition.get(key) ?? [];
+    entries.push(site);
+    sitesByPosition.set(key, entries);
+  }
+  for (const task of Object.values(store).filter(task => task.status === "abandoned")) {
+    runIsolatedRoomOperation("processRemoteConstruction", `${task.sourceRoom}:${task.targetRoom}`, () => {
+    for (const pos of [...(task.roadPlan?.positions ?? []), ...Object.values(task.containerPositions ?? {})]) {
+      if (Game.rooms[pos.roomName]?.controller?.my || activePositions.has(`${pos.roomName}:${pos.x}:${pos.y}`)) continue;
+      for (const site of sitesByPosition.get(`${pos.roomName}:${pos.x}:${pos.y}`) ?? []) {
+        if (site.structureType === STRUCTURE_ROAD || site.structureType === STRUCTURE_CONTAINER) site.remove();
+      }
+    }
+  
+      return 0 as const;
+    });
+  }
   const globalSiteCount = Object.keys(Game.constructionSites ?? {}).length;
   if (globalSiteCount >= GLOBAL_SITE_SOFT_CAP) {
     return;
   }
 
-  for (const task of Object.values(store)) {
-    if (task.status !== "active") continue;
+  const tasks = Object.values(store);
+  const candidates = tasks.filter(task => task.status === "active" && task.sourceIds.length > 0)
+    .sort((left, right) => left.targetRoom.localeCompare(right.targetRoom));
+  if (Game.time < roadPlanningTick || (Game.time === roadPlanningTick && roadPlanningGame !== Game)) {
+    roadPlanningCursor = 0;
+  }
+  roadPlanningGame = Game;
+  roadPlanningTick = Game.time;
+  let selectedTask: RemoteMiningTask | undefined;
+  // 失败也推进游标；没有视野的任务不抢名额。延后不消费 generatedAt。
+  for (let offset = 0; offset < candidates.length; offset += 1) {
+    const task = candidates[(roadPlanningCursor + offset) % candidates.length];
+    if (Game.rooms[task.sourceRoom] && Game.rooms[task.targetRoom] &&
+        !Game.rooms[task.targetRoom].controller?.my && isRoadPlanDue(task, config)) {
+      selectedTask = task;
+      break;
+    }
+  }
+
+  for (const task of tasks) {
+    const isolationResult = runIsolatedRoomOperation("processRemoteConstruction", `${task.sourceRoom}:${task.targetRoom}`, () => {
+    if (task.status !== "active") return 0 as const;
 
     const visibleTarget = Game.rooms[task.targetRoom];
-    if (visibleTarget && visibleTarget.controller?.my) continue;
+    if (visibleTarget && visibleTarget.controller?.my) return 0 as const;
 
-    const needsPlan = !task.roadPlan ||
-      (task.roadPlan.generatedAt <= Game.time && Game.time - task.roadPlan.generatedAt >= config.roadInterval) ||
-      Game.time < task.roadPlan.generatedAt;
-
-    if (needsPlan && task.sourceIds.length > 0) {
+    if (task === selectedTask && claimHeavyPlanningSlot()) {
+      roadPlanningCursor = candidates.indexOf(task) + 1;
       const plan = generateRoadPlan(task);
       if (plan) {
         task.roadPlan = {
@@ -834,6 +1057,7 @@ export function processRemoteConstruction(
           generatedAt: Game.time,
         };
         task.containerPositions = plan.containers;
+        task.sourceDistances = plan.sourceDistances;
       }
     }
 
@@ -854,7 +1078,7 @@ export function processRemoteConstruction(
 
     const hasRoads = !!task.roadPlan && task.roadPlan.positions.length > 0;
     const hasContainers = !!task.containerPositions && Object.keys(task.containerPositions).length > 0;
-    if (!hasRoads && !hasContainers) continue;
+    if (!hasRoads && !hasContainers) return 0 as const;
 
     let sitesPlaced = 0;
     let globalRemaining = GLOBAL_SITE_SOFT_CAP - Object.keys(Game.constructionSites ?? {}).length;
@@ -892,7 +1116,7 @@ export function processRemoteConstruction(
           sitesPlaced++;
           globalRemaining--;
         } else if (code === ERR_FULL) {
-          return;
+          { return 2 as const; }
         }
       }
     }
@@ -914,42 +1138,44 @@ export function processRemoteConstruction(
         sitesPlaced++;
         globalRemaining--;
       } else if (code === ERR_FULL) {
-        return;
+        { return 2 as const; }
       }
     }
+  
+      return 0 as const;
+    });
+    if (isolationResult === 2) return;
   }
 }
 
 // ─── Config lifecycle ────────────────────────────────────────────
 
-// RCL7 is the minimum for remote mining — below that the room lacks the infrastructure
-// to support cross-room logistics (terminal, factory, enough spawn capacity for large haulers).
 function isSourceRoomValidForRemote(sourceRoomName: string): boolean {
   const room = Game.rooms[sourceRoomName];
-  if (!room) return false;
-  if (!room.controller || !room.controller.my) return false;
-  return room.controller.level >= 7;
+  if (!room?.controller?.my) return false;
+  return room.controller.level >= 7 || earlyRemoteMiningEnabled(sourceRoomName);
 }
 
-function isRemoteManagedConfig(configName: string, sourceRoom: string, targetRoom: string): boolean {
-  const prefix = `${sourceRoom}:remoteMine:${targetRoom}:`;
-  if (!configName.startsWith(prefix)) return false;
-  const suffix = configName.slice(prefix.length);
-  return suffix.startsWith("harvester:") || suffix.startsWith("carrier:") || suffix.startsWith("reserver:");
+/** 开新线要先有本地采运；已有矿线在本地换班期间仍能回货。 */
+function canOpenRemoteFrom(room: Room): boolean {
+  if (!isSourceRoomValidForRemote(room.name)) return false;
+  if (room.controller!.level >= 7) return true;
+  const tickContext = getTickContextService();
+  if (!tickContext.getPrimarySpawnByRoom(room.name)) return false;
+  const residents = tickContext.getCreepsByRoom(room.name).filter(creep =>
+    !creep.spawning && (!creep.memory.configName || creep.memory.configName.startsWith(room.name + ":")));
+  return residents.some(creep => creep.memory.role === "harvester" || creep.memory.role === "miner") &&
+    residents.some(creep => creep.memory.role === "carrier");
 }
 
-function discoverStaleConfigNames(sourceRoom: string, targetRoom: string): string[] {
-  const prefix = `${sourceRoom}:remoteMine:${targetRoom}:`;
-  const creepConfigs = getCreepConfigService();
-  const allConfigs = creepConfigs.list(prefix);
-  const staleNames: string[] = [];
-  for (const configName of Object.keys(allConfigs)) {
-    const suffix = configName.slice(prefix.length);
-    if (suffix.startsWith("harvester:") || suffix.startsWith("carrier:") || suffix.startsWith("reserver:")) {
-      staleNames.push(configName);
-    }
-  }
-  return staleNames;
+function canMineSourceCount(home: string, count: number): boolean {
+  return count === 2 || (count === 1 && (Game.rooms[home]?.controller?.level ?? 8) < 7);
+}
+
+function remoteSourceBlocker(roomName: string): "source_room_invalid" | "source_room_defense_mode" | undefined {
+  if (!isSourceRoomValidForRemote(roomName)) return "source_room_invalid";
+  if (!canStartOutboundMission(roomName, "income", "remoteMining")) return "source_room_defense_mode";
+  return undefined;
 }
 
 function removeRemoteConfig(configName: string): void {
@@ -960,7 +1186,7 @@ function removeRemoteConfig(configName: string): void {
   if (liveCreeps.length > 0) {
     const config = creepConfigs.get(configName);
     if (config) {
-      delete config.roomName;
+      getCreepConfigService().detachSpawn(configName);
     }
   } else {
     creepConfigs.remove(configName);
@@ -976,79 +1202,29 @@ function removeReserverConfig(sourceRoom: string, targetRoom: string): void {
     if (!queue || queue.length === 0) continue;
     const idx = queue.indexOf(configName);
     if (idx >= 0) {
-      queue.splice(idx, 1);
+      replaceSpawnQueue(spawn, queue.filter((_, index) => index !== idx));
     }
   }
 }
 
-function removeRemotePrefixFromSpawnQueues(
-  sourceRoom: string,
-  targetRoom: string,
-): void {
-  const tickContext = getTickContextService();
-  for (const spawn of tickContext.getSpawnsByRoom(sourceRoom)) {
+/** 收入单位与全体队员共用配置、队列清理；侦察由独立的观察租约管理。 */
+function cleanupRemoteConfigs(task: RemoteMiningTask, scope: "income" | "all" = "income"): void {
+  const prefix = `${task.sourceRoom}:remoteMine:${task.targetRoom}:`;
+  const matches = (name: string): boolean => {
+    if (!name.startsWith(prefix)) return false;
+    const suffix = name.slice(prefix.length);
+    const marker = suffix.indexOf(":");
+    if (marker < 0) return false;
+    const job = suffix.slice(0, marker);
+    return job === "harvester" || job === "carrier" || job === "reserver" ||
+      (scope === "all" && (job === "worker" || job === "defender"));
+  };
+  for (const spawn of getTickContextService().getSpawnsByRoom(task.sourceRoom)) {
     const queue = spawn.memory.spawnList;
-    if (!queue || queue.length === 0) continue;
-    spawn.memory.spawnList = queue.filter(
-      name => !isRemoteManagedConfig(name, sourceRoom, targetRoom),
-    );
+    if (queue?.some(matches)) replaceSpawnQueue(spawn, queue.filter(name => !matches(name)));
   }
-}
-
-function cleanupRemoteConfigs(
-  task: RemoteMiningTask,
-): void {
-  const staleNames = discoverStaleConfigNames(task.sourceRoom, task.targetRoom);
-  removeRemotePrefixFromSpawnQueues(task.sourceRoom, task.targetRoom);
-  for (const configName of staleNames) {
-    removeRemoteConfig(configName);
-  }
-}
-
-function isRemoteAllManagedConfig(configName: string, sourceRoom: string, targetRoom: string): boolean {
-  const prefix = `${sourceRoom}:remoteMine:${targetRoom}:`;
-  if (!configName.startsWith(prefix)) return false;
-  const suffix = configName.slice(prefix.length);
-  return suffix.startsWith("harvester:") || suffix.startsWith("carrier:") || suffix.startsWith("reserver:") ||
-    suffix.startsWith("worker:") || suffix.startsWith("defender:");
-}
-
-function discoverAllStaleConfigNames(sourceRoom: string, targetRoom: string): string[] {
-  const prefix = `${sourceRoom}:remoteMine:${targetRoom}:`;
-  const creepConfigs = getCreepConfigService();
-  const allConfigs = creepConfigs.list(prefix);
-  const staleNames: string[] = [];
-  for (const configName of Object.keys(allConfigs)) {
-    const suffix = configName.slice(prefix.length);
-    if (suffix.startsWith("harvester:") || suffix.startsWith("carrier:") || suffix.startsWith("reserver:") ||
-      suffix.startsWith("worker:") || suffix.startsWith("defender:")) {
-      staleNames.push(configName);
-    }
-  }
-  return staleNames;
-}
-
-function removeAllRemotePrefixFromSpawnQueues(
-  sourceRoom: string,
-  targetRoom: string,
-): void {
-  const tickContext = getTickContextService();
-  for (const spawn of tickContext.getSpawnsByRoom(sourceRoom)) {
-    const queue = spawn.memory.spawnList;
-    if (!queue || queue.length === 0) continue;
-    spawn.memory.spawnList = queue.filter(
-      name => !isRemoteAllManagedConfig(name, sourceRoom, targetRoom),
-    );
-  }
-}
-
-function cleanupAllRemoteConfigs(
-  task: RemoteMiningTask,
-): void {
-  const staleNames = discoverAllStaleConfigNames(task.sourceRoom, task.targetRoom);
-  removeAllRemotePrefixFromSpawnQueues(task.sourceRoom, task.targetRoom);
-  for (const configName of staleNames) {
-    removeRemoteConfig(configName);
+  for (const name of Object.keys(getCreepConfigService().list(prefix))) {
+    if (matches(name)) removeRemoteConfig(name);
   }
 }
 
@@ -1077,7 +1253,7 @@ function reconcileStaleCarrierConfigs(task: RemoteMiningTask): void {
       if (!queue || queue.length === 0) continue;
       const idx = queue.indexOf(configName);
       if (idx >= 0) {
-        queue.splice(idx, 1);
+        replaceSpawnQueue(spawn, queue.filter((_, index) => index !== idx));
       }
     }
 
@@ -1086,7 +1262,7 @@ function reconcileStaleCarrierConfigs(task: RemoteMiningTask): void {
     if (liveCreeps.length > 0) {
       const config = creepConfigs.get(configName);
       if (config) {
-        delete config.roomName;
+        getCreepConfigService().detachSpawn(configName);
       }
     } else {
       creepConfigs.remove(configName);
@@ -1096,18 +1272,20 @@ function reconcileStaleCarrierConfigs(task: RemoteMiningTask): void {
 
 function upsertHarvesterConfigs(task: RemoteMiningTask): void {
   const creepConfigs = getCreepConfigService();
+  const home = Game.rooms[task.sourceRoom];
+  // 常规跨房矿工要 750 能量；小房按实际容量出采矿体，避免它卡住整个出生队列。
+  const body = home && creepEnergyCapacity(home) < 5 * (BODYPART_COST[WORK] + BODYPART_COST[MOVE])
+    ? getHarvesterBody(home) : undefined;
   for (const sourceId of task.sourceIds) {
     const configName = getRemoteMiningHarvesterConfigName(
       task.sourceRoom,
       task.targetRoom,
       sourceId,
     );
-    creepConfigs.upsert(
-      configName,
-      "colonizerHarvester",
-      [task.targetRoom, sourceId],
-      task.sourceRoom,
-    );
+    creepConfigs.set(configName, {
+      role: "colonizerHarvester", args: [task.targetRoom, sourceId], roomName: task.sourceRoom,
+      ...(body ? { body } : {}),
+    });
   }
 }
 
@@ -1134,6 +1312,9 @@ function upsertReserverConfig(task: RemoteMiningTask, config: RemoteMiningConfig
   const creepConfigs = getCreepConfigService();
   const myUsername = getMyUsername();
 
+  if ((creepEnergyCapacity(Game.rooms[task.sourceRoom]) ?? 0) < 1300) {
+    removeReserverConfig(task.sourceRoom, task.targetRoom); return;
+  }
   const visibleTarget = Game.rooms[task.targetRoom];
   if (visibleTarget) {
     const controller = visibleTarget.controller;
@@ -1141,7 +1322,7 @@ function upsertReserverConfig(task: RemoteMiningTask, config: RemoteMiningConfig
       removeReserverConfig(task.sourceRoom, task.targetRoom);
       return;
     }
-    if (controller?.reservation && controller.reservation.username !== myUsername) {
+    if (controller?.reservation && controller.reservation.username !== myUsername && controller.reservation.username !== "Invader") {
       removeReserverConfig(task.sourceRoom, task.targetRoom);
       return;
     }
@@ -1163,43 +1344,80 @@ function upsertReserverConfig(task: RemoteMiningTask, config: RemoteMiningConfig
   );
 }
 
-function remoteNeedsInfrastructureWorker(task: RemoteMiningTask): boolean {
-  if (task.status !== "active") return false;
-
-  const targetRoom = Game.rooms[task.targetRoom];
-  if (!targetRoom) return false;
-
-  for (const sourceId of task.sourceIds) {
-    const source = Game.getObjectById?.(sourceId as Id<Source>) ?? null;
-    if (!source) continue;
-
-    const containers = targetRoom.find(FIND_STRUCTURES).filter(s =>
-      s.structureType === STRUCTURE_CONTAINER &&
-      Math.abs(s.pos.x - source.pos.x) <= 2 &&
-      Math.abs(s.pos.y - source.pos.y) <= 2 &&
-      s.hits / s.hitsMax < 0.30,
-    );
-    if (containers.length > 0) return true;
-
-    const sites = targetRoom.find(FIND_CONSTRUCTION_SITES).filter(s =>
-      s.structureType === STRUCTURE_CONTAINER &&
-      (s as ConstructionSite).my &&
-      Math.abs(s.pos.x - source.pos.x) <= 2 &&
-      Math.abs(s.pos.y - source.pos.y) <= 2,
-    );
-    if (sites.length > 0) return true;
+function isOwnedRemoteContainer(
+  structure: Structure,
+  roomName: string,
+  task: RemoteMiningTask | undefined,
+  plannedContainerKeys: Set<string>,
+  sourcePositions: readonly RoomPosition[],
+): boolean {
+  if (!task || !structure.pos) return false;
+  if (plannedContainerKeys.has(`${structure.pos.x}:${structure.pos.y}`)) {
+    return true;
   }
+  return sourcePositions.some(
+    sourcePos =>
+      sourcePos.roomName === roomName &&
+      Math.abs(structure.pos.x - sourcePos.x) <= 2 &&
+      Math.abs(structure.pos.y - sourcePos.y) <= 2,
+  );
+}
+
+/** 外矿派工与 worker 使用同一份目标范围：己方工地/建筑、计划内道路，以及我方矿点容器。 */
+export function getRemoteInfrastructureWork(
+  room: Room,
+  task: RemoteMiningTask | undefined = Memory.data?.remoteMining?.[room.name],
+) {
+  const context = getTickContextService().getRoomContext(room);
+  const sites = context?.getConstructionSites() ?? room.find(FIND_CONSTRUCTION_SITES);
+  const structures = context?.getStructures() ?? room.find(FIND_STRUCTURES);
 
   const plannedRoadKeys = new Set(
-    (task.roadPlan?.positions ?? [])
-      .filter(pos => pos.roomName === task.targetRoom)
+    (task?.roadPlan?.positions ?? [])
+      .filter(pos => pos.roomName === room.name)
       .map(pos => `${pos.x}:${pos.y}`),
   );
-  return targetRoom.find(FIND_CONSTRUCTION_SITES).some(site =>
-    site.my &&
-    site.structureType === STRUCTURE_ROAD &&
-    plannedRoadKeys.has(`${site.pos.x}:${site.pos.y}`),
+  const plannedContainerKeys = new Set(
+    Object.values(task?.containerPositions ?? {})
+      .filter(pos => pos.roomName === room.name)
+      .map(pos => `${pos.x}:${pos.y}`),
   );
+  const sourcePositions: RoomPosition[] = [];
+  for (const sourceId of task?.sourceIds ?? []) {
+    const source = Game.getObjectById?.(sourceId as Id<Source>);
+    if (source?.pos) sourcePositions.push(source.pos);
+  }
+
+  return {
+    sites: sites.filter(site => site.my),
+    damaged: structures.filter(structure => {
+      if (structure.hits >= structure.hitsMax) return false;
+      if ("my" in structure && structure.my === true) return true;
+      if (structure.structureType === STRUCTURE_ROAD) {
+        return !!structure.pos && plannedRoadKeys.has(`${structure.pos.x}:${structure.pos.y}`);
+      }
+      if (structure.structureType === STRUCTURE_CONTAINER) {
+        return isOwnedRemoteContainer(structure, room.name, task, plannedContainerKeys, sourcePositions);
+      }
+      return false;
+    }),
+  };
+}
+
+function remoteNeedsInfrastructureWorker(task: RemoteMiningTask): boolean {
+  const room = Game.rooms[task.targetRoom];
+  if (task.status !== "active" || !room) return false;
+  const { sites, damaged } = getRemoteInfrastructureWork(room, task);
+  if (sites.length > 0) return true;
+  if (damaged.length === 0) return false;
+
+  // 在岗维护工顺手把全部结构修到满血；无现役维护工时按 80% 磨损滞回触发，避免道路轻微衰减就频繁出兵。
+  const workerName = getRemoteWorkerConfigName(task.sourceRoom, task.targetRoom);
+  const hasLiveWorker = getTickContextService().getCreepsByConfigName(workerName).length > 0;
+  if (hasLiveWorker) {
+    return true;
+  }
+  return damaged.some(structure => structure.hits <= structure.hitsMax * REMOTE_WORKER_DISPATCH_HITS_RATIO);
 }
 
 function upsertRemoteWorkerConfig(task: RemoteMiningTask): void {
@@ -1222,13 +1440,13 @@ function removeRemoteWorkerConfig(sourceRoom: string, targetRoom: string): void 
     if (!queue || queue.length === 0) continue;
     const idx = queue.indexOf(configName);
     if (idx >= 0) {
-      queue.splice(idx, 1);
+      replaceSpawnQueue(spawn, queue.filter((_, index) => index !== idx));
     }
   }
 }
 
-function upsertRemoteDefenderConfig(task: RemoteMiningTask): void {
-  const configName = getRemoteDefenderConfigName(task.sourceRoom, task.targetRoom);
+function upsertRemoteDefenderConfig(task: RemoteMiningTask, index: number = 0): void {
+  const configName = getRemoteDefenderConfigName(task.sourceRoom, task.targetRoom, index);
   getCreepConfigService().upsert(
     configName,
     "remoteDefender",
@@ -1237,15 +1455,39 @@ function upsertRemoteDefenderConfig(task: RemoteMiningTask): void {
   );
 }
 
-function removeRemoteDefenderConfig(sourceRoom: string, targetRoom: string): void {
-  const configName = getRemoteDefenderConfigName(sourceRoom, targetRoom);
-  removeRemoteConfig(configName);
+function reconcileDefenseDefenders(task: RemoteMiningTask, visibleTarget: Room | undefined): void {
+  upsertRemoteDefenderConfig(task, 0);
+  if (
+    task.defenseReason === "npc_invader" &&
+    visibleTarget &&
+    assessRemoteThreat(visibleTarget, task).needsReinforcement
+  ) {
+    upsertRemoteDefenderConfig(task, 1);
+  } else {
+    removeRemoteDefenderConfig(task.sourceRoom, task.targetRoom, 1);
+  }
+}
+
+function reconcileActiveDefender(task: RemoteMiningTask): void {
+  removeRemoteDefenderConfig(task.sourceRoom, task.targetRoom, 1);
+  if (remoteGuardEnemy(task)) upsertRemoteDefenderConfig(task, 0);
+  else removeRemoteDefenderConfig(task.sourceRoom, task.targetRoom, 0);
+}
+
+function removeRemoteDefenderConfig(sourceRoom: string, targetRoom: string, index?: number): void {
+  const indices = index === undefined ? [0, 1] : [index];
+  const names = new Set(indices.map(idx => getRemoteDefenderConfigName(sourceRoom, targetRoom, idx)));
+  for (const configName of names) {
+    removeRemoteConfig(configName);
+  }
 
   const tickContext = getTickContextService();
   for (const spawn of tickContext.getSpawnsByRoom(sourceRoom)) {
     const queue = spawn.memory.spawnList;
     if (!queue || queue.length === 0) continue;
-    spawn.memory.spawnList = queue.filter(name => name !== configName);
+    if (queue.some(name => names.has(name))) {
+      replaceSpawnQueue(spawn, queue.filter(name => !names.has(name)));
+    }
   }
 }
 
@@ -1254,11 +1496,12 @@ function clearRemoteDefenseState(task: RemoteMiningTask): void {
   delete task.lastDefenseThreatAt;
   delete task.defenseReason;
   delete task.lastDefenseSafeAt;
+  delete task.lastSnapshotAt;
   delete task.damageSnapshots;
 }
 
 function enterRemoteDefense(task: RemoteMiningTask, reason: RemoteDefenseReason): void {
-  task.status = "defending";
+  taskLifecycle.transition(task, "defending");
   task.defendingSince = task.defendingSince ?? Game.time;
   task.lastDefenseThreatAt = Game.time;
   task.defenseReason = reason;
@@ -1271,7 +1514,7 @@ function enterRemoteDefense(task: RemoteMiningTask, reason: RemoteDefenseReason)
 }
 
 function suspendRemoteTask(task: RemoteMiningTask, reason: RemoteSuspendReason | string): void {
-  task.status = "suspended";
+  taskLifecycle.transition(task, "suspended");
   task.suspendReason = reason;
   task.suspendedAt = Game.time;
   task.lastThreatAt = Game.time;
@@ -1295,85 +1538,110 @@ function maintainInvaderCoreClearance(
   if (hasActiveInvaderCoreInvulnerability(core)) {
     removeRemoteDefenderConfig(task.sourceRoom, task.targetRoom);
   } else {
-    upsertRemoteDefenderConfig(task);
+    upsertRemoteDefenderConfig(task, 0);
+    removeRemoteDefenderConfig(task.sourceRoom, task.targetRoom, 1);
   }
 }
 
 function suspendInvaderCoreForInsufficientCapacity(task: RemoteMiningTask): void {
   suspendRemoteTask(task, "invader_core_insufficient_capacity");
-  cleanupAllRemoteConfigs(task);
-  removeRemoteWorkerConfig(task.sourceRoom, task.targetRoom);
-  removeRemoteDefenderConfig(task.sourceRoom, task.targetRoom);
+  cleanupRemoteConfigs(task, "all");
+}
+
+function indexRemoteCreepsByTaskKey(): Map<string, Creep[]> {
+  const byTask = new Map<string, Creep[]>();
+  for (const creep of getTickContextService().getAllCreeps()) {
+    const configName = creep.memory?.configName;
+    if (!configName || !configName.includes(":remoteMine:")) continue;
+    const parts = configName.split(":");
+    if (parts.length < 4 || parts[1] !== "remoteMine") continue;
+    const key = `${parts[0]}:${parts[2]}`;
+    const list = byTask.get(key);
+    if (list) list.push(creep);
+    else byTask.set(key, [creep]);
+  }
+  return byTask;
 }
 
 export function processRemoteConfigLifecycle(
   store: Record<string, RemoteMiningTask>,
   config: RemoteMiningConfig,
 ): void {
+  const remoteCreepsByTask = indexRemoteCreepsByTaskKey();
   for (const task of Object.values(store)) {
+    const taskOwnCreeps = remoteCreepsByTask.get(`${task.sourceRoom}:${task.targetRoom}`) ?? [];
+    runIsolatedRoomOperation("processRemoteConfigLifecycle", `${task.sourceRoom}:${task.targetRoom}`, () => {
+    if (task.status !== "active" || !Game.rooms[task.targetRoom]) delete task.workerIdleSince;
     if (task.status === "scouting") {
-      continue;
+      return 0 as const;
     }
 
     if (task.status === "abandoned") {
-      cleanupAllRemoteConfigs(task);
-      removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
-      continue;
+      if (isDue("remoteMining.abandonedGc", 50) || task.updatedAt === Game.time) {
+        cleanupRemoteConfigs(task, "all");
+        removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
+      }
+      return 0 as const;
     }
 
     // If a visible target room is owned by me, it must never be a remote mining target.
     // Abandon the task and clean up all remote configs/spawn entries regardless of current status.
     const earlyVisibleTarget = Game.rooms[task.targetRoom];
     if (earlyVisibleTarget && earlyVisibleTarget.controller?.my) {
-      task.status = "abandoned";
-      task.abandonedReason = "owned_room";
-      task.updatedAt = Game.time;
-      task.nextRetryAt = Game.time + 5000;
+      abandonTask(task, "owned_room");
       delete task.suspendReason;
       delete task.suspendedAt;
       delete task.lastThreatAt;
       delete task.safeSince;
-      delete task.defendingSince;
-      delete task.lastDefenseThreatAt;
-      delete task.defenseReason;
-      delete task.lastDefenseSafeAt;
-      delete task.damageSnapshots;
-      cleanupAllRemoteConfigs(task);
-      removeRemoteWorkerConfig(task.sourceRoom, task.targetRoom);
-      removeRemoteDefenderConfig(task.sourceRoom, task.targetRoom);
+      clearRemoteDefenseState(task);
+      cleanupRemoteConfigs(task, "all");
       removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
-      continue;
+      return 0 as const;
+    }
+
+    const sourceBlocker = remoteSourceBlocker(task.sourceRoom);
+    if (sourceBlocker) {
+      if (task.suspendReason !== "manual_war_pause" && task.suspendReason !== sourceBlocker) suspendRemoteTask(task, sourceBlocker);
+      cleanupRemoteConfigs(task, "all");
+      removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
+      return 0 as const;
     }
 
     if (task.status === "suspended") {
-      cleanupAllRemoteConfigs(task);
+      cleanupRemoteConfigs(task, "all");
 
       if (task.suspendReason === "manual_war_pause") {
-        removeScoutConfig(task.sourceRoom, task.targetRoom);
-        removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
-        continue;
+        removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
+        return 0 as const;
+      }
+
+      if (!task.sourceIds.length && (task.suspendReason === "source_room_invalid" || task.suspendReason === "source_room_defense_mode")) {
+        taskLifecycle.transition(task, "scouting");
+        task.assignedAt = Game.time;
+        delete task.suspendReason;
+        delete task.suspendedAt;
+        delete task.lastThreatAt;
+        delete task.safeSince;
+        upsertScoutConfig(task.sourceRoom, task.targetRoom);
+        return 0 as const;
       }
 
       let resumed = false;
       const visibleTarget = Game.rooms[task.targetRoom];
       if (visibleTarget) {
         const supportedCore = getSupportedInvaderCore(visibleTarget);
-        if (
-          supportedCore &&
-          isSourceRoomValidForRemote(task.sourceRoom) &&
-          !isDefenseMode(task.sourceRoom)
-        ) {
+        if (supportedCore) {
           if (!hasInvaderCoreClearanceCapacity(task)) {
             suspendInvaderCoreForInsufficientCapacity(task);
             upsertScoutConfig(task.sourceRoom, task.targetRoom);
           } else {
             maintainInvaderCoreClearance(task, supportedCore);
           }
-          continue;
+          return 0 as const;
         }
 
         const threatReason = getRemoteThreatReason(visibleTarget);
-        if (threatReason !== null) {
+        if (threatReason !== null || getActiveDefenseReason(visibleTarget, task, taskOwnCreeps) !== null) {
           task.lastThreatAt = Game.time;
           task.updatedAt = Game.time;
           delete task.safeSince;
@@ -1383,7 +1651,7 @@ export function processRemoteConfigLifecycle(
           }
           const safeTicks = Game.time - task.safeSince;
           if (safeTicks >= config.remoteSafeTicksToResume) {
-            task.status = "active";
+            taskLifecycle.transition(task, "active");
             delete task.suspendReason;
             delete task.suspendedAt;
             delete task.lastThreatAt;
@@ -1394,79 +1662,28 @@ export function processRemoteConfigLifecycle(
         }
       }
       if (!resumed) {
-        if (isSourceRoomValidForRemote(task.sourceRoom) && !isDefenseMode(task.sourceRoom)) {
-          if (!Game.rooms[task.targetRoom]) {
-            upsertScoutConfig(task.sourceRoom, task.targetRoom);
-          } else {
-            removeScoutConfig(task.sourceRoom, task.targetRoom);
-            removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
-          }
-        } else {
-          removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
-        }
-        continue;
+        if (!visibleTarget) upsertScoutConfig(task.sourceRoom, task.targetRoom);
+        else removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
+        return 0 as const;
       }
     }
 
     if (task.status === "defending") {
       const visibleTarget = Game.rooms[task.targetRoom];
 
-      if (!isSourceRoomValidForRemote(task.sourceRoom)) {
-        task.status = "suspended";
-        task.suspendReason = "source_room_invalid";
-        task.suspendedAt = Game.time;
-        task.lastThreatAt = Game.time;
-        delete task.safeSince;
-        delete task.defendingSince;
-        delete task.lastDefenseThreatAt;
-        delete task.defenseReason;
-        delete task.lastDefenseSafeAt;
-        delete task.damageSnapshots;
-        task.updatedAt = Game.time;
-        cleanupRemoteConfigs(task);
-        removeRemoteWorkerConfig(task.sourceRoom, task.targetRoom);
-        removeRemoteDefenderConfig(task.sourceRoom, task.targetRoom);
-        removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
-        continue;
-      }
-
-      if (isDefenseMode(task.sourceRoom)) {
-        task.status = "suspended";
-        task.suspendReason = "source_room_defense_mode";
-        task.suspendedAt = Game.time;
-        task.lastThreatAt = Game.time;
-        delete task.safeSince;
-        delete task.defendingSince;
-        delete task.lastDefenseThreatAt;
-        delete task.defenseReason;
-        delete task.lastDefenseSafeAt;
-        delete task.damageSnapshots;
-        task.updatedAt = Game.time;
-        cleanupRemoteConfigs(task);
-        removeRemoteWorkerConfig(task.sourceRoom, task.targetRoom);
-        removeRemoteDefenderConfig(task.sourceRoom, task.targetRoom);
-        removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
-        continue;
-      }
-
       if (task.defenseReason === "npc_invader_core") {
         if (!visibleTarget) {
-          cleanupRemoteConfigs(task);
-          removeRemoteWorkerConfig(task.sourceRoom, task.targetRoom);
-          removeRemoteDefenderConfig(task.sourceRoom, task.targetRoom);
+          cleanupRemoteConfigs(task, "all");
           upsertScoutConfig(task.sourceRoom, task.targetRoom);
-          continue;
+          return 0 as const;
         }
 
         const passiveThreat = getRemoteThreatReason(visibleTarget);
         if (passiveThreat !== null) {
           suspendRemoteTask(task, passiveThreat);
-          cleanupAllRemoteConfigs(task);
-          removeRemoteWorkerConfig(task.sourceRoom, task.targetRoom);
-          removeRemoteDefenderConfig(task.sourceRoom, task.targetRoom);
-          removeScoutConfig(task.sourceRoom, task.targetRoom);
-          removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
-          continue;
+          cleanupRemoteConfigs(task, "all");
+          removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
+          return 0 as const;
         }
 
         const supportedCore = getSupportedInvaderCore(visibleTarget);
@@ -1477,75 +1694,40 @@ export function processRemoteConfigLifecycle(
           } else {
             maintainInvaderCoreClearance(task, supportedCore);
           }
-          continue;
+          return 0 as const;
         }
 
         // Core absence is completion only because the target room is visible.
         // Re-check ordinary defense causes before resuming remote production.
-        const nextDefenseReason = getActiveDefenseReason(visibleTarget, task);
+        const nextDefenseReason = getActiveDefenseReason(visibleTarget, task, taskOwnCreeps);
         if (nextDefenseReason !== null) {
           enterRemoteDefense(task, nextDefenseReason);
           cleanupRemoteConfigs(task);
           removeRemoteWorkerConfig(task.sourceRoom, task.targetRoom);
-          upsertRemoteDefenderConfig(task);
-          removeScoutConfig(task.sourceRoom, task.targetRoom);
-          removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
-          continue;
+          reconcileDefenseDefenders(task, visibleTarget);
+          removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
+          return 0 as const;
         }
 
-        task.status = "active";
+        taskLifecycle.transition(task, "active");
         clearRemoteDefenseState(task);
         task.updatedAt = Game.time;
-        removeRemoteDefenderConfig(task.sourceRoom, task.targetRoom);
-        removeScoutConfig(task.sourceRoom, task.targetRoom);
-        removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
-        continue;
+        reconcileActiveDefender(task);
+        removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
+        return 0 as const;
       }
 
       if (visibleTarget) {
         const passiveThreat = getRemoteThreatReason(visibleTarget);
         if (passiveThreat !== null) {
-          task.status = "suspended";
-          task.suspendReason = passiveThreat;
-          task.suspendedAt = Game.time;
-          task.lastThreatAt = Game.time;
-          delete task.safeSince;
-          delete task.defendingSince;
-          delete task.lastDefenseThreatAt;
-          delete task.defenseReason;
-          delete task.lastDefenseSafeAt;
-          delete task.damageSnapshots;
-          task.updatedAt = Game.time;
-          cleanupRemoteConfigs(task);
-          removeRemoteWorkerConfig(task.sourceRoom, task.targetRoom);
-          removeRemoteDefenderConfig(task.sourceRoom, task.targetRoom);
-          removeScoutConfig(task.sourceRoom, task.targetRoom);
-          removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
-          continue;
+          suspendRemoteTask(task, passiveThreat);
+          cleanupRemoteConfigs(task, "all");
+          removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
+          return 0 as const;
         }
 
-        const defenseReason = getActiveDefenseReason(visibleTarget, task);
+        const defenseReason = getActiveDefenseReason(visibleTarget, task, taskOwnCreeps);
         if (defenseReason !== null) {
-          if (task.defendingSince !== undefined && Game.time - task.defendingSince > 750) {
-            task.status = "suspended";
-            task.suspendReason = "defense_timeout";
-            task.suspendedAt = Game.time;
-            task.lastThreatAt = Game.time;
-            delete task.safeSince;
-            delete task.defendingSince;
-            delete task.lastDefenseThreatAt;
-            delete task.defenseReason;
-            delete task.lastDefenseSafeAt;
-            delete task.damageSnapshots;
-            task.updatedAt = Game.time;
-            cleanupRemoteConfigs(task);
-            removeRemoteWorkerConfig(task.sourceRoom, task.targetRoom);
-            removeRemoteDefenderConfig(task.sourceRoom, task.targetRoom);
-            removeScoutConfig(task.sourceRoom, task.targetRoom);
-            removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
-            continue;
-          }
-
           if (defenseReason === "npc_invader_core") {
             if (!hasInvaderCoreClearanceCapacity(task)) {
               suspendInvaderCoreForInsufficientCapacity(task);
@@ -1556,78 +1738,67 @@ export function processRemoteConfigLifecycle(
                 maintainInvaderCoreClearance(task, supportedCore);
               }
             }
-            continue;
+            return 0 as const;
+          }
+
+          if (task.defendingSince !== undefined && Game.time - task.defendingSince > 750 &&
+              !(defenseReason === "player_aggression" && remoteGuardEnemy(task))) {
+            suspendRemoteTask(task, "defense_timeout");
+            cleanupRemoteConfigs(task, "all");
+            removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
+            return 0 as const;
           }
 
           enterRemoteDefense(task, defenseReason);
           cleanupRemoteConfigs(task);
           removeRemoteWorkerConfig(task.sourceRoom, task.targetRoom);
-          upsertRemoteDefenderConfig(task);
-          removeScoutConfig(task.sourceRoom, task.targetRoom);
-          removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
-          continue;
+          reconcileDefenseDefenders(task, visibleTarget);
+          removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
+          return 0 as const;
         } else {
           if (task.lastDefenseSafeAt === undefined) {
             task.lastDefenseSafeAt = Game.time;
           }
           const safeTicks = Game.time - task.lastDefenseSafeAt;
-          if (safeTicks >= config.remoteSafeTicksToResume) {
-            task.status = "active";
-            delete task.defendingSince;
-            delete task.lastDefenseThreatAt;
-            delete task.defenseReason;
-            delete task.lastDefenseSafeAt;
-            delete task.damageSnapshots;
+          // NPC 入侵清零后无需白等 100 tick，仅留 5 tick 缓冲即可快速复产；玩家袭击仍沿用完整安全期。
+          const requiredSafeTicks = task.defenseReason === "npc_invader"
+            ? Math.min(config.remoteSafeTicksToResume, NPC_SAFE_TICKS_TO_RESUME)
+            : config.remoteSafeTicksToResume;
+          if (safeTicks >= requiredSafeTicks) {
+            taskLifecycle.transition(task, "active");
+            clearRemoteDefenseState(task);
             task.updatedAt = Game.time;
-            removeRemoteDefenderConfig(task.sourceRoom, task.targetRoom);
-            removeScoutConfig(task.sourceRoom, task.targetRoom);
-            removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
-            continue;
+            reconcileActiveDefender(task);
+            removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
+            return 0 as const;
           } else {
             task.updatedAt = Game.time;
-            upsertRemoteDefenderConfig(task);
-            removeScoutConfig(task.sourceRoom, task.targetRoom);
-            removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
-            continue;
+            upsertRemoteDefenderConfig(task, 0);
+            removeRemoteDefenderConfig(task.sourceRoom, task.targetRoom, 1);
+            removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
+            return 0 as const;
           }
         }
       } else {
+        if (remoteGuardEnemy(task)) delete task.lastDefenseSafeAt;
         upsertScoutConfig(task.sourceRoom, task.targetRoom);
         upsertRemoteDefenderConfig(task);
-        continue;
+        return 0 as const;
       }
-    }
-
-    if (!isSourceRoomValidForRemote(task.sourceRoom)) {
-      cleanupAllRemoteConfigs(task);
-      removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
-      continue;
-    }
-
-    if (isDefenseMode(task.sourceRoom)) {
-      cleanupAllRemoteConfigs(task);
-      removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
-      continue;
     }
 
     const visibleTarget = Game.rooms[task.targetRoom];
     if (visibleTarget) {
       const threatReason = getRemoteThreatReason(visibleTarget);
       if (threatReason !== null) {
-        task.status = "suspended";
-        task.suspendReason = threatReason;
-        task.suspendedAt = Game.time;
-        task.lastThreatAt = Game.time;
-        delete task.safeSince;
-        task.updatedAt = Game.time;
-        cleanupAllRemoteConfigs(task);
-        removeScoutConfig(task.sourceRoom, task.targetRoom);
-        removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
-        continue;
+        suspendRemoteTask(task, threatReason);
+        cleanupRemoteConfigs(task, "all");
+        removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
+        return 0 as const;
       }
 
       // No passive threat; check for active defense
-      const defenseReason = getActiveDefenseReason(visibleTarget, task);
+      const defenseReason = getActiveDefenseReason(visibleTarget, task, taskOwnCreeps);
       if (defenseReason !== null) {
         if (defenseReason === "npc_invader_core") {
           if (!hasInvaderCoreClearanceCapacity(task)) {
@@ -1639,14 +1810,14 @@ export function processRemoteConfigLifecycle(
               maintainInvaderCoreClearance(task, supportedCore);
             }
           }
-          continue;
+          return 0 as const;
         }
 
         enterRemoteDefense(task, defenseReason);
         cleanupRemoteConfigs(task);
         removeRemoteWorkerConfig(task.sourceRoom, task.targetRoom);
-        upsertRemoteDefenderConfig(task);
-        continue;
+        reconcileDefenseDefenders(task, visibleTarget);
+        return 0 as const;
       }
     }
 
@@ -1654,13 +1825,10 @@ export function processRemoteConfigLifecycle(
     if (!Game.rooms[task.targetRoom]) {
       upsertScoutConfig(task.sourceRoom, task.targetRoom);
     } else {
-      removeScoutConfig(task.sourceRoom, task.targetRoom);
-      removeScoutFromSpawnQueues(task.sourceRoom, task.targetRoom);
+      removeScoutConfigAndSpawnQueues(task.sourceRoom, task.targetRoom);
     }
 
-    // Defense configs with live creeps are first orphaned so the role can
-    // retire safely; later active ticks remove the config after the creep dies.
-    removeRemoteDefenderConfig(task.sourceRoom, task.targetRoom);
+    reconcileActiveDefender(task);
 
     upsertHarvesterConfigs(task);
     upsertCarrierConfigs(task);
@@ -1668,16 +1836,31 @@ export function processRemoteConfigLifecycle(
     upsertReserverConfig(task, config);
 
     if (remoteNeedsInfrastructureWorker(task)) {
+      delete task.workerIdleSince;
       upsertRemoteWorkerConfig(task);
     } else {
+      const workers = getTickContextService().getCreepsByConfigName(getRemoteWorkerConfigName(task.sourceRoom, task.targetRoom));
+      if (workers.length && Game.rooms[task.targetRoom]) {
+        task.workerIdleSince ??= Game.time;
+        // 至少等一轮道路规划，短暂修满时仍可接下一份工作。
+        if (Game.time - task.workerIdleSince >= config.roadInterval) {
+          for (const worker of [...workers]) retireCreep(worker, { owner: "remoteMining", mode: "recycle", roomName: task.sourceRoom });
+        }
+      } else {
+        delete task.workerIdleSince;
+      }
       removeRemoteWorkerConfig(task.sourceRoom, task.targetRoom);
     }
+  
+      return 0 as const;
+    });
   }
 }
 
 export function runRemoteMining(): void {
   const config = getRemoteMiningConfig();
   if (!config.enabled) {
+    remoteObserverLeases.clear();
     return;
   }
 
@@ -1689,9 +1872,10 @@ export function runRemoteMining(): void {
   }
 
   const store = ensureRemoteMiningStore();
+  syncRemoteObserverLeases(store);
 
   processScoutLifecycle(store, config);
-  processRemoteConstruction(store, config);
+  if (isDue("remoteMining.construction", 25) || Object.values(store).some(task => task.assignedAt === Game.time)) processRemoteConstruction(store, config);
   processRemoteConfigLifecycle(store, config);
 
   const lastScanAt = Memory.runtime.remoteMining.lastScanAt;
@@ -1712,21 +1896,22 @@ export function runRemoteMining(): void {
       if (!room.controller || !room.controller.my) {
         return false;
       }
-      return room.controller.level >= 7;
+      return canOpenRemoteFrom(room) && canStartOutboundMission(room.name, "income", "remoteMining");
     })
     .sort((a, b) => a.name.localeCompare(b.name));
 
   // First-come-first-served: source rooms are sorted lexicographically; the first room
   // to claim an eligible target wins. This avoids coordination overhead between rooms.
   for (const sourceRoom of sourceRooms) {
+    runIsolatedRoomOperation("runRemoteMining", sourceRoom.name, () => {
     const currentCount = countSourceRoomRemotes(store, sourceRoom.name);
     if (currentCount >= config.maxRemoteRoomsPerSourceRoom) {
-      continue;
+      return 0 as const;
     }
 
     const exits = Game.map.describeExits(sourceRoom.name);
     if (!exits) {
-      continue;
+      return 0 as const;
     }
 
     for (const direction of CARDINAL_EXIT_DIRECTIONS) {
@@ -1735,8 +1920,12 @@ export function runRemoteMining(): void {
         continue;
       }
 
-      if (store[targetRoom]) {
-        continue;
+      const previous = store[targetRoom];
+      if (previous) {
+        if (previous.status !== "abandoned" || Game.time < (previous.nextRetryAt ?? previous.updatedAt + 5000)) continue;
+        cleanupRemoteConfigs(previous, "all");
+        removeScoutConfigAndSpawnQueues(previous.sourceRoom, previous.targetRoom);
+        delete store[targetRoom];
       }
 
       if (!isRouteDirect(sourceRoom.name, targetRoom)) {
@@ -1764,7 +1953,7 @@ export function runRemoteMining(): void {
       }
 
       const sources = visibleRoom.find(FIND_SOURCES);
-      if (sources.length !== 2) {
+      if (!canMineSourceCount(sourceRoom.name, sources.length)) {
         continue;
       }
 
@@ -1787,5 +1976,11 @@ export function runRemoteMining(): void {
       };
       break;
     }
+  
+      return 0 as const;
+    });
   }
 }
+
+const TASK_STATUSES = ["scouting","active","suspended","defending","abandoned"] as const;
+const taskLifecycle = createOutboundLifecycle<"remoteMining", RemoteMiningTask>("remoteMining", { scouting: TASK_STATUSES, active: TASK_STATUSES, suspended: TASK_STATUSES, defending: TASK_STATUSES, abandoned: TASK_STATUSES }, task => task.targetRoom);

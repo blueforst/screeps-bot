@@ -1,3 +1,7 @@
+import { cadenceOffset, isDue } from "@/runtime/cadence";
+import * as carrierBoard from "@/runtime/carrierTaskBoard";
+import { getAllocatedOutgoingCommitment, getTerminalActionEnergyBudget, getProtectedTerminalResourceAmount, getResourceControlDonorAvailable, createResourceControlTransferContext, resolveCapacityConfig } from "@/runtime/resourceControlReadModel";
+const cadenceTick = (tick: number): number => tick + cadenceOffset("resourceControl.plan", 10);
 import {
   clearCarrierTaskBoardForTest,
   getCarrierTasksByRoom,
@@ -6,6 +10,7 @@ import {
 } from "@/runtime/carrierTaskBoard";
 import {
   createAutomaticResourceTransferTask,
+  createResourceTransferTask,
   ensureResourceTransferTaskStore,
   getResourceTransferTaskListSorted,
   markResourceTransferTaskBlocked,
@@ -199,12 +204,12 @@ function createShadowMatcherRoom(
     epochFingerprint: "capacity-regression:fingerprint",
     revision: `${roomName}:1`,
     observedAt: 100,
-    expiresAt: 200,
+    expiresAt: cadenceTick(200),
     owned: true,
     hasStorage: true,
     hasTerminal: true,
     terminalReachable: true,
-    terminalReadyAt: 100,
+    terminalReadyAt: cadenceTick(100),
     transferBatchSize: 100,
     capacityState: "normal",
     receiverEligible: true,
@@ -317,7 +322,7 @@ function runResourceControlAuthorityTwin(
   Memory.data = undefined;
   Memory.runtime = undefined;
   Memory.rooms = {};
-  Game.time = 100;
+  Game.time = cadenceTick(100);
   const room = createMutableRoom(
     "W84N1",
     { [RESOURCE_ENERGY]: 200_000, [RESOURCE_HYDROGEN]: 10_000 },
@@ -420,6 +425,350 @@ describe("resource control live-like capacity recovery", () => {
     };
   });
 
+  function processingPair(free: number, enabled = true) {
+    const source = createMutableRoom("W1N57", { energy: 30_000, power: 24_751 }, { energy: 28_000, X: 272_000 - free });
+    const receiver = createMutableRoom("E7N57", { energy: 275_000, H: 665_000 }, { energy: 25_000, U: 195_000 });
+    const processor = { structureType: STRUCTURE_POWER_SPAWN, isActive: () => enabled, store: createMutableStore(5100, {}) };
+    receiver.find = ((k: FindConstant) => k === FIND_MY_STRUCTURES ? [processor] : []) as unknown as Room["find"];
+    Game.rooms = { [source.name]: source, [receiver.name]: receiver };
+    Game.flags = {};
+    Game.time = cadenceTick(1);
+    const result = createAutomaticResourceTransferTask(source.name, receiver.name, RESOURCE_POWER, 1000, "powerProcessing:nearby");
+    if (typeof result === "string") throw new Error(result);
+    Game.time = cadenceTick(10);
+    return { source, receiver, task: result.task };
+  }
+
+  it("加工单仅用发送端压力线上方的260空位备货，可直达仓库承压但能加工的终端", () => {
+    const { source, receiver, task } = processingPair(40_260);
+    runResourceControl();
+    const feed = Object.values(getCarrierTasksByRoom(source.name)).find(t => t.type === "terminal_feed" && t.steps[0].resource === RESOURCE_POWER);
+    expect(feed?.steps[0]).toMatchObject({ amount: 260, boundResourceTransferTaskId: task.id });
+    executeTerminalFeedTasks(source);
+    expect(source.terminal!.store.getFreeCapacity()).toBeGreaterThanOrEqual(40_000);
+    Game.time += 10; resetRuntimeServices(); runResourceControl();
+    expect(receiver.terminal!.store.getUsedCapacity(RESOURCE_POWER)).toBe(260);
+    expect(task.remainingAmount).toBe(740);
+  });
+  it("加工端停机时撤单，不能靠旧加工单占用仓库之外的空间", () => {
+    const { source, task } = processingPair(40_260, false);
+    runResourceControl();
+    expect(task.status).toBe("cancelled");
+    expect(source.terminal!.send).not.toHaveBeenCalled();
+  });
+  it("发送端恰好在终端压力线时不再装货", () => {
+    const { source } = processingPair(40_000);
+    runResourceControl();
+    expect(Object.values(getCarrierTasksByRoom(source.name)).flatMap(t => [...t.steps])
+      .some(s => s.toKind === "terminal" && s.resource === RESOURCE_POWER)).toBe(false);
+  });
+
+  function createOutgoingEnergyReliefScenario() {
+    const pressureRoom = createMutableRoom(
+      "E3N59",
+      { [RESOURCE_ENERGY]: 191_141, [RESOURCE_HYDROGEN]: 660_000 },
+      { [RESOURCE_ENERGY]: 18_531 },
+    );
+    const donor = createMutableRoom(
+      "E4N58",
+      { [RESOURCE_ENERGY]: 400_000 },
+      { [RESOURCE_ENERGY]: 100_000, [RESOURCE_UTRIUM_HYDRIDE]: 10_000 },
+    );
+    const synthesisReceiver = createMutableRoom(
+      "E1N57",
+      { [RESOURCE_ENERGY]: 200_000 },
+      { [RESOURCE_ENERGY]: 20_000 },
+    );
+    for (const room of [pressureRoom, donor, synthesisReceiver]) {
+      Game.rooms[room.name] = room;
+    }
+    // Storage 尚未达到恢复水位；承接已有 relief，而不是本轮新规划责任。
+    Memory.runtime = {
+      resourceControl: {
+        updatedAt: cadenceTick(0),
+        rooms: { [pressureRoom.name]: { capacityState: "pressure" } },
+        lastActions: [],
+        lastMarketActions: [],
+      },
+    } as any;
+    Game.time = cadenceTick(1);
+    const relief = createAutomaticResourceTransferTask(
+      pressureRoom.name,
+      donor.name,
+      RESOURCE_ENERGY,
+      30_000,
+      `capacity:relief:${RESOURCE_ENERGY}`,
+    );
+    const synthesis = createAutomaticResourceTransferTask(
+      donor.name,
+      synthesisReceiver.name,
+      RESOURCE_UTRIUM_HYDRIDE,
+      10_000,
+      `synthesis:${synthesisReceiver.name}:${RESOURCE_UTRIUM_ACID}`,
+    );
+    if (typeof relief === "string") throw new Error(relief);
+    if (typeof synthesis === "string") throw new Error(synthesis);
+    Game.time = cadenceTick(10);
+    return { pressureRoom, donor, synthesisReceiver, relief: relief.task, synthesis: synthesis.task };
+  }
+
+  it("does not reverse-feed a healthy outgoing Energy relief room and keeps the donor UH send window executable", () => {
+    const { pressureRoom, donor, synthesisReceiver, relief, synthesis } =
+      createOutgoingEnergyReliefScenario();
+
+    runResourceControl();
+
+    expect(Memory.runtime?.resourceControl?.rooms[pressureRoom.name]?.capacityState).toBe("pressure");
+    expect(Memory.runtime?.resourceControl?.lastActions).not.toEqual(
+      expect.arrayContaining([expect.stringMatching(/^send:E4N58->E3N59:energy=/)]),
+    );
+    expect(donor.terminal!.send).toHaveBeenCalledWith(
+      RESOURCE_UTRIUM_HYDRIDE, 10_000, synthesisReceiver.name, expect.anything(),
+    );
+    expect(pressureRoom.terminal!.send).toHaveBeenCalledWith(
+      RESOURCE_ENERGY, 10_000, donor.name, expect.anything(),
+    );
+    expect(relief.remainingAmount).toBe(20_000);
+    expect(synthesis).toMatchObject({ status: "done", remainingAmount: 0 });
+    expect(donor.terminal!.send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["source-depleted", (task: ReturnType<typeof createOutgoingEnergyReliefScenario>["relief"]) => {
+      task.blockedReason = "source_depleted";
+      task.blockedSince = 9;
+    }],
+    ["receiver-capacity", (task: ReturnType<typeof createOutgoingEnergyReliefScenario>["relief"]) => {
+      task.blockedReason = "receiver_capacity";
+      task.blockedSince = 9;
+    }],
+    ["expired", (task: ReturnType<typeof createOutgoingEnergyReliefScenario>["relief"]) => {
+      task.lastProgressAt = 0;
+      Game.time = cadenceTick(5_010);
+    }],
+    ["done", (task: ReturnType<typeof createOutgoingEnergyReliefScenario>["relief"]) => {
+      task.status = "done";
+      task.remainingAmount = 0;
+    }],
+    ["cancelled", (task: ReturnType<typeof createOutgoingEnergyReliefScenario>["relief"]) => {
+      task.status = "cancelled";
+    }],
+    ["failed", (task: ReturnType<typeof createOutgoingEnergyReliefScenario>["relief"]) => {
+      task.status = "failed";
+    }],
+    ["empty-pending", (task: ReturnType<typeof createOutgoingEnergyReliefScenario>["relief"]) => {
+      task.remainingAmount = 0;
+    }],
+    ["missing-target-room", (task: ReturnType<typeof createOutgoingEnergyReliefScenario>["relief"]) => {
+      task.toRoomName = "E9N59";
+    }],
+    ["ordinary-energy-transfer", (task: ReturnType<typeof createOutgoingEnergyReliefScenario>["relief"]) => {
+      task.reason = "energy-support";
+    }],
+    ["non-energy-relief", (task: ReturnType<typeof createOutgoingEnergyReliefScenario>["relief"]) => {
+      task.resource = RESOURCE_HYDROGEN;
+      task.reason = `capacity:relief:${RESOURCE_HYDROGEN}`;
+    }],
+  ] as const)("reconciles %s relief before ordinary Energy balancing", (label, mutate) => {
+    const { pressureRoom, donor, relief, synthesis } = createOutgoingEnergyReliefScenario();
+    // 本组只验证接收方责任；显式 UH 任务的发送优先权由上一例单独验证。
+    synthesis.status = "cancelled";
+    mutate(relief);
+
+    runResourceControl();
+
+    if (label === "source-depleted" || label === "receiver-capacity") {
+      // 旧 blocker 已由当 tick 真实库存/容量恢复或改派；实际可执行的出向 relief
+      // 应先走，不能在同 tick 再为它反向补能。
+      expect(pressureRoom.terminal!.send).toHaveBeenCalledWith(RESOURCE_ENERGY, expect.any(Number), expect.any(String), expect.anything());
+      expect(donor.terminal!.send).not.toHaveBeenCalled();
+      return;
+    }
+
+    expect(Memory.runtime?.resourceControl?.lastActions).toEqual(
+      expect.arrayContaining([expect.stringMatching(/^send:E4N58->E3N59:energy=/)]),
+    );
+    expect(donor.terminal!.send).toHaveBeenCalledWith(
+      RESOURCE_ENERGY, 8_859, "E3N59", expect.anything(),
+    );
+  });
+
+  it("外运不能借用 Terminal 本地lab供料库存，先补独立批次再发送", () => {
+    const donor = createMutableRoom("W82N4", { energy: 300_000, H: 10_000 }, { energy: 30_000, H: 3_000 });
+    const receiver = createMutableRoom("W83N4", { energy: 200_000 }, { energy: 25_000 });
+    Game.rooms = { [donor.name]: donor, [receiver.name]: receiver };
+    replaceCarrierTasksForProducerRoom("local-production", donor.name, [{ id: "local-h", type: "lab_supply", priority: 150,
+      steps: [{ id: "local-h-step", resource: RESOURCE_HYDROGEN, fromKind: "terminal", toKind: "lab",
+        fromId: donor.terminal!.id, toId: "local-lab", amount: 3_000 }] }]);
+    createAutomaticResourceTransferTask(donor.name, receiver.name, RESOURCE_HYDROGEN, 1_000, "supply:reserved-test");
+    Game.time = cadenceTick(100); resetRuntimeServices(); runResourceControl();
+    expect(donor.terminal!.send).not.toHaveBeenCalled();
+    const feed = getCarrierTasksByRoom(donor.name)[`resourceControl:terminal_feed:${donor.name}:H`];
+    expect(feed.steps[0]).toMatchObject({ amount: 1_000, destinationTargetAmount: 4_000 });
+    (donor.storage!.store as MutableStore).set(RESOURCE_HYDROGEN, 9_000);
+    (donor.terminal!.store as MutableStore).set(RESOURCE_HYDROGEN, 4_000);
+    Game.time += 10; resetRuntimeServices(); runResourceControl();
+    expect(donor.terminal!.send).toHaveBeenCalledWith(RESOURCE_HYDROGEN, 1_000, receiver.name, expect.anything());
+  });
+
+  it("等待同资源入库的非buffer HUB export 不占其它出货的备货窗口", () => {
+    const hub = createMutableRoom("W82N5", { energy: 300_000, utrium_bar: 3_000, G: 50_000 }, { energy: 30_000 });
+    const source = createMutableRoom("W83N5", { energy: 200_000, utrium_bar: 1_000 }, { energy: 25_000 });
+    const receiver = createMutableRoom("W84N5", { energy: 200_000 }, { energy: 25_000 });
+    Game.rooms = { [hub.name]: hub, [source.name]: source, [receiver.name]: receiver };
+    Memory.cfg!.hub = { enabled: true, hubRoomName: hub.name, targetCompounds: [RESOURCE_UTRIUM_BAR] };
+    createAutomaticResourceTransferTask(source.name, hub.name, RESOURCE_UTRIUM_BAR, 1_000, "hub:import:utrium_bar");
+    createAutomaticResourceTransferTask(hub.name, receiver.name, RESOURCE_UTRIUM_BAR, 1_000, "hub:export:utrium_bar");
+    createAutomaticResourceTransferTask(hub.name, receiver.name, RESOURCE_GHODIUM, 1_000, "hub:export:G");
+    Game.time = cadenceTick(100); resetRuntimeServices(); runResourceControl();
+    const tasks = getCarrierTasksByRoom(hub.name);
+    expect(tasks[`resourceControl:terminal_feed:${hub.name}:utrium_bar`]).toBeUndefined();
+    expect(tasks[`resourceControl:terminal_feed:${hub.name}:G`].steps[0].amount).toBe(1_000);
+  });
+
+  it("能量自动平衡不为不足1000的碎片占用 Terminal 动作", () => {
+    const donor = createMutableRoom("W82N3", { [RESOURCE_ENERGY]: 400_000 }, { [RESOURCE_ENERGY]: 25_500 });
+    const receiver = createMutableRoom("W83N3", { [RESOURCE_ENERGY]: 150_000 }, { [RESOURCE_ENERGY]: 25_000 });
+    Game.rooms = { [donor.name]: donor, [receiver.name]: receiver };
+    Game.time = cadenceTick(100); resetRuntimeServices(); runResourceControl();
+    expect(donor.terminal!.send).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("显式任务已备货=%s：可发送时先用动作，等待备货时允许能量平衡", ready => {
+    const donor = createMutableRoom("W82N7", { energy: 400_000, H: 10_000 }, { energy: 60_000, H: ready ? 1_000 : 0 });
+    const receiver = createMutableRoom("W83N7", { energy: 50_000 }, { energy: 25_000 });
+    Game.rooms = { [donor.name]: donor, [receiver.name]: receiver };
+    createAutomaticResourceTransferTask(donor.name, receiver.name, RESOURCE_HYDROGEN, 1_000, "delivery:explicit");
+    resetRuntimeServices(); runResourceControl();
+    expect(donor.terminal!.send).toHaveBeenCalledTimes(1);
+    expect(donor.terminal!.send).toHaveBeenCalledWith(ready ? RESOURCE_HYDROGEN : RESOURCE_ENERGY, expect.any(Number), receiver.name, expect.anything());
+  });
+
+  it("市场库存增加导致过量承诺时，先完成早创建任务而非两个任务互相扣成零", () => {
+    const donor = createMutableRoom("W82N8", { energy: 300_000 }, { energy: 30_000, H: 25_000 });
+    const a = createMutableRoom("W83N8", { energy: 200_000 }, { energy: 25_000 });
+    const b = createMutableRoom("W84N8", { energy: 200_000 }, { energy: 25_000 });
+    Game.rooms = { [donor.name]: donor, [a.name]: a, [b.name]: b };
+    const first = createAutomaticResourceTransferTask(donor.name, a.name, RESOURCE_HYDROGEN, 10_000, "delivery:a");
+    const second = createAutomaticResourceTransferTask(donor.name, b.name, RESOURCE_HYDROGEN, 10_000, "delivery:b");
+    if (typeof first === "string" || typeof second === "string") throw new Error("task creation failed");
+    Memory.data!.marketSaleAutomation = { managedOrders: { order: { roomName: donor.name, resourceType: RESOURCE_HYDROGEN, remainingExposure: 10_000 } } } as unknown as NonNullable<Memory["data"]>["marketSaleAutomation"];
+    resetRuntimeServices(); runResourceControl();
+    expect(donor.terminal!.send).toHaveBeenCalledWith(RESOURCE_HYDROGEN, 10_000, a.name, expect.anything());
+    expect(first.task.status).toBe("done");
+    expect(second.task).toMatchObject({ status: "pending", blockedReason: "source_protected" });
+  });
+
+  it("多条能量任务按FIFO分配货物及费用，新规划仍扣全部预约", () => {
+    const donor = createMutableRoom("W82N18", {}, { energy: 45_000 });
+    const a = createMutableRoom("W83N18", { energy: 200_000 }, { energy: 25_000 });
+    const b = createMutableRoom("W84N18", { energy: 200_000 }, { energy: 25_000 });
+    Game.rooms = { [donor.name]: donor, [a.name]: a, [b.name]: b };
+    const first = createAutomaticResourceTransferTask(donor.name, a.name, RESOURCE_ENERGY, 20_000, "delivery:a");
+    const second = createAutomaticResourceTransferTask(donor.name, b.name, RESOURCE_ENERGY, 20_000, "delivery:b");
+    if (typeof first === "string" || typeof second === "string") throw new Error("task creation failed");
+    (Game.market.calcTransactionCost as jest.Mock).mockReturnValue(2000);
+    const snapshot = collectResourceControlSnapshots().find(s => s.roomName === donor.name)!;
+    const context = createResourceControlTransferContext([snapshot], resolveCapacityConfig(), { count: 0 });
+    expect(getTerminalActionEnergyBudget(snapshot, context)).toBe(0);
+    expect(getTerminalActionEnergyBudget(snapshot, context, first.task.id)).toBe(20000);
+    expect(getTerminalActionEnergyBudget(snapshot, context, second.task.id)).toBe(0);
+    resetRuntimeServices(); runResourceControl();
+    expect(donor.terminal!.send).toHaveBeenCalledWith(RESOURCE_ENERGY, expect.any(Number), a.name, expect.anything());
+  });
+
+  it("同tick等量替换及createdAt原地变化使FIFO排序失效", () => {
+    const donor = createMutableRoom("W82N19", { energy: 300_000 }, { energy: 30_000, H: 30000 });
+    const a = createMutableRoom("W83N19", { energy: 200_000 }, { energy: 25_000 });
+    Game.rooms = { [donor.name]: donor, [a.name]: a };
+    const first = createAutomaticResourceTransferTask(donor.name, a.name, RESOURCE_HYDROGEN, 1000, "delivery:a");
+    const second = createAutomaticResourceTransferTask(donor.name, a.name, RESOURCE_HYDROGEN, 2000, "delivery:b");
+    if (typeof first === "string" || typeof second === "string") throw new Error("task creation failed");
+    first.task.createdAt = Game.time - 2; second.task.createdAt = Game.time - 1;
+    const snapshot = collectResourceControlSnapshots().find(s => s.roomName === donor.name)!;
+    const context = createResourceControlTransferContext([snapshot], resolveCapacityConfig(), { count: 0 });
+    expect(getAllocatedOutgoingCommitment(donor.name, RESOURCE_HYDROGEN, context, second.task.id)).toBe(1000);
+    context.taskById.delete(first.task.id);
+    context.taskById.set("replacement", { ...first.task, id: "replacement", createdAt: Game.time });
+    expect(getAllocatedOutgoingCommitment(donor.name, RESOURCE_HYDROGEN, context, second.task.id)).toBe(0);
+    second.task.createdAt = Game.time + 1;
+    expect(getAllocatedOutgoingCommitment(donor.name, RESOURCE_HYDROGEN, context, second.task.id)).toBe(1000);
+  });
+
+  it("手动调拨可使用 HUB 底线以内的库存", () => {
+    const donor = createMutableRoom("W82N9", { energy: 300_000 }, { energy: 30_000, G: 10_000 });
+    const receiver = createMutableRoom("W83N9", { energy: 200_000 }, { energy: 25_000 });
+    Game.rooms = { [donor.name]: donor, [receiver.name]: receiver };
+    Memory.cfg!.hub = { enabled: true, hubRoomName: donor.name };
+    const result = createResourceTransferTask(donor.name, receiver.name, RESOURCE_GHODIUM, 1_000);
+    if (typeof result === "string") throw new Error(result);
+    resetRuntimeServices(); runResourceControl();
+    expect(result.task.status).toBe("done");
+    expect(donor.terminal!.send).toHaveBeenCalledWith(RESOURCE_GHODIUM, 1_000, receiver.name, expect.anything());
+  });
+
+  it("货物或费用持续无法进入 Terminal 时100 tick后释放自动任务，而非占约5000 tick", () => {
+    const donor = createMutableRoom("W82N6", { energy: 300_000, H: 10_000 }, { energy: 30_000 });
+    const receiver = createMutableRoom("W83N6", { energy: 200_000 }, { energy: 25_000 });
+    Game.rooms = { [donor.name]: donor, [receiver.name]: receiver };
+    const result = createAutomaticResourceTransferTask(donor.name, receiver.name, RESOURCE_HYDROGEN, 1_000, "delivery:stalled");
+    if (typeof result === "string") throw new Error(result);
+    resetRuntimeServices(); runResourceControl();
+    expect(result.task.blockedReason).toBe("insufficient_terminal_resource_or_fee");
+    Game.time += 110; resetRuntimeServices(); runResourceControl();
+    expect(result.task).toMatchObject({ status: "cancelled", lastError: "automatic_terminal_staging_timeout" });
+  });
+
+  it("HUB 受保护库存不因位于 Terminal 就外发，100 tick 后释放自动需求", () => {
+    const donor = createMutableRoom("W82N2", { [RESOURCE_ENERGY]: 300_000 },
+      { [RESOURCE_ENERGY]: 30_000, [RESOURCE_GHODIUM]: 8_000 });
+    const receiver = createMutableRoom("W83N2", { [RESOURCE_ENERGY]: 200_000 }, { [RESOURCE_ENERGY]: 25_000 });
+    Game.rooms = { [donor.name]: donor, [receiver.name]: receiver };
+    Memory.cfg!.hub = { enabled: true, hubRoomName: donor.name };
+    Game.time = cadenceTick(100); resetRuntimeServices();
+    const created = createAutomaticResourceTransferTask(donor.name, receiver.name, RESOURCE_GHODIUM, 5_000, "nuker:ghodium");
+    if (typeof created === "string") throw new Error(created);
+    runResourceControl();
+    expect(donor.terminal!.send).not.toHaveBeenCalled();
+    expect(created.task.blockedReason).toBe("source_protected");
+    Game.time += 110; resetRuntimeServices(); runResourceControl();
+    expect(created.task).toMatchObject({ status: "cancelled", lastError: "automatic_source_protected_timeout" });
+  });
+
+  it("保护量按房间 revision 聚合，同 tick 发布新供料后立即失效", () => {
+    const room = createMutableRoom("W82N10", { energy: 300_000, H: 9_000 }, { energy: 30_000, H: 1_000 });
+    Game.rooms = { [room.name]: room }; resetRuntimeServices();
+    const publish = (amount: number) => replaceCarrierTasksForProducerRoom("local", room.name, [{
+      id: "supply", type: "lab_supply", priority: 150, steps: [{ id: "h", resource: RESOURCE_HYDROGEN,
+        fromKind: "terminal", toKind: "lab", fromId: room.terminal!.id, toId: "lab", amount }],
+    }]);
+    publish(1_000);
+    const snapshot = collectResourceControlSnapshots([RESOURCE_HYDROGEN], [room])[0];
+    const context = createResourceControlTransferContext([snapshot], resolveCapacityConfig(), { count: 0 });
+    const scan = jest.spyOn(carrierBoard, "listCarrierTasksByRoom");
+    try {
+      for (let i = 0; i < 5; i++) {
+        expect(getResourceControlDonorAvailable(snapshot, RESOURCE_HYDROGEN)).toBe(4_000);
+        expect(getProtectedTerminalResourceAmount(snapshot, RESOURCE_HYDROGEN, context)).toBe(1_000);
+      }
+      expect(scan).toHaveBeenCalledTimes(1);
+      publish(2_000);
+      expect(getResourceControlDonorAvailable(snapshot, RESOURCE_HYDROGEN)).toBe(3_000);
+      expect(getProtectedTerminalResourceAmount(snapshot, RESOURCE_HYDROGEN, context)).toBe(2_000);
+      expect(scan).toHaveBeenCalledTimes(2);
+    } finally { scan.mockRestore(); }
+  });
+
+  it("同 tick 多次采集只查一次矿物静态事实，库存仍按最新状态读取", () => {
+    const room = createMutableRoom("W82N11", { energy: 300_000 }, { energy: 30_000, H: 1_000 });
+    const find = jest.spyOn(room, "find");
+    collectResourceControlSnapshots([RESOURCE_HYDROGEN], [room]);
+    (room.terminal!.store as MutableStore).set(RESOURCE_HYDROGEN, 500);
+    const next = collectResourceControlSnapshots([RESOURCE_HYDROGEN], [room])[0];
+    expect(next.terminalResourceAmounts[RESOURCE_HYDROGEN]).toBe(500);
+    expect(find.mock.calls.filter(([kind]) => (kind as number) === FIND_MINERALS)).toHaveLength(1);
+  });
+
   it("recovers a sticky 50000-free terminal through real carrier moves without next-cycle jitter", () => {
     const room = createMutableRoom(
       "W82N1",
@@ -432,7 +781,7 @@ describe("resource control live-like capacity recovery", () => {
     };
     Memory.runtime = {
       resourceControl: {
-        updatedAt: 0,
+        updatedAt: cadenceTick(0),
         rooms: { [room.name]: { capacityState: "pressure" } },
         lastActions: [],
         lastMarketActions: [],
@@ -441,7 +790,7 @@ describe("resource control live-like capacity recovery", () => {
 
     let originalCreatedAt: number | undefined;
     for (const [index, expectedFreeCapacity] of [60_000, 70_000, 80_000].entries()) {
-      Game.time = 10 + index * 10;
+      Game.time = cadenceTick(10 + index * 10);
       resetRuntimeServices();
       runResourceControl();
 
@@ -459,13 +808,13 @@ describe("resource control live-like capacity recovery", () => {
       expect(room.terminal!.store.getFreeCapacity()).toBe(expectedFreeCapacity);
     }
 
-    Game.time = 40;
+    Game.time = cadenceTick(40);
     resetRuntimeServices();
     runResourceControl();
     expect(Memory.runtime?.resourceControl?.rooms[room.name]?.capacityState).toBe("normal");
     expect(getCarrierTasksByRoom(room.name)).toEqual({});
 
-    Game.time = 50;
+    Game.time = cadenceTick(50);
     resetRuntimeServices();
     runResourceControl();
     expect(room.terminal!.store.getFreeCapacity()).toBe(80_000);
@@ -476,8 +825,8 @@ describe("resource control live-like capacity recovery", () => {
       available: true,
       complete: true,
       requestedMode: "shadow",
-      updatedAt: 50,
-      expiresAt: 999,
+      updatedAt: cadenceTick(50),
+      expiresAt: cadenceTick(999),
     };
     (Memory.cfg!.resourceControl as unknown as {
       logistics: { schemaVersion: 1; mode: "canary"; canaryScopes: [] };
@@ -486,7 +835,7 @@ describe("resource control live-like capacity recovery", () => {
       mode: "canary",
       canaryScopes: [],
     };
-    Game.time = 51;
+    Game.time = cadenceTick(51);
     resetRuntimeServices();
     runResourceControl();
     expect((Memory.runtime!.resourceControl as unknown as {
@@ -500,18 +849,18 @@ describe("resource control live-like capacity recovery", () => {
       available: false,
       blocker: "matcher_unavailable",
       requestedMode: "canary",
-      updatedAt: 51,
+      updatedAt: cadenceTick(51),
     }));
 
     (Memory.runtime!.resourceControl as unknown as { logistics: unknown }).logistics = {
       available: true,
       complete: true,
       requestedMode: "shadow",
-      updatedAt: 51,
-      expiresAt: 999,
+      updatedAt: cadenceTick(51),
+      expiresAt: cadenceTick(999),
     };
     Memory.cfg!.resourceControl!.enabled = false;
-    Game.time = 52;
+    Game.time = cadenceTick(52);
     const disabledSendCalls = (room.terminal!.send as jest.Mock).mock.calls.length;
     const disabledDealCalls = (Game.market.deal as jest.Mock).mock.calls.length;
     resetRuntimeServices();
@@ -527,13 +876,13 @@ describe("resource control live-like capacity recovery", () => {
     }).logistics).toEqual(expect.objectContaining({
       available: false,
       blocker: "mode_disabled",
-      updatedAt: 52,
-      expiresAt: 72,
+      updatedAt: cadenceTick(52),
+      expiresAt: cadenceTick(72),
     }));
 
     Memory.cfg!.resourceControl!.enabled = true;
     Game.rooms = {};
-    Game.time = 60;
+    Game.time = cadenceTick(60);
     resetRuntimeServices();
     runResourceControl();
     expect((Memory.runtime!.resourceControl as unknown as {
@@ -541,12 +890,12 @@ describe("resource control live-like capacity recovery", () => {
     }).logistics).toEqual(expect.objectContaining({
       available: false,
       blocker: "input_unavailable",
-      updatedAt: 60,
-      expiresAt: 80,
+      updatedAt: cadenceTick(60),
+      expiresAt: cadenceTick(80),
     }));
 
     Memory.runtime = undefined;
-    Game.time = 70;
+    Game.time = cadenceTick(70);
     resetRuntimeServices();
     runResourceControl();
     expect((Memory.runtime!.resourceControl as unknown as {
@@ -554,7 +903,7 @@ describe("resource control live-like capacity recovery", () => {
     }).logistics).toEqual(expect.objectContaining({
       available: false,
       blocker: "input_unavailable",
-      updatedAt: 70,
+      updatedAt: cadenceTick(70),
     }));
 
     const reservationRoom = createMutableRoom(
@@ -574,7 +923,7 @@ describe("resource control live-like capacity recovery", () => {
       mode: "shadow",
       canaryScopes: [],
     };
-    Game.time = 80;
+    Game.time = cadenceTick(80);
     resetRuntimeServices();
     const baselineCapture = beginSynthesisShadowEpochCapture([
       RESOURCE_HYDROGEN,
@@ -792,7 +1141,7 @@ describe("resource control live-like capacity recovery", () => {
     };
     (Game.market.calcTransactionCost as jest.Mock).mockReturnValue(2_000);
 
-    Game.time = 1;
+    Game.time = cadenceTick(1);
     const created = createAutomaticResourceTransferTask(
       source.name,
       receiver.name,
@@ -812,7 +1161,7 @@ describe("resource control live-like capacity recovery", () => {
     if (typeof expired === "string") throw new Error(expired);
     markResourceTransferTaskBlocked(expired.task, "receiver_capacity");
 
-    Game.time = 509;
+    Game.time = cadenceTick(509);
     const saturatedFeeTask = createAutomaticResourceTransferTask(
       source.name,
       shadowReceiver.name,
@@ -821,7 +1170,7 @@ describe("resource control live-like capacity recovery", () => {
       `synthesis:${shadowReceiver.name}:${RESOURCE_HYDROXIDE}`,
     );
     if (typeof saturatedFeeTask === "string") throw new Error(saturatedFeeTask);
-    Game.time = 510;
+    Game.time = cadenceTick(510);
     Memory.data = Memory.data || {};
     (Memory.data as unknown as {
       marketSaleAutomation: unknown;
@@ -1179,7 +1528,7 @@ describe("resource control live-like capacity recovery", () => {
       );
       expect(receiverFact?.receiverTerminalHeadroom).toBe(0);
       expect(receiverFact?.terminalStagingFreeCapacity).toBe(0);
-      expect(receiverFact?.terminalReadyAt).toBe(510);
+      expect(receiverFact?.terminalReadyAt).toBe(cadenceTick(510));
     }
     expect(Memory.runtime?.resourceControl?.rooms[source.name]?.staging).toMatchObject({
       admittedAmount: 2_500,
@@ -1200,7 +1549,7 @@ describe("resource control live-like capacity recovery", () => {
     )).toBe(false);
 
     expect(executeTerminalFeedTasks(source)).toBe(2_000);
-    Game.time = 520;
+    Game.time = cadenceTick(520);
     const coveredCapture = beginSynthesisShadowEpochCapture([
       RESOURCE_KEANIUM,
     ]);
@@ -1293,7 +1642,7 @@ describe("resource control live-like capacity recovery", () => {
       }),
     }));
 
-    Game.time = 530;
+    Game.time = cadenceTick(530);
     const emptyCapture = beginSynthesisShadowEpochCapture([
       RESOURCE_KEANIUM,
     ]);
@@ -1348,13 +1697,13 @@ describe("resource control live-like capacity recovery", () => {
       }),
       cpu: expect.objectContaining({
         attributionVersion: 2,
-        sampleTick: 530,
+        sampleTick: cadenceTick(530),
         measurementAvailable: false,
         producerUsed: 0,
       }),
     }));
 
-    Game.time = 540;
+    Game.time = cadenceTick(540);
     const unavailableCapture = beginSynthesisShadowEpochCapture([
       RESOURCE_KEANIUM,
       RESOURCE_HYDROGEN,
@@ -1485,7 +1834,7 @@ describe("resource control live-like capacity recovery", () => {
       (amount: number) => Math.ceil(amount / 2),
     );
 
-    Game.time = 1;
+    Game.time = cadenceTick(1);
     const created = createAutomaticResourceTransferTask(
       source.name,
       receiver.name,
@@ -1495,7 +1844,7 @@ describe("resource control live-like capacity recovery", () => {
     );
     if (typeof created === "string") throw new Error(created);
 
-    Game.time = 10;
+    Game.time = cadenceTick(10);
     resetRuntimeServices();
     runResourceControl();
 
@@ -1534,7 +1883,7 @@ describe("resource control live-like capacity recovery", () => {
     Game.rooms[receiver.name] = receiver;
     Game.rooms[saturated.name] = saturated;
 
-    Game.time = 10;
+    Game.time = cadenceTick(10);
     resetRuntimeServices();
     runResourceControl();
 
@@ -1559,7 +1908,7 @@ describe("resource control live-like capacity recovery", () => {
     });
 
     expect(executeTerminalFeedTasks(source)).toBe(50_000);
-    Game.time = 20;
+    Game.time = cadenceTick(20);
     resetRuntimeServices();
     runResourceControl();
 
@@ -1597,7 +1946,7 @@ describe("resource control live-like capacity recovery", () => {
       firstObservedAt: 100,
       decisionOrder,
       observedAt: 100,
-      expiresAt: 200,
+      expiresAt: cadenceTick(200),
       allowedSourceRooms,
     });
     const xResource = RESOURCE_CATALYST;
@@ -1665,7 +2014,7 @@ describe("resource control live-like capacity recovery", () => {
         coverage: amount >= demand.desiredAmount ? "covered" : "partial",
         capacity,
         predictedStagingEligibility: staging,
-        terminalReadyAt: 100,
+        terminalReadyAt: cadenceTick(100),
         transactionCost: 0,
         requiredEnergy: 0,
         energyCommitmentAmount: 0,
@@ -2342,7 +2691,7 @@ describe("resource control live-like capacity recovery", () => {
           coverage: "covered",
           capacity: "eligible",
           predictedStagingEligibility: "eligible",
-          terminalReadyAt: 100,
+          terminalReadyAt: cadenceTick(100),
           transactionCost: 0,
           requiredEnergy: 0,
           energyCommitmentAmount: 0,

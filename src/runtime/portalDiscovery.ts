@@ -1,3 +1,4 @@
+import { isDue } from "@/runtime/cadence";
 import { getMemoryService } from "@/runtime/runtimeServices";
 
 const PORTAL_SCAN_INTERVAL = 11;
@@ -8,7 +9,7 @@ interface InterShardDestination {
   room: string;
 }
 
-function ensurePortalStore(): NonNullable<Memory["data"]>["interShardPortals"] {
+function ensurePortalStore(): NonNullable<NonNullable<Memory["data"]>["interShardPortals"]> {
   const data = getMemoryService().ensureData();
   if (!data.interShardPortals) {
     data.interShardPortals = {};
@@ -22,7 +23,7 @@ function isInterShardDestination(
   return typeof (destination as InterShardDestination).shard === "string";
 }
 
-function updatePortalEntriesFromVisibleRooms(store: NonNullable<Memory["data"]>["interShardPortals"]): void {
+function updatePortalEntriesFromVisibleRooms(store: NonNullable<NonNullable<Memory["data"]>["interShardPortals"]>): void {
   const now = Game.time;
 
   for (const room of Object.values(Game.rooms)) {
@@ -50,15 +51,22 @@ function updatePortalEntriesFromVisibleRooms(store: NonNullable<Memory["data"]>[
   }
 }
 
-function cleanupStalePortalEntries(store: NonNullable<Memory["data"]>["interShardPortals"]): void {
+function cleanupStalePortalEntries(store: NonNullable<NonNullable<Memory["data"]>["interShardPortals"]>): number {
+  let removed = 0;
   const now = Game.time;
   for (const [portalId, entry] of Object.entries(store)) {
     const staleByTime = now - entry.lastSeenAt > PORTAL_STALE_TTL;
-    const decayed = typeof entry.ticksToDecay === "number" && entry.ticksToDecay <= 0;
+    const decayed = typeof entry.ticksToDecay === "number" && entry.ticksToDecay - (now - entry.lastSeenAt) <= 0;
     if (staleByTime || decayed) {
-      delete store[portalId];
+      delete store[portalId]; removed++;
     }
   }
+  return removed;
+}
+
+export function cleanupPortalDiscoveryMemory(): number {
+  const store = Memory.data?.interShardPortals;
+  return store ? cleanupStalePortalEntries(store) : 0;
 }
 
 export function runPortalDiscovery(): void {
@@ -66,7 +74,7 @@ export function runPortalDiscovery(): void {
     return;
   }
 
-  if (Game.time % PORTAL_SCAN_INTERVAL !== 0) {
+  if (!isDue("portal.scan", PORTAL_SCAN_INTERVAL)) {
     return;
   }
 

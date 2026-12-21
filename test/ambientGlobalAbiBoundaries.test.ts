@@ -8,6 +8,9 @@ const GLOBAL_DECLARATION = resolve(SRC_ROOT, "global.d.ts");
 
 const PRIVATE_GLOBAL_SLOTS = new Set([
   "__runtimeServices",
+  "__marketTickSession",
+  "__marketSaleDiagnosticsPending",
+  "__marketPerformanceCounters",
   "__cpuMonitor",
   "__productionSamples",
   "__creepMovementState",
@@ -17,6 +20,9 @@ const PRIVATE_GLOBAL_SLOTS = new Set([
   "__creepAssignmentState",
   "__pickupReservations",
   "__workerTaskBoard",
+  "__empireInventoryIndex",
+  "__empireInventoryCounters",
+  "__empireInventoryShadow",
   "colours",
   "roomPlanCache",
 ]);
@@ -26,6 +32,11 @@ const BUILD_GLOBAL_CONSTANTS = new Set([
   "__BUILD_GIT_HASH__",
   "__BUILD_TIME__",
   "__BUILD_TAG__",
+  "__BUILD_COMMIT__",
+  "__BUILD_TREE__",
+  "__BUILD_BRANCH__",
+  "__BUILD_DIRTY__",
+  "__BUILD_DEPLOY_BRANCH__",
 ]);
 
 const EXPECTED_PRIVATE_GLOBAL_SLOTS = [...PRIVATE_GLOBAL_SLOTS].sort();

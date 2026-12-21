@@ -1,13 +1,19 @@
+import { runIsolatedRoomOperation, runIsolatedRoutineRoomOperation } from "@/runtime/runtimeIsolation";
+import { searchRoomPath } from "@/movement/roomPath";
+import { needsFactoryOperatePower } from "@/runtime/factoryControl";
+import { executeTreasuryFencedTerminalCargo } from "@/runtime/treasuryTerminalCargo";
 import type {
   PowerCreepRoomCapability,
   PowerCreepRoomEnergyPolicy,
   PowerCreepTask,
   PowerCreepTaskType,
 } from "@/runtime/powerCreepTypes";
-import { ensureCreepMovementState } from "@/movement/creepState";
+import { clearCreepMovementState, ensureCreepMovementState } from "@/movement/creepState";
+import { issueMove, getMoveIntentDestination } from "@/movement/traffic";
 import { moveToTarget } from "@/movement/pathing";
+import { runOpsDistribution } from "@/runtime/opsDistribution";
 
-export const POWER_CREEP_RENEW_TTL = 200;
+export const POWER_CREEP_RENEW_TTL = 500;
 export const POWER_CREEP_OPS_HIGH_WATER_RATIO = 0.9;
 export const POWER_CREEP_OPS_RETAIN_RATIO = 0.5;
 
@@ -15,14 +21,17 @@ const TASK_PRIORITY: Record<PowerCreepTaskType, number> = {
   renew: 1_000,
   enable_room: 950,
   deposit_ops: 900,
+  withdraw_ops: 850,
   operate_storage: 400,
+  operate_factory: 350,
   regen_source: 300,
-  operate_extension: 300,
+  operate_extension: 500,
   generate_ops: 300,
 };
 
 const POWER_TASKS: Partial<Record<PowerCreepTaskType, PowerConstant>> = {
   operate_storage: PWR_OPERATE_STORAGE,
+  operate_factory: PWR_OPERATE_FACTORY,
   regen_source: PWR_REGEN_SOURCE,
   operate_extension: PWR_OPERATE_EXTENSION,
   generate_ops: PWR_GENERATE_OPS,
@@ -30,6 +39,8 @@ const POWER_TASKS: Partial<Record<PowerCreepTaskType, PowerConstant>> = {
 
 let capabilityCacheTick = -1;
 let capabilityCache: Record<string, PowerCreepRoomCapability> = {};
+let lifecycleTick = -1;
+const lifecycleHandled = new Set<string>();
 
 function getOwnedPowerSpawn(room: Room | undefined): StructurePowerSpawn | null {
   if (!room?.controller?.my) {
@@ -122,11 +133,12 @@ function hasStrongerActivePowerEffect(
 function rebuildCapabilityCache(): void {
   const next: Record<string, PowerCreepRoomCapability> = {};
   for (const powerCreep of Object.values(Game.powerCreeps || {})) {
+    runIsolatedRoutineRoomOperation("rebuildCapabilityCache", powerCreep.name, () => {
     const homeRoom = resolvePowerCreepHomeRoomName(powerCreep);
     const operateExtensionLevel = getPowerLevel(powerCreep, PWR_OPERATE_EXTENSION);
     const regenSourceLevel = getPowerLevel(powerCreep, PWR_REGEN_SOURCE);
     if (!homeRoom || (operateExtensionLevel <= 0 && regenSourceLevel <= 0)) {
-      continue;
+      return 0 as const;
     }
 
     const existing = next[homeRoom];
@@ -134,7 +146,7 @@ function rebuildCapabilityCache(): void {
       existing.powerCreepNames.push(powerCreep.name);
       existing.operateExtensionLevel = Math.max(existing.operateExtensionLevel, operateExtensionLevel);
       existing.regenSourceLevel = Math.max(existing.regenSourceLevel, regenSourceLevel);
-      continue;
+      return 0 as const;
     }
 
     next[homeRoom] = {
@@ -143,6 +155,9 @@ function rebuildCapabilityCache(): void {
       operateExtensionLevel,
       regenSourceLevel,
     };
+  
+      return 0 as const;
+    });
   }
 
   for (const capability of Object.values(next)) {
@@ -169,23 +184,6 @@ export function getRegenSourceLevelForRoom(roomName: string): number {
   return ensureCapabilityCache()[roomName]?.regenSourceLevel || 0;
 }
 
-function isOperateExtensionControlHealthy(roomName: string, capability: PowerCreepRoomCapability): boolean {
-  const room = Game.rooms[roomName];
-  if (!room?.controller?.isPowerEnabled) {
-    return false;
-  }
-
-  return capability.powerCreepNames.some((name) => {
-    const powerCreep = Game.powerCreeps[name];
-    return !!powerCreep &&
-      getPowerLevel(powerCreep, PWR_OPERATE_EXTENSION) > 0 &&
-      powerCreep.ticksToLive != null &&
-      powerCreep.room?.name === roomName &&
-      powerCreep.memory.lastControlTick !== undefined &&
-      powerCreep.memory.lastControlTick >= Game.time - 1;
-  });
-}
-
 export function getPowerCreepRoomEnergyPolicy(roomName: string): PowerCreepRoomEnergyPolicy {
   const capability = ensureCapabilityCache()[roomName];
   if (!capability || capability.operateExtensionLevel <= 0) {
@@ -197,8 +195,9 @@ export function getPowerCreepRoomEnergyPolicy(roomName: string): PowerCreepRoomE
   }
 
   return {
+    // 技能归属决定分工。冷却、续命、缺 OPS 或未出生都不把任务退回 carrier。
     suppressSpawnSupply: true,
-    suppressExtensionSupply: isOperateExtensionControlHealthy(roomName, capability),
+    suppressExtensionSupply: true,
     managePowerSpawnSupply: true,
   };
 }
@@ -279,17 +278,26 @@ function isTaskObsolete(powerCreep: PowerCreep, task: PowerCreepTask, room: Room
       return !!room.controller?.isPowerEnabled;
     case "renew":
       return powerCreep.ticksToLive == null || powerCreep.ticksToLive >= POWER_CREEP_RENEW_TTL;
+    case "withdraw_ops": {
+      const target = getTaskTarget(task) as AnyStoreStructure | null;
+      return !target || (target.store.getUsedCapacity(RESOURCE_OPS) ?? 0) <= 0 ||
+        powerCreep.store.getUsedCapacity(RESOURCE_OPS) >= opsReserve(powerCreep) || (powerCreep.store.getFreeCapacity() ?? 0) <= 0;
+    }
     case "deposit_ops": {
       const capacity = powerCreep.store.getCapacity() || 0;
       return powerCreep.store.getUsedCapacity(RESOURCE_OPS) <= Math.floor(capacity * POWER_CREEP_OPS_RETAIN_RATIO);
+    }
+    case "operate_factory": {
+      const target = getTaskTarget(task);
+      return !target || !needsFactoryOperatePower(room, target as StructureFactory, getPowerLevel(powerCreep, PWR_OPERATE_FACTORY)) ||
+        (getActivePowerEffect(target, PWR_OPERATE_FACTORY)?.ticksRemaining ?? 0) > 50;
     }
     case "operate_storage": {
       const target = getTaskTarget(task);
       if (!powerCreep.powers[PWR_OPERATE_STORAGE] || !target) {
         return true;
       }
-      return hasActivePowerEffect(target, PWR_OPERATE_STORAGE) &&
-        getPowerCooldown(powerCreep, PWR_OPERATE_STORAGE) !== 0;
+      return (getActivePowerEffect(target, PWR_OPERATE_STORAGE)?.ticksRemaining ?? 0) > 50;
     }
     case "regen_source":
       return !powerCreep.powers[PWR_REGEN_SOURCE] || !getTaskTarget(task);
@@ -315,16 +323,22 @@ function pruneObsoleteTasks(powerCreep: PowerCreep, room: Room): void {
   );
 }
 
-function scheduleLifecycleTasks(powerCreep: PowerCreep, room: Room, powerSpawn: StructurePowerSpawn | null): void {
+function scheduleEnableRoomTask(powerCreep: PowerCreep, room: Room): void {
   if (room.controller && !room.controller.isPowerEnabled) {
     enqueuePowerCreepTask(powerCreep, "enable_room", room.controller.id);
   }
-  if (powerSpawn && powerCreep.ticksToLive != null && powerCreep.ticksToLive < POWER_CREEP_RENEW_TTL) {
-    enqueuePowerCreepTask(powerCreep, "renew", powerSpawn.id);
-  }
+}
+
+function opsReserve(powerCreep: PowerCreep): number {
+  return Math.min(Math.floor((powerCreep.store.getCapacity() || 0) * POWER_CREEP_OPS_RETAIN_RATIO),
+    Math.max(20, 2 * getPowerOpsCost(powerCreep, PWR_OPERATE_EXTENSION) + getPowerOpsCost(powerCreep, PWR_OPERATE_STORAGE)));
 }
 
 function scheduleOpsTasks(powerCreep: PowerCreep, room: Room): void {
+  if (powerCreep.store.getUsedCapacity(RESOURCE_OPS) < opsReserve(powerCreep)) {
+    const source = [room.storage, room.terminal].find(target => target && (target.store.getUsedCapacity(RESOURCE_OPS) ?? 0) > 0);
+    if (source) enqueuePowerCreepTask(powerCreep, "withdraw_ops", source.id);
+  }
   if (isPowerReady(powerCreep, PWR_GENERATE_OPS)) {
     enqueuePowerCreepTask(powerCreep, "generate_ops");
   }
@@ -344,10 +358,17 @@ function scheduleOperateStorage(powerCreep: PowerCreep, room: Room): void {
   if (!room.storage || getPowerLevel(powerCreep, PWR_OPERATE_STORAGE) <= 0) {
     return;
   }
-  const hasEffect = hasActivePowerEffect(room.storage, PWR_OPERATE_STORAGE);
-  if (!hasEffect || getPowerCooldown(powerCreep, PWR_OPERATE_STORAGE) === 0) {
+  if ((getActivePowerEffect(room.storage, PWR_OPERATE_STORAGE)?.ticksRemaining ?? 0) <= 50) {
     enqueuePowerCreepTask(powerCreep, "operate_storage", room.storage.id);
   }
+}
+
+function scheduleOperateFactory(powerCreep: PowerCreep, room: Room): void {
+  if (!isPowerReady(powerCreep, PWR_OPERATE_FACTORY)) return;
+  const level = getPowerLevel(powerCreep, PWR_OPERATE_FACTORY);
+  const factory = room.find(FIND_MY_STRUCTURES).find(s => s.structureType === STRUCTURE_FACTORY) as StructureFactory | undefined;
+  if (factory && (getActivePowerEffect(factory, PWR_OPERATE_FACTORY)?.ticksRemaining ?? 0) <= 50 &&
+      needsFactoryOperatePower(room, factory, level)) enqueuePowerCreepTask(powerCreep, "operate_factory", factory.id);
 }
 
 function scheduleRegenSource(powerCreep: PowerCreep, room: Room): void {
@@ -356,7 +377,7 @@ function scheduleRegenSource(powerCreep: PowerCreep, room: Room): void {
   }
 
   const sources = refreshSourceRotation(powerCreep, room);
-  if (sources.length < 2) {
+  if (sources.length < 1) {
     return;
   }
   const index = (powerCreep.memory.nextRegenSourceIndex || 0) % sources.length;
@@ -399,6 +420,10 @@ function isTaskRunnable(powerCreep: PowerCreep, task: PowerCreepTask): boolean {
   if (task.type === "renew" || task.type === "enable_room") {
     return !!getTaskTarget(task);
   }
+  if (task.type === "withdraw_ops") {
+    const target = getTaskTarget(task) as AnyStoreStructure | null;
+    return !!target && (target.store.getUsedCapacity(RESOURCE_OPS) ?? 0) > 0 && (powerCreep.store.getFreeCapacity() ?? 0) > 0;
+  }
   if (task.type === "deposit_ops") {
     const target = getTaskTarget(task) as StructureStorage | null;
     return !!target && target.store.getFreeCapacity(RESOURCE_OPS) > 0 &&
@@ -437,19 +462,26 @@ function movePowerCreepToTarget(
   powerCreep: PowerCreep,
   target: RoomObject,
   range: 1 | 2 | 3,
-): void {
+): ScreepsReturnCode {
   if (powerCreep.room?.name !== target.pos.roomName) {
-    powerCreep.moveTo(target, { reusePath: 5, range });
-    return;
+    const step = searchRoomPath(powerCreep.pos, target.pos, { range, maxRooms: 16, maxOps: 8000, mover: powerCreep }, "execution").path[0];
+    if (step) {
+      const direction = ([TOP, TOP_RIGHT, RIGHT, BOTTOM_RIGHT, BOTTOM, BOTTOM_LEFT, LEFT, TOP_LEFT] as const).find(value => {
+        const destination = getMoveIntentDestination(powerCreep.pos, value);
+        return destination?.x === step.x && destination.y === step.y && destination.roomName === step.roomName;
+      });
+      if (direction) return issueMove(powerCreep, direction);
+    }
+    return ERR_NO_PATH;
   }
-  moveToTarget(powerCreep, target, range, { reusePath: 5, ignoreCreeps: true });
+  return moveToTarget(powerCreep, target, range, { reusePath: 5, ignoreCreeps: true });
 }
 
-function moveToTaskTarget(powerCreep: PowerCreep, task: PowerCreepTask, target: RoomObject | null): void {
+function moveToTaskTarget(powerCreep: PowerCreep, task: PowerCreepTask, target: RoomObject | null): ScreepsReturnCode | undefined {
   if (!target) {
     return;
   }
-  movePowerCreepToTarget(powerCreep, target, getTaskRange(task));
+  return movePowerCreepToTarget(powerCreep, target, getTaskRange(task));
 }
 
 function prepositionForTask(powerCreep: PowerCreep, task: PowerCreepTask): void {
@@ -468,7 +500,7 @@ function prepositionForTask(powerCreep: PowerCreep, task: PowerCreepTask): void 
 function syncPowerTaskWorkAnchor(powerCreep: PowerCreep, task: PowerCreepTask | undefined): void {
   const movementState = ensureCreepMovementState(powerCreep);
   const target = task ? getTaskTarget(task) : null;
-  if (!target) {
+  if (!task || !target) {
     delete movementState.workAnchor;
     return;
   }
@@ -489,7 +521,7 @@ function finishSuccessfulTask(powerCreep: PowerCreep, task: PowerCreepTask): voi
     }
   }
   const movementState = ensureCreepMovementState(powerCreep);
-  delete movementState.movePathState;
+  if (task.type !== "generate_ops") delete movementState.movePathState;
   if (task.type === "operate_storage" || task.type === "regen_source") {
     delete movementState.workAnchor;
   }
@@ -501,21 +533,20 @@ function handleTaskResult(
   task: PowerCreepTask,
   target: RoomObject | null,
   result: ScreepsReturnCode,
-): void {
+): ScreepsReturnCode | undefined {
   if (result === OK) {
     finishSuccessfulTask(powerCreep, task);
     return;
   }
   if (result === ERR_NOT_IN_RANGE) {
-    moveToTaskTarget(powerCreep, task, target);
-    return;
+    return moveToTaskTarget(powerCreep, task, target);
   }
   if (result === ERR_INVALID_TARGET || result === ERR_NOT_FOUND) {
     removePowerCreepTask(powerCreep, task.id);
   }
 }
 
-function executeTask(powerCreep: PowerCreep, task: PowerCreepTask): void {
+function executeTask(powerCreep: PowerCreep, task: PowerCreepTask): ScreepsReturnCode | undefined {
   const target = getTaskTarget(task);
   if (target && powerCreep.pos.getRangeTo(target.pos) <= getTaskRange(task)) {
     delete ensureCreepMovementState(powerCreep).movePathState;
@@ -541,8 +572,19 @@ function executeTask(powerCreep: PowerCreep, task: PowerCreepTask): void {
       result = powerCreep.transfer(target as StructureStorage, RESOURCE_OPS, amount);
       break;
     }
+    case "withdraw_ops": {
+      const source = target as StructureStorage | StructureTerminal;
+      const amount = Math.min(opsReserve(powerCreep) - powerCreep.store.getUsedCapacity(RESOURCE_OPS),
+        source.store.getUsedCapacity(RESOURCE_OPS), powerCreep.store.getFreeCapacity());
+      if (amount <= 0) { removePowerCreepTask(powerCreep, task.id); return; }
+      result = executeTreasuryFencedTerminalCargo(source, () => powerCreep.withdraw(source, RESOURCE_OPS, amount));
+      break;
+    }
     case "generate_ops":
       result = powerCreep.usePower(PWR_GENERATE_OPS);
+      break;
+    case "operate_factory":
+      result = powerCreep.usePower(PWR_OPERATE_FACTORY, target || undefined);
       break;
     case "operate_storage":
       result = powerCreep.usePower(PWR_OPERATE_STORAGE, target || undefined);
@@ -551,13 +593,21 @@ function executeTask(powerCreep: PowerCreep, task: PowerCreepTask): void {
       result = powerCreep.usePower(PWR_REGEN_SOURCE, target || undefined);
       break;
     case "operate_extension":
-      result = powerCreep.usePower(PWR_OPERATE_EXTENSION, target || undefined);
+      result = executeTreasuryFencedTerminalCargo(target, () => powerCreep.usePower(PWR_OPERATE_EXTENSION, target || undefined));
       break;
     default:
       return;
   }
 
-  handleTaskResult(powerCreep, task, target, result);
+  const moveResult = handleTaskResult(powerCreep, task, target, result);
+  if (task.type === "renew") {
+    powerCreep.memory.lifecycle = {
+      tick: Game.time, action: "renew", result, ttl: powerCreep.ticksToLive,
+      pos: { x: powerCreep.pos.x, y: powerCreep.pos.y, roomName: powerCreep.pos.roomName },
+      ...(moveResult !== undefined ? { moveResult } : {}),
+    };
+  }
+  return result;
 }
 
 function trySpawnPowerCreep(powerCreep: PowerCreep, room: Room): void {
@@ -570,11 +620,66 @@ function trySpawnPowerCreep(powerCreep: PowerCreep, room: Room): void {
   }
   const powerSpawn = getOwnedPowerSpawn(room);
   if (powerSpawn) {
-    powerCreep.spawn(powerSpawn);
+    const result = powerCreep.spawn(powerSpawn);
+    powerCreep.memory.lifecycle = { tick: Game.time, action: "spawn", result };
+    if (result === OK) {
+      powerCreep.memory.tasks = [];
+      delete powerCreep.memory._spawnYield;
+      clearCreepMovementState(powerCreep);
+    }
+  }
+}
+
+/** 生存动作走 T1；普通技能与跨房 OPS 规划仍走 T2。每个 PC 每 tick 只执行一次生存动作。 */
+function runPowerCreepLifecycleFor(powerCreep: PowerCreep): boolean {
+  if (lifecycleTick !== Game.time) {
+    lifecycleTick = Game.time;
+    lifecycleHandled.clear();
+  }
+  if (lifecycleHandled.has(powerCreep.name)) return true;
+  if (powerCreep.shard && powerCreep.shard !== Game.shard?.name) return true;
+  const homeRoomName = resolvePowerCreepHomeRoomName(powerCreep);
+  const room = homeRoomName ? Game.rooms[homeRoomName] : undefined;
+  if (!room) return true;
+  const ttl = powerCreep.ticksToLive;
+  if (ttl == null || !Number.isFinite(ttl) || ttl <= 0) {
+    lifecycleHandled.add(powerCreep.name);
+    trySpawnPowerCreep(powerCreep, room);
+    return true;
+  }
+  if (!powerCreep.room || !powerCreep.pos) return true;
+  if (ttl >= POWER_CREEP_RENEW_TTL) return false;
+  lifecycleHandled.add(powerCreep.name);
+  powerCreep.memory.lastControlTick = Game.time;
+  const powerSpawn = getOwnedPowerSpawn(room);
+  if (powerSpawn) {
+    // 续命覆盖旧的让位请求，避免经济工作或重复让位消耗最后的返程时间。
+    delete powerCreep.memory._spawnYield;
+    enqueuePowerCreepTask(powerCreep, "renew", powerSpawn.id);
+    const task = ensureTaskQueue(powerCreep).find(candidate => candidate.type === "renew")!;
+    syncPowerTaskWorkAnchor(powerCreep, task);
+    executeTask(powerCreep, task);
+  }
+  return true;
+}
+
+export function runPowerCreepLifecycle(): void {
+  for (const powerCreep of Object.values(Game.powerCreeps || {})) {
+    runIsolatedRoomOperation("powerCreepLifecycle", powerCreep.name, () => runPowerCreepLifecycleFor(powerCreep));
   }
 }
 
 function runPowerCreep(powerCreep: PowerCreep): void {
+  if (runPowerCreepLifecycleFor(powerCreep)) {
+    // T2 仍获准时沿用独立的产 OPS 槽位；不覆盖 T1 的续命移动或工作锚点。
+    if (lifecycleHandled.has(powerCreep.name) && Number.isFinite(powerCreep.ticksToLive) && (powerCreep.ticksToLive ?? 0) > 0 &&
+        powerCreep.room && powerCreep.pos && (!powerCreep.shard || powerCreep.shard === Game.shard?.name) &&
+        isPowerReady(powerCreep, PWR_GENERATE_OPS) && powerCreep.store.getFreeCapacity() >= getGenerateOpsAmount(powerCreep)) {
+      enqueuePowerCreepTask(powerCreep, "generate_ops");
+      executeTask(powerCreep, ensureTaskQueue(powerCreep).find(task => task.type === "generate_ops")!);
+    }
+    return;
+  }
   // spawn 让位指令优先：powerCreep 的任务逻辑（movePowerCreepToTarget）
   // 会覆盖 spawn 侧的直接 move，本 tick 让出出生位一步并跳过任务行为。
   // 指令带 tick，过期即忽略并清除。
@@ -582,7 +687,7 @@ function runPowerCreep(powerCreep: PowerCreep): void {
   if (spawnYield) {
     delete powerCreep.memory._spawnYield;
     if (Game.time - spawnYield.tick >= 0 && Game.time - spawnYield.tick <= 2) {
-      powerCreep.move(spawnYield.dir);
+      issueMove(powerCreep, spawnYield.dir);
       return;
     }
   }
@@ -595,28 +700,12 @@ function runPowerCreep(powerCreep: PowerCreep): void {
     return;
   }
 
-  // Live Screeps may expose null or NaN for an unspawned Power Creep even
-  // though the community type currently models only undefined. This check
-  // must stay ahead of room/pos guards because unspawned PCs expose neither.
-  const ticksToLive = powerCreep.ticksToLive;
-  if (ticksToLive == null || !Number.isFinite(ticksToLive)) {
-    trySpawnPowerCreep(powerCreep, room);
-    return;
-  }
-
-  // Power Creep 在跨 shard 或出生/消失的边界 tick 里，可能仍报告寿命，
-  // 但尚未暴露当前 shard 的 room/pos。此时不能执行本地任务，否则任何
-  // 距离判断都会中断整个主循环。
-  if (!powerCreep.room || !powerCreep.pos) {
-    return;
-  }
-
   powerCreep.memory.lastControlTick = Game.time;
-  const powerSpawn = getOwnedPowerSpawn(room);
   pruneObsoleteTasks(powerCreep, room);
-  scheduleLifecycleTasks(powerCreep, room, powerSpawn);
+  scheduleEnableRoomTask(powerCreep, room);
   scheduleOpsTasks(powerCreep, room);
   scheduleOperateStorage(powerCreep, room);
+  scheduleOperateFactory(powerCreep, room);
   scheduleRegenSource(powerCreep, room);
   scheduleOperateExtension(powerCreep, room);
 
@@ -644,21 +733,33 @@ function runPowerCreep(powerCreep: PowerCreep): void {
   if (!storageMaintenance && !prepositionTask && !task) {
     delete ensureCreepMovementState(powerCreep).movePathState;
   }
-  if (task) {
-    executeTask(powerCreep, task);
+  const result = task ? executeTask(powerCreep, task) : undefined;
+  // usePower 是同一原生 intent 槽位。保留已成功的技能；赶路或取放货时
+  // 则使用空闲槽位产 OPS，且不清掉主任务的路径与工作锚点。
+  const usedPower = task && POWER_TASKS[task.type] !== undefined && result === OK;
+  if (!usedPower && task?.type !== "generate_ops") {
+    const generateOps = ensureTaskQueue(powerCreep).find(candidate => candidate.type === "generate_ops");
+    if (generateOps && isTaskRunnable(powerCreep, generateOps)) executeTask(powerCreep, generateOps);
   }
 }
 
 export function runPowerCreepControl(): void {
   capabilityCacheTick = -1;
   for (const powerCreep of Object.values(Game.powerCreeps || {})) {
+    runIsolatedRoutineRoomOperation("runPowerCreepControl", powerCreep.name, () => {
     runPowerCreep(powerCreep);
+  
+      return 0 as const;
+    });
   }
   capabilityCacheTick = -1;
   ensureCapabilityCache();
+  runOpsDistribution();
 }
 
 export function resetPowerCreepControlCacheForTest(): void {
   capabilityCacheTick = -1;
   capabilityCache = {};
+  lifecycleTick = -1;
+  lifecycleHandled.clear();
 }

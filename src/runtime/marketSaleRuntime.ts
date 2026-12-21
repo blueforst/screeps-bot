@@ -1,3 +1,13 @@
+import { beginMarketComparisonCycle, stageMarketComparisonProtection, flushMarketComparison } from "@/runtime/market/comparison";
+import { compactMarketRequested } from "@/runtime/market/liveState";
+import { runCompactMarketLive } from "@/runtime/market/live";
+import { baseMineralOverflowNetFloor, recordBaseMineralOverflow, liveBaseMineralOverflow } from "@/runtime/baseMineralOverflow";
+import { bumpMarketPerformanceCounter, snapshotMarketPerformanceCounters } from "@/runtime/marketPerformanceCounters";
+import {
+  flushMarketSaleDiagnostics,
+  markMarketSaleDiagnosticsPlanningTick,
+  measureMarketSubPhase,
+} from "@/runtime/marketSaleDiagnostics";
 import {
   collectMarketSaleDomainActivity,
   runMarketSaleAutomation,
@@ -34,6 +44,64 @@ import { collectLiveMarketSaleProtectionLedger } from "@/runtime/marketSaleProte
 
 const DEFAULT_MINIMUM_TERMINAL_FREE_CAPACITY = 50_000;
 const MINIMUM_PRICING_CPU_BUCKET = 5_000;
+// ── 市场规划分频（提交 E）────────────────────────────────────────────────
+// ResourceControl 的 runtime.updatedAt 每 full planning tick 都会推进，不能作为
+// 市场 planning 触发条件（否则 observe 下每 tick 都做完整 planning：全量
+// protection + 定价 + 候选组合 + V3 规划）。常规 planning 每 N tick 一次；
+// 出现 exposure（managed/pending/direct pending）、config revision 或
+// migration 状态 revision 变化时立即恢复逐 tick 安全路径。preflight 的
+// latch/reconcile/drain 不受分频影响，仍然每 tick 执行。
+//
+// ── 显式 planning 授权 ────────────────────────────────────────────────────
+// 本层是唯一的 due 判定者，并通过 runAutomation 输入的 planningAuthorized
+// 显式下发给内层；内层不再从 ResourceControl.updatedAt 猜测 planning 周期
+//（RC 新鲜度在内层仍叠加为新订单 planning 硬门，语义不变）。
+const MARKET_PLANNING_INTERVAL_TICKS = 5;
+
+function readLastMarketPlanningCycle(): {
+  tick?: number;
+  configRevision?: string;
+  stateRevision?: string;
+} {
+  const runtime = Memory.runtime?.marketSaleAutomation as
+    | (NonNullable<NonNullable<Memory["runtime"]>["marketSaleAutomation"]> & {
+        lastPlanningCycleTick?: number;
+        lastPlanningConfigRevision?: string;
+        lastPlanningStateRevision?: string;
+      })
+    | undefined;
+  return {
+    tick: runtime?.lastPlanningCycleTick,
+    configRevision: runtime?.lastPlanningConfigRevision,
+    stateRevision: runtime?.lastPlanningStateRevision,
+  };
+}
+
+/**
+ * 供分频 due 判定的轻量状态 revision 标记：config revision 之外，再纳入
+ * direct 迁移状态机的可观测 revision（migrationStatus / migrationBlockedReason）。
+ * permit revision 的变更经 cfg 内容（configRevision）或 V3 preflight 的
+ * operator fingerprint 失配 fail-closed 路径显形，均会触发立即 planning 或
+ * 逐 tick 安全 reconcile。只做字符串拼接，不触碰 permit 哈希计算。
+ */
+function marketPlanningStateRevision(
+  config: { configRevision?: string },
+  rawData: unknown,
+): string {
+  const dataRecord = isPlainRecord(rawData) ? rawData : undefined;
+  const direct = isPlainRecord(dataRecord?.directAutomation)
+    ? dataRecord?.directAutomation
+    : undefined;
+  return [
+    config.configRevision ?? "",
+    typeof direct?.migrationStatus === "string"
+      ? direct.migrationStatus
+      : "",
+    typeof direct?.migrationBlockedReason === "string"
+      ? direct.migrationBlockedReason
+      : "",
+  ].join("|");
+}
 const ORDER_BOOK_REFRESH_TICKS = 100;
 const HISTORY_REFRESH_TICKS = 5_000;
 const MAX_CACHED_RESOURCES = 8;
@@ -177,6 +245,10 @@ export function composeMarketSalePlanCandidates(
   return Object.values(protection.entries)
     .map((entry): MarketSalePlanCandidate => {
       const price = pricing.snapshots[entry.resource];
+      const v3 = (Memory.data?.marketSaleAutomation?.directAutomation as MarketDirectContinuousAutomationState | undefined)?.baseResourceV3;
+      const overflowTier = config.directCapability === "continuous-v3" && isMarketBaseResource(entry.resource) &&
+        v3?.scope?.laneLifecycles.some(lane => lane.sellerRoomName === entry.roomName && lane.resource === entry.resource && lane.stage === "continuous" && lane.status === "writable")
+        ? liveBaseMineralOverflow(entry, context.currentTick).tier : undefined;
       const protectionReasons = entry.issues.map(
         (issue) =>
           `protection:${issue.code}${
@@ -211,7 +283,11 @@ export function composeMarketSalePlanCandidates(
         roomName: entry.roomName,
         resourceType: entry.resource,
         protectionEntry: entry,
-        effectiveNetFloor: price?.effectiveNetFloor ?? 0,
+        overflowTier,
+        effectiveNetFloor: overflowTier !== undefined && price?.effectiveNetFloor
+          ? baseMineralOverflowNetFloor(entry, context.currentTick, price.effectiveNetFloor,
+              (Memory.data?.marketSaleAutomation?.directAutomation as MarketDirectContinuousAutomationState | undefined)?.baseResourceV3?.dynamicFloorProjection)
+          : price?.effectiveNetFloor ?? 0,
         historyTrusted: price?.historyResult?.trusted,
         historyCompleteDayCount: price?.historyResult?.completeDayCount,
         historyAcceptedDayCount: price?.historyResult?.acceptedDayCount,
@@ -764,7 +840,7 @@ function continuousProtectionOptions(
  * exposure still gets a current-tick protection collection on every tick;
  * ResourceControl freshness remains a hard gate for new-order planning.
  */
-export function runLiveMarketSaleAutomation(
+function runMarketSaleRuntimeCycle(
   dependencies: MarketSaleRuntimeDependencies = {},
 ): MarketSaleAutomationResult {
   const collectProtection =
@@ -780,7 +856,9 @@ export function runLiveMarketSaleAutomation(
         NonNullable<Memory["data"]>["marketSaleAutomation"]
       >)
     : undefined;
-  const domainActivity = collectMarketSaleDomainActivity(rawData);
+  const domainActivity = measureMarketSubPhase("domainScan", () =>
+    collectMarketSaleDomainActivity(rawData),
+  );
   const domainActivityInput = {
     stagingAmount: domainActivity.stagingAmount,
     reservationAmount: domainActivity.reservationAmount,
@@ -790,8 +868,7 @@ export function runLiveMarketSaleAutomation(
   };
   const resourceControlCurrent =
     Memory.runtime?.resourceControl?.updatedAt === Game.time;
-  const exposureCandidates =
-    exposureProtectionCandidates(rawData);
+
   const dataRecord = isPlainRecord(rawData)
     ? rawData
     : undefined;
@@ -867,6 +944,18 @@ export function runLiveMarketSaleAutomation(
               undefined))),
   );
 
+  const exposureCandidates =
+    exposureProtectionCandidates(rawData);
+  const lastPlanningCycle = readLastMarketPlanningCycle();
+  const planningStateRevision = marketPlanningStateRevision(config, rawData);
+  const marketPlanningDue =
+    hasExposureState ||
+    exposureCandidates.length > 0 ||
+    typeof lastPlanningCycle.tick !== "number" ||
+    Game.time - lastPlanningCycle.tick >= MARKET_PLANNING_INTERVAL_TICKS ||
+    lastPlanningCycle.configRevision !== config.configRevision ||
+    lastPlanningCycle.stateRevision !== planningStateRevision;
+
   if (
     !config.validForPlanning ||
     (config.mode !== "shadow" &&
@@ -874,9 +963,38 @@ export function runLiveMarketSaleAutomation(
       config.mode !== "direct" &&
       config.mode !== "hybrid") ||
     !data ||
-    (!resourceControlCurrent && !hasExposureState)
+    !marketPlanningDue
   ) {
-    return runAutomation(domainActivityInput);
+    bumpMarketPerformanceCounter(
+      config.validForPlanning && data && !marketPlanningDue && hasExposureState === false
+        ? "marketPlanningDeferredTicks"
+        : "marketFastPathTicks",
+    );
+    // deferred tick：显式下发 planningAuthorized=false——内层的
+    // exposure 安全 reconcile/drain/latch/pending 照常，planning 不执行。
+    const result = runAutomation({
+      ...domainActivityInput,
+      planningAuthorized: false,
+    });
+    flushMarketSaleDiagnostics();
+    snapshotMarketPerformanceCounters();
+    return result;
+  }
+  bumpMarketPerformanceCounter("marketPlanningDueTicks");
+  // 记录本 tick 为市场 planning 周期：config revision 与 migration 状态
+  // revision 一并锚定，任一变化（operator 调整配置/permit/迁移状态跃迁）
+  // 会立即触发下一次 planning。
+  const runtimeForPlanningCycle = Memory.runtime?.marketSaleAutomation as
+    (NonNullable<NonNullable<Memory["runtime"]>["marketSaleAutomation"]> & {
+      lastPlanningCycleTick?: number;
+      lastPlanningConfigRevision?: string;
+      lastPlanningStateRevision?: string;
+    })
+    | undefined;
+  if (runtimeForPlanningCycle) {
+    runtimeForPlanningCycle.lastPlanningCycleTick = Game.time;
+    runtimeForPlanningCycle.lastPlanningConfigRevision = config.configRevision;
+    runtimeForPlanningCycle.lastPlanningStateRevision = planningStateRevision;
   }
 
   try {
@@ -892,17 +1010,27 @@ export function runLiveMarketSaleAutomation(
     // 观测等）自动回到全量路径。
     const skipOuterCollection =
       !resourceControlCurrent && exposureCandidates.length === 0;
+    bumpMarketPerformanceCounter(
+      resourceControlCurrent ? "marketPlanningTicks" : "marketExposureTicks",
+    );
     const protection = skipOuterCollection
       ? undefined
-      : collectProtection(
-          config,
-          isPlainRecord(data.managedOrders)
-            ? data.managedOrders
-            : undefined,
-          resourceControlCurrent
-            ? canonicalContinuousProtection
-            : { candidates: exposureCandidates },
-        );
+      : measureMarketSubPhase("protectionOuter", () => {
+          bumpMarketPerformanceCounter("protectionOuterCollections");
+          return collectProtection(
+            config,
+            isPlainRecord(data.managedOrders)
+              ? data.managedOrders
+              : undefined,
+            resourceControlCurrent
+              ? canonicalContinuousProtection
+              : { candidates: exposureCandidates },
+          );
+        });
+    stageMarketComparisonProtection(protection);
+    if (protection && resourceControlCurrent && config.directCapability === "continuous-v3") {
+      recordBaseMineralOverflow(Object.values(protection.entries), Game.time);
+    }
     const usesMarketBaseResourceSuccessor =
       config.directCapability === "continuous-v3";
     // V3 preflight 会递归冻结 canonical trustedFloors 以关闭 TOCTOU。
@@ -940,7 +1068,9 @@ export function runLiveMarketSaleAutomation(
       : "resource_control_cycle_stale";
     if (pricingAllowed) {
       try {
-        pricing = collectCachedPricing(config, pricingStore, collectPricing);
+        pricing = measureMarketSubPhase("pricingRefresh", () =>
+          collectCachedPricing(config, pricingStore, collectPricing),
+        );
         pricingEvidenceFresh =
           pricingResultCache !== undefined &&
           cacheStillFresh(
@@ -963,17 +1093,20 @@ export function runLiveMarketSaleAutomation(
       pricingRejectionReason,
     };
     const candidates = protection
-      ? composeMarketSalePlanCandidates(
-          config,
-          protection,
-          pricing,
-          compositionContext,
+      ? measureMarketSubPhase("candidateComposition", () =>
+          composeMarketSalePlanCandidates(
+            config,
+            protection,
+            pricing,
+            compositionContext,
+          ),
         )
       : [];
     const readMarketBaseResourceCandidates =
       config.directCapability ===
       "continuous-v3"
-        ? () => {
+        ? () =>
+          measureMarketSubPhase("v3FreshProtectionRead", () => {
             // 每次 v3 full read 都重新采集 current production protection。
             // pricing history/energy snapshot 是本 planning tick 的已验证
             // resource-scoped 证据；BUY book 与 terminal 由 v3 planner另读。
@@ -987,13 +1120,14 @@ export function runLiveMarketSaleAutomation(
                   : undefined,
                 canonicalContinuousProtection,
               );
+            stageMarketComparisonProtection(freshProtection);
             return composeMarketSalePlanCandidates(
               config,
               freshProtection,
               pricing,
               compositionContext,
             );
-          }
+          })
         : undefined;
     const marketBaseResourceTrustedFloorSuccessor:
       | MarketBaseResourceTrustedFloorSuccessorInput
@@ -1008,18 +1142,27 @@ export function runLiveMarketSaleAutomation(
             trustedFloors: pricingStore.trustedFloors,
           }
         : undefined;
-    const result = runAutomation({
-      candidates,
-      ...(readMarketBaseResourceCandidates
-        ? {
-            readMarketBaseResourceCandidates,
-          }
-        : {}),
-      ...(marketBaseResourceTrustedFloorSuccessor
-        ? { marketBaseResourceTrustedFloorSuccessor }
-        : {}),
-      ...domainActivityInput,
-    });
+    if (resourceControlCurrent) {
+      markMarketSaleDiagnosticsPlanningTick();
+    }
+    const result = measureMarketSubPhase("automationEnvelope", () =>
+      runAutomation({
+        candidates,
+        // due tick：显式授权 full planning（内层仍叠加 RC 新鲜度硬门）。
+        planningAuthorized: true,
+        ...(readMarketBaseResourceCandidates
+          ? {
+              readMarketBaseResourceCandidates,
+            }
+          : {}),
+        ...(marketBaseResourceTrustedFloorSuccessor
+          ? { marketBaseResourceTrustedFloorSuccessor }
+          : {}),
+        ...domainActivityInput,
+      }),
+    );
+    flushMarketSaleDiagnostics();
+    snapshotMarketPerformanceCounters();
     if (resourceControlCurrent && !pricingEvidenceFresh) {
       resetShadowQualification(pricingRejectionReason);
       result.rejectedByReason[pricingRejectionReason] =
@@ -1033,6 +1176,17 @@ export function runLiveMarketSaleAutomation(
       }`,
     );
     resetShadowQualification("live_adapter_failed");
-    return runAutomation(domainActivityInput);
+    // fail-closed 重试不带 planning 授权：只保留每 tick 安全语义。
+    return runAutomation({ ...domainActivityInput, planningAuthorized: false });
   }
+}
+
+/** 首发观察在原交易编排结束后执行，异常不改变生产返回值。 */
+export function runLiveMarketSaleAutomation(
+  dependencies: MarketSaleRuntimeDependencies = {},
+): MarketSaleAutomationResult {
+  if (compactMarketRequested()) return runCompactMarketLive(dependencies);
+  try { beginMarketComparisonCycle(); } catch { /* 观察不可用不影响生产。 */ }
+  try { return runMarketSaleRuntimeCycle(dependencies); }
+  finally { try { flushMarketComparison(); } catch { /* 观察失败不影响生产。 */ } }
 }

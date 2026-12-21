@@ -1,7 +1,7 @@
 import { getMemoryService } from "@/runtime/runtimeServices";
 
-const MAX_CLAIM_SUMMARIES = 24;
-const MAX_ROOM_SUMMARIES = 32;
+const MAX_CLAIM_SUMMARIES = 512;
+const MAX_ROOM_SUMMARIES = 512;
 
 export interface CrossShardClaimSummary {
   room: string;
@@ -16,7 +16,7 @@ export interface CrossShardRoomSummary {
   hasStorage: boolean;
 }
 
-function ensureCrossShardRuntimeStore(): NonNullable<Memory["runtime"]>["crossShard"] {
+function ensureCrossShardRuntimeStore(): NonNullable<NonNullable<Memory["runtime"]>["crossShard"]> {
   const runtime = getMemoryService().ensureRuntime();
   runtime.crossShard = runtime.crossShard || {};
   runtime.crossShard.remotes = runtime.crossShard.remotes || {};
@@ -71,6 +71,8 @@ export function runCrossShardSignals(): void {
   const store = ensureCrossShardRuntimeStore();
   const claims = store.claims || {};
   const rooms = store.rooms || {};
+  for (const name of Object.keys(claims)) if (!Game.rooms[name]?.controller?.my) delete claims[name];
+  for (const name of Object.keys(rooms)) if (!Game.rooms[name]?.controller?.my) delete rooms[name];
 
   for (const room of Object.values(Game.rooms)) {
     if (!room.controller?.my) {
@@ -89,4 +91,14 @@ export function runCrossShardSignals(): void {
       hasStorage: !!room.storage,
     };
   }
+}
+
+export function cleanupCrossShardSignalMemory(): number {
+  let removed = 0;
+  for (const store of [Memory.runtime?.crossShard?.claims, Memory.runtime?.crossShard?.rooms]) {
+    for (const [room, summary] of Object.entries(store ?? {})) {
+      if (Game.time - summary.updatedAt > 5000) { delete store![room]; removed++; }
+    }
+  }
+  return removed;
 }

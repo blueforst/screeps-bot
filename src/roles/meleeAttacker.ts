@@ -1,11 +1,23 @@
+import { runWarMarch } from "./warMarch";
+import { effectivePower } from "@/runtime/powerBankCapability";
+import { blockRoomExits } from "@/movement/matrixLayers";
+import { getRoomStaticMatrix } from "@/movement/pathing";
+import { searchMovementPath } from "@/movement/pathSearch";
+import { getTickContextService } from "@/runtime/runtimeServices";
+import { warGeometry } from "@/roles/warGeometry";
+import { getRefillableHostileTowers } from "@/runtime/combatTowerThreat";
+import { warPartner } from "@/roles/warPartner";
 import { clearMovementState, moveToTarget, moveToTargetRoom } from "@/roles/shared";
-import { isWalkableStructure, parseEncodedRouteRooms } from "@/movement/common";
-import { moveOffExit } from "@/movement/traffic";
-import { prepareCombatBoost } from "@/roles/combatBoosts";
-import { measureCreepDecision, measureCreepIntent } from "@/runtime/cpuPhaseProfiler";
+import { isExitTile, isWalkableConstructionSite, isWalkableStructure } from "@/movement/common";
+import { cancelMoveIntent, getMoveIntentReceipt, hasMoveDestinationConflict, issueMove } from "@/movement/traffic";
+import { getCreepMovementState } from "@/movement/creepState";
+import { prepareWarCombatBoost } from "@/runtime/war/boostPreparation";
+import { activeDrainTactic, rememberDrainWall, constrainTowerDrainBreachPath, moveTowerDrainBorderAttack, runTowerDrainPair, towerDrainMovementPolicy } from "@/roles/towerDrainPair";
+import { measureCreepDecision, measureCreepIntent, measureSampledCpuPhase } from "@/runtime/cpuPhaseProfiler";
 import type { RoleFactory } from "@/types/system";
+import { canUseNeutralWallsAsWarObjectives, getCreepRebuildIgnoredStructures, isRebuildStructureRelevant } from "@/runtime/warRebuildScope";
 
-const TRAVEL_OPTIONS = { plainCost: 2, swampCost: 8 } as const;
+const TRAVEL_OPTIONS = { plainCost: 2, swampCost: 8, routePurpose: "combat" } as const;
 const TARGET_ROOM_MOVE_OPTIONS = {
   plainCost: 2,
   swampCost: 8,
@@ -14,6 +26,7 @@ const TARGET_ROOM_MOVE_OPTIONS = {
   ignoreCreeps: false,
 } as const;
 const ROUTE_BREACH_RESUME_TICKS = 5;
+const COMBAT_APPROACH_MAX_OPS = 16000;
 const COUNTERSTRIKE_RANGE = 2;
 const COUNTERSTRIKE_SWAP_GRACE_TICKS = 1;
 
@@ -22,12 +35,24 @@ function moveWarAttackerToTarget(
   target: RoomPosition | { pos: RoomPosition },
   range: 0 | 1 | 2 | 3,
   options: Parameters<typeof moveToTarget>[3],
+  towerDrain = false,
 ): ScreepsReturnCode {
   const targetPos = "pos" in target ? target.pos : target;
   const wasOutOfRange = creep.pos.getRangeTo(targetPos) > range;
-  const code = moveToTarget(creep, target, range, options);
+  const previousIntent = getMoveIntentReceipt(creep);
+  const drainMove = towerDrain ? moveTowerDrainBorderAttack(creep, targetPos, range) : undefined;
+  const code = drainMove === undefined ? moveToTarget(creep, target, range, { profile: "combat", ...options }) : drainMove;
   if (code === OK && wasOutOfRange) {
     creep.memory._warMoveIntentAt = Game.time;
+    const intent = getMoveIntentReceipt(creep);
+    const healer = findPairedWarHealer(creep);
+    // OK 也可能是既有让位或原地等待；只协调本次新提交的移动。
+    if (intent && intent !== previousIntent && healer && !followMovingWarAttacker(healer, creep)) {
+      if (cancelMoveIntent(creep, intent)) {
+        delete creep.memory._warMoveIntentAt;
+        return ERR_BUSY;
+      }
+    }
   }
   return code;
 }
@@ -38,11 +63,19 @@ function getHostileCreeps(room: Room): Creep[] {
   });
 }
 
-function getHostileStructures(room: Room): Structure[] {
-  return room.find(FIND_HOSTILE_STRUCTURES, {
-    filter: (structure) =>
-      structure.structureType !== STRUCTURE_CONTROLLER && structure.structureType !== STRUCTURE_KEEPER_LAIR,
-  });
+function getHostileStructures(room: Room, includeNeutralWalls = false, creep?: Creep): Structure[] {
+  const roomContext = getTickContextService().getRoomContext(room);
+  const hostile: Structure<StructureConstant>[] = (roomContext?.getHostileStructures() ?? room.find(FIND_HOSTILE_STRUCTURES)).filter(
+    (structure) => structure.structureType !== STRUCTURE_CONTROLLER && structure.structureType !== STRUCTURE_KEEPER_LAIR,
+  );
+  const ignored = creep ? getCreepRebuildIgnoredStructures(creep) : undefined;
+  if (!includeNeutralWalls || (creep && !canUseNeutralWallsAsWarObjectives(creep))) return hostile.filter(s => isRebuildStructureRelevant(s, ignored));
+  const ids = new Set(hostile.map((structure) => structure.id));
+  const walls = roomContext
+    ? roomContext.getStructuresByType(STRUCTURE_WALL)
+    : room.find(FIND_STRUCTURES).filter((structure) => structure.structureType === STRUCTURE_WALL);
+  return [...hostile, ...walls.filter((structure) => !ids.has(structure.id))]
+    .filter(s => isRebuildStructureRelevant(s, ignored));
 }
 
 export function findTarget(creep: Creep): Creep | Structure | null {
@@ -58,7 +91,7 @@ export function findTarget(creep: Creep): Creep | Structure | null {
     return creep.pos.findClosestByRange(hostileCreeps);
   }
 
-  const hostileStructures = getHostileStructures(creep.room);
+  const hostileStructures = getHostileStructures(creep.room, false, creep);
   if (hostileStructures.length === 0) {
     return null;
   }
@@ -80,9 +113,30 @@ export function findTarget(creep: Creep): Creep | Structure | null {
   return creep.pos.findClosestByRange(hostileStructures);
 }
 
-export function findWarObjectiveTarget(creep: Creep): Creep | Structure | null {
+// 核心设施用完成拆除所需的近似 tick 与解除的威胁比较，路径许可另行验证。
+function rankCoreObjectives(creep: Creep, structures: Structure[]): Structure[] {
+  const power = Math.max(ATTACK_POWER, effectivePower(creep.body, ATTACK));
+  const candidates: { structure: Structure; score: number }[] = [];
+  for (const structure of structures) {
+    let value: number;
+    switch (structure.structureType) {
+      case STRUCTURE_TOWER:
+        value = (structure as StructureTower).store?.getUsedCapacity(RESOURCE_ENERGY) >= TOWER_ENERGY_COST ? 12 : 3;
+        break;
+      case STRUCTURE_SPAWN: value = 8; break;
+      case STRUCTURE_INVADER_CORE: value = 6; break;
+      case STRUCTURE_STORAGE: case STRUCTURE_TERMINAL: value = 1; break;
+      default: continue;
+    }
+    const ticks = Math.max(0, creep.pos.getRangeTo(structure.pos) - 1) + Math.ceil(structure.hits / power);
+    candidates.push({ structure, score: value / Math.max(1, ticks) });
+  }
+  return candidates.sort((a, b) => b.score - a.score || a.structure.id.localeCompare(b.structure.id)).map(entry => entry.structure);
+}
+
+export function findWarObjectiveTarget(creep: Creep, includeNeutralWalls = false): Creep | Structure | null {
   const hostileCreeps = getHostileCreeps(creep.room);
-  const hostileStructures = getHostileStructures(creep.room);
+  const hostileStructures = getHostileStructures(creep.room, includeNeutralWalls, creep);
   const rampartPositions = new Set(
     hostileStructures
       .filter((structure) => structure.structureType === STRUCTURE_RAMPART)
@@ -92,13 +146,8 @@ export function findWarObjectiveTarget(creep: Creep): Creep | Structure | null {
     rampartPositions.has(`${target.pos.x}:${target.pos.y}`);
   const closest = <T extends Creep | Structure>(targets: T[]): T | null =>
     targets.length > 0 ? creep.pos.findClosestByRange(targets) : null;
-  const coreOrder: StructureConstant[] = [
-    STRUCTURE_SPAWN,
-    STRUCTURE_TOWER,
-    STRUCTURE_STORAGE,
-    STRUCTURE_TERMINAL,
-    STRUCTURE_INVADER_CORE,
-  ];
+  const core = rankCoreObjectives(creep, hostileStructures)[0];
+  if (core) return core;
   const utilityOrder: StructureConstant[] = [
     STRUCTURE_POWER_SPAWN,
     STRUCTURE_NUKER,
@@ -109,12 +158,6 @@ export function findWarObjectiveTarget(creep: Creep): Creep | Structure | null {
     STRUCTURE_EXTENSION,
     STRUCTURE_EXTRACTOR,
   ];
-
-  for (const structureType of coreOrder) {
-    const candidates = hostileStructures.filter((structure) => structure.structureType === structureType);
-    const target = closest(candidates);
-    if (target) return target;
-  }
 
   const nonBarriers = hostileStructures.filter(
     (structure) => structure.structureType !== STRUCTURE_RAMPART && structure.structureType !== STRUCTURE_WALL,
@@ -143,25 +186,14 @@ export function findWarObjectiveTarget(creep: Creep): Creep | Structure | null {
       if (left.hits !== right.hits) return left.hits - right.hits;
       return creep.pos.getRangeTo(left.pos) - creep.pos.getRangeTo(right.pos);
     });
-  return residualBarriers[0] ?? null;
+  if (residualBarriers.length > 0) return residualBarriers[0];
+  // 设施和屏障清完后继续清理敌兵，避免战争任务仍在 clearing 而小队只驻守中心。
+  return closest(hostileCreeps.filter(isDangerousHostile)) ?? closest(hostileCreeps);
 }
 
 function isBreachTarget(structure: Structure): structure is StructureRampart | StructureWall {
   if (structure.structureType === STRUCTURE_WALL) return true;
   return structure.structureType === STRUCTURE_RAMPART;
-}
-
-function getTrackedWarBreachTarget(creep: Creep): StructureRampart | StructureWall | null {
-  const targetId = creep.memory._warBreachTargetId;
-  if (!targetId) return null;
-
-  const target = Game.getObjectById(targetId);
-  if (!target || target.pos.roomName !== creep.room.name || !isBreachTarget(target)) {
-    delete creep.memory._warBreachTargetId;
-    return null;
-  }
-
-  return target;
 }
 
 function getCombatBreachCost(structure: StructureRampart | StructureWall, hostileCreeps: Creep[]): number {
@@ -176,79 +208,181 @@ function getCombatBreachCost(structure: StructureRampart | StructureWall, hostil
   return Math.min(0xfe, 20 + Math.ceil(structure.hits / 50_000));
 }
 
-function findFirstBreachOnCombatPath(creep: Creep, target: Creep | Structure): StructureRampart | StructureWall | null {
-  if (target.pos.roomName !== creep.room.name) return null;
-
-  const structures = creep.room.find(FIND_STRUCTURES);
-  const breaches = structures.filter(
-    (structure): structure is StructureRampart | StructureWall =>
-      isBreachTarget(structure) && !(structure.structureType === STRUCTURE_RAMPART && structure.my),
-  );
-  if (breaches.length === 0) return null;
-
-  const coveringBreach = breaches.find(
-    (breach) => breach.pos.x === target.pos.x && breach.pos.y === target.pos.y,
-  );
-  if (coveringBreach) return coveringBreach;
-
-  const matrix = new PathFinder.CostMatrix();
-  for (const structure of structures) {
-    if (isBreachTarget(structure)) continue;
-    if (structure.structureType === STRUCTURE_ROAD) {
-      matrix.set(structure.pos.x, structure.pos.y, 1);
-      continue;
-    }
-    if (!isWalkableStructure(structure)) {
-      matrix.set(structure.pos.x, structure.pos.y, 0xff);
-    }
+function chooseWarApproach(creep: Creep, includeNeutralWalls: boolean) {
+  return measureSampledCpuPhase("war.chooseWarApproach", () => measureCreepDecision(() => computeWarApproach(creep, includeNeutralWalls)));
+}
+const candidateCursors = new Map<string, { cursor: number; targetId?: string }>();
+const approachFrames = new WeakMap<Game, { tick: number; matrices: Map<string, CostMatrix> }>();
+let lastApproachTick = -1;
+const approachResults = new Map<string, { tick: number; signature: string; x: number; y: number; open: boolean; breach?: string; path?: RoomPosition[] }>();
+function approachTickMemo() {
+  let frame = approachFrames.get(Game);
+  if (!frame || frame.tick !== Game.time) {
+    if (Game.time <= lastApproachTick || Game.time - lastApproachTick > 5) { approachResults.clear(); candidateCursors.clear(); }
+    frame = { tick: Game.time, matrices: new Map() }; approachFrames.set(Game, frame);
   }
+  lastApproachTick = Game.time; return frame;
+}
 
-  const breachByPosition = new Map<string, StructureRampart | StructureWall>();
+function findCombatApproach(creep: Creep, target: Creep | Structure, towerDrain = false): WarCombatApproach {
+  approachTickMemo();
+  const signature = `${warGeometry(creep.room).signature}:${target.pos.x}:${target.pos.y}:${getCreepRebuildIgnoredStructures(creep)?.join("|")}`;
+  const key = `${creep.name}:${target.id}:${towerDrain}`;
+  const old = approachResults.get(key);
+  const breach = old?.breach ? Game.getObjectById(old.breach as Id<StructureWall>) : null;
+  // 只复用目标/屏障选择；临近攻击格、目标死亡、几何变化和跨区跳位均重新决策。
+  const cursor = old?.path?.findIndex(step => step.x === creep.pos.x && step.y === creep.pos.y) ?? -1;
+  const remaining = old?.path && (cursor >= 0 ? old.path.slice(cursor + 1) : old.x === creep.pos.x && old.y === creep.pos.y ? old.path : undefined);
+  const next = remaining?.[0];
+  if (old && Game.time - old.tick < 4 && old.signature === signature && creep.pos.getRangeTo(target.pos) > 1
+    && Math.max(Math.abs(creep.pos.x - old.x), Math.abs(creep.pos.y - old.y)) <= 4
+    && (!old.open || !old.path || next && isWarFollowTileOpen(creep, next))
+    && (!old.breach || breach && creep.pos.getRangeTo(breach.pos) > 1)) return { open: old.open, breach, path: remaining };
+  const result = searchCombatApproach(creep, target, towerDrain);
+  if (approachResults.size >= 128) approachResults.delete(approachResults.keys().next().value!);
+  approachResults.set(key, { tick: Game.time, signature, x: creep.pos.x, y: creep.pos.y, open: result.open, breach: result.breach?.id, path: result.path });
+  return result;
+}
+interface WarCombatApproach { open: boolean; breach: StructureRampart | StructureWall | null; path?: RoomPosition[] }
+
+function straightApproachOpen(from: RoomPosition, to: RoomPosition, blocked: Uint8Array): boolean {
+  let { x, y } = from;
+  while (Math.max(Math.abs(to.x - x), Math.abs(to.y - y)) > 1) {
+    x += Math.sign(to.x - x);
+    y += Math.sign(to.y - y);
+    if (x === 0 || y === 0 || x === 49 || y === 49 || blocked[x * 50 + y]) return false;
+  }
+  return true;
+}
+
+/** 先证明开放路线；不把拆墙耗时折成少量移动代价，也不让旧破墙目标锁住现成通道。 */
+function searchCombatApproach(creep: Creep, target: Creep | Structure, towerDrain = false): WarCombatApproach {
+  if (target.pos.roomName !== creep.room.name) return { open: false, breach: null };
+  const geometry = warGeometry(creep.room);
+  const structures = geometry.structures;
+  const barriers = structures.filter((s): s is StructureRampart | StructureWall => isBreachTarget(s) && !(s.structureType === STRUCTURE_RAMPART && s.my));
+  const covering = barriers.find((s) => s.structureType === STRUCTURE_RAMPART && s.pos.x === target.pos.x && s.pos.y === target.pos.y);
+  if (creep.pos.getRangeTo(target.pos) <= 1) return { open: !covering, breach: covering ?? null };
+  if (barriers.length === 0 && !towerDrain && straightApproachOpen(creep.pos, target.pos, geometry.blocked)) {
+    return { open: true, breach: null };
+  }
+  const memo = approachTickMemo();
+  const geometryKey = `${creep.room.name}:${geometry.signature}`;
+  let base = memo.matrices.get(geometryKey);
+  if (!base) { base = getRoomStaticMatrix(creep.room.name); memo.matrices.set(geometryKey, base); }
+  const matrix = base.clone();
+  if (!towerDrain) blockRoomExits(matrix);
+  const roomContext = getTickContextService().getRoomContext(creep.room);
+  const healer = findPairedWarHealer(creep);
+  for (const site of roomContext?.getConstructionSites() ?? creep.room.find(FIND_CONSTRUCTION_SITES)) {
+    if (site.my && !isWalkableConstructionSite(site)) matrix.set(site.pos.x, site.pos.y, 0xff);
+  }
+  if (creep.room.controller) matrix.set(creep.room.controller.pos.x, creep.room.controller.pos.y, 0xff);
+  const myCreeps = roomContext?.getMyCreeps() ?? creep.room.find(FIND_MY_CREEPS);
   const hostileCreeps = getHostileCreeps(creep.room);
-  for (const breach of breaches) {
-    matrix.set(breach.pos.x, breach.pos.y, getCombatBreachCost(breach, hostileCreeps));
-    breachByPosition.set(`${breach.pos.x}:${breach.pos.y}`, breach);
+  const markUnitObstacle = (other: AnyCreep): void => {
+    if (other.name !== creep.name && other.name !== healer?.name) {
+      // 动态拥堵不能把实体脚下的敌方 rampart 等硬障碍降成可通行。
+      matrix.set(other.pos.x, other.pos.y, Math.max(matrix.get(other.pos.x, other.pos.y), 0xfe));
+    }
+  };
+  for (const other of myCreeps) markUnitObstacle(other);
+  for (const other of hostileCreeps) markUnitObstacle(other);
+  for (const other of roomContext?.getHostilePowerCreeps() ?? creep.room.find(FIND_HOSTILE_POWER_CREEPS)) {
+    markUnitObstacle(other);
   }
-  for (const otherCreep of creep.room.find(FIND_MY_CREEPS)) {
-    if (otherCreep.name !== creep.name) {
-      matrix.set(otherCreep.pos.x, otherCreep.pos.y, 0xfe);
+  const powerCreeps = Game.powerCreeps;
+  if (powerCreeps) {
+    for (const name in powerCreeps) {
+      const unit = powerCreeps[name];
+      if (unit && unit.ticksToLive != null && unit.room?.name === creep.room.name) markUnitObstacle(unit);
     }
   }
-  for (const hostileCreep of hostileCreeps) {
-    matrix.set(hostileCreep.pos.x, hostileCreep.pos.y, 0xfe);
+  if (towerDrain) constrainTowerDrainBreachPath(creep, creep.room.name, matrix);
+  const search = (costs: CostMatrix) => searchMovementPath(creep.pos, { pos: target.pos, range: 1 }, {
+    plainCost: 2, swampCost: 8, maxRooms: 1, maxOps: COMBAT_APPROACH_MAX_OPS,
+    roomCallback: roomName => roomName === creep.room.name ? costs.clone() : false,
+  });
+  const openPath = search(matrix);
+  const end = openPath.path[openPath.path.length - 1];
+  if (!openPath.incomplete && end && Math.max(Math.abs(end.x - target.pos.x), Math.abs(end.y - target.pos.y)) <= 1
+    && openPath.path.every((step) => matrix.get(step.x, step.y) < 0xff)) {
+    // 只有能走到攻击格时，覆盖目标的 rampart 才是第一道屏障。
+    return { open: !covering, breach: covering ?? null, path: openPath.path };
   }
-
-  const result = PathFinder.search(
-    creep.pos,
-    { pos: target.pos, range: 1 },
-    {
-      plainCost: 2,
-      swampCost: 8,
-      maxRooms: 1,
-      roomCallback: (roomName) => (roomName === creep.room.name ? matrix : false),
-    },
-  );
-  if (result.incomplete) return null;
-
-  for (const step of result.path) {
+  // 开放搜索耗尽预算时仍做有界突破搜索；只有完整突破路径才授予屏障攻击许可。
+  // 退路门按当前未拆墙的世界封锁墙后区域。突破搜索只用原物理几何寻找第一道屏障，
+  // 不能继承袋外的255；这不授予墙后移动许可，实际每步仍走 fresh 安全回调。
+  if (!barriers.length) return { open: false, breach: null };
+  const breachMatrix = base.clone();
+  const breachByPosition = new Map<string, StructureRampart | StructureWall>();
+  for (const barrier of barriers) {
+    if (isWalkableStructure(barrier)) continue;
+    breachMatrix.set(barrier.pos.x, barrier.pos.y, getCombatBreachCost(barrier, hostileCreeps));
+    breachByPosition.set(`${barrier.pos.x}:${barrier.pos.y}`, barrier);
+  }
+  for (const other of myCreeps) if (other.name !== creep.name) {
+    breachMatrix.set(other.pos.x, other.pos.y, Math.max(breachMatrix.get(other.pos.x, other.pos.y), 0xfe));
+  }
+  for (const other of hostileCreeps) if (other.name !== creep.name) {
+    breachMatrix.set(other.pos.x, other.pos.y, Math.max(breachMatrix.get(other.pos.x, other.pos.y), 0xfe));
+  }
+  if (!towerDrain || creep.memory._warTowerDrain?.strictT3) blockRoomExits(breachMatrix);
+  const result = search(breachMatrix);
+  if (!result.incomplete) for (const step of result.path) {
     const breach = breachByPosition.get(`${step.x}:${step.y}`);
-    if (breach) return breach;
+    if (breach) return { open: false, breach };
   }
-  return null;
+  return { open: false, breach: null };
+}
+
+function computeWarApproach(creep: Creep, includeNeutralWalls: boolean): { target: Creep | Structure; approach: WarCombatApproach } | null {
+  const preferred = findWarObjectiveTarget(creep, includeNeutralWalls);
+  if (!preferred) return null;
+  const first = findCombatApproach(creep, preferred, includeNeutralWalls);
+  if (first.open) return { target: preferred, approach: first };
+  // 最近的目标被封住时，先处理同类或其它核心可达目标，不能把全队锁在一面墙前。
+  const structures = getHostileStructures(creep.room, includeNeutralWalls, creep)
+    .filter((structure) => structure.id !== preferred.id && !isBreachTarget(structure));
+  // 相邻目标无需寻路，不受远处候选的轮询预算影响；仍检查覆盖它的 rampart。
+  for (const target of structures.filter(s => creep.pos.getRangeTo(s.pos) <= 1)) {
+    const approach = findCombatApproach(creep, target, includeNeutralWalls);
+    if (approach.open) return { target, approach };
+  }
+  const unique = rankCoreObjectives(creep, structures.filter(s => creep.pos.getRangeTo(s.pos) > 1));
+  if (unique.length) {
+    const state = candidateCursors.get(creep.name) ?? { cursor: 0 };
+    const selected = unique.find(target => target.id === state.targetId);
+    const index = selected ? unique.indexOf(selected) : state.cursor % unique.length;
+    const target = unique[index];
+    if (candidateCursors.size >= 128) candidateCursors.delete(candidateCursors.keys().next().value!);
+    candidateCursors.set(creep.name, state);
+    const approach = findCombatApproach(creep, target, includeNeutralWalls);
+    if (approach.open) {
+      state.targetId = target.id;
+      return { target, approach };
+    }
+    // 只有当前目标失效或被封住才轮转，避免在可达目标与拆墙之间来回切换。
+    delete state.targetId;
+    state.cursor = index + 1;
+  }
+  return { target: preferred, approach: first };
 }
 
 function findAdjacentStructures(creep: Creep): Structure[] {
   if (typeof creep.pos.findInRange === "function") return creep.pos.findInRange(FIND_STRUCTURES, 1);
   if (typeof creep.room.find !== "function") return [];
 
-  return creep.room.find(FIND_STRUCTURES).filter((structure) => creep.pos.getRangeTo(structure.pos) <= 1);
+  const structures = getTickContextService().getRoomContext(creep.room)?.getStructures() ?? creep.room.find(FIND_STRUCTURES);
+  return structures.filter((structure) => creep.pos.getRangeTo(structure.pos) <= 1);
 }
 
 function findAdjacentHostiles(creep: Creep): Creep[] {
   if (typeof creep.pos.findInRange === "function") return creep.pos.findInRange(FIND_HOSTILE_CREEPS, 1);
   if (typeof creep.room.find !== "function") return [];
 
-  return creep.room.find(FIND_HOSTILE_CREEPS).filter((hostile) => creep.pos.getRangeTo(hostile.pos) <= 1);
+  const hostiles = getTickContextService().getRoomContext(creep.room)?.getHostileCreeps() ?? creep.room.find(FIND_HOSTILE_CREEPS);
+  return hostiles.filter((hostile) => creep.pos.getRangeTo(hostile.pos) <= 1);
 }
 
 function findWeakestAdjacentBreachTarget(creep: Creep, target?: Creep | Structure): StructureRampart | StructureWall | null {
@@ -268,7 +402,7 @@ function findWeakestAdjacentBreachTarget(creep: Creep, target?: Creep | Structur
 }
 
 function findWeakestAdjacentHostileStructure(creep: Creep, target?: Creep | Structure): Structure | null {
-  const hostileIds = new Set(getHostileStructures(creep.room).map((structure) => structure.id));
+  const hostileIds = new Set(getHostileStructures(creep.room, false, creep).map((structure) => structure.id));
   const candidates = findAdjacentStructures(creep).filter((structure) => hostileIds.has(structure.id));
   if (candidates.length === 0) return null;
 
@@ -348,27 +482,32 @@ interface CounterstrikeRoomState {
   naturalObstacles: Set<string>;
 }
 
+const counterstrikeFrames = new WeakMap<Game, { tick: number; rooms: Map<string, { room: Room; state: CounterstrikeRoomState }> }>();
 function getCounterstrikeRoomState(room: Room): CounterstrikeRoomState {
-  return {
+  let counterstrikeMemo = counterstrikeFrames.get(Game);
+  if (!counterstrikeMemo || counterstrikeMemo.tick !== Game.time) { counterstrikeMemo = { tick: Game.time, rooms: new Map() }; counterstrikeFrames.set(Game, counterstrikeMemo); }
+  const old = counterstrikeMemo.rooms.get(room.name); if (old?.room === room) return old.state;
+  const roomContext = getTickContextService().getRoomContext(room);
+  const state: CounterstrikeRoomState = {
     terrain: room.getTerrain(),
     occupants: new Map(
       [...room.find(FIND_CREEPS), ...room.find(FIND_POWER_CREEPS)]
         .map((occupant) => [`${occupant.pos.x}:${occupant.pos.y}`, occupant]),
     ),
     blockedStructures: new Set(
-      room
-        .find(FIND_STRUCTURES)
+      (roomContext?.getStructures() ?? room.find(FIND_STRUCTURES))
         .filter((structure) => !isWalkableStructure(structure))
         .map((structure) => `${structure.pos.x}:${structure.pos.y}`),
     ),
     naturalObstacles: new Set(
       [
-        ...room.find(FIND_SOURCES),
-        ...room.find(FIND_MINERALS),
-        ...room.find(FIND_DEPOSITS),
+        ...(roomContext?.getSources() ?? room.find(FIND_SOURCES)),
+        ...(roomContext?.getMinerals() ?? room.find(FIND_MINERALS)),
+        ...(roomContext?.getDeposits() ?? room.find(FIND_DEPOSITS)),
       ].map((obstacle) => `${obstacle.pos.x}:${obstacle.pos.y}`),
     ),
   };
+  counterstrikeMemo.rooms.set(room.name, { room, state }); return state;
 }
 
 function isCounterstrikeApproachWalkable(
@@ -542,7 +681,7 @@ function runCounterstrikeApproach(creep: Creep): boolean {
       const direction = getDirectionToCoordinates(creep, state.approachX, state.approachY);
       if (direction) {
         clearMovementState(creep);
-        measureCreepIntent(() => creep.move(direction));
+        issueMove(creep, direction);
       }
       return true;
     }
@@ -574,7 +713,7 @@ function runCounterstrikeApproach(creep: Creep): boolean {
   const direction = getDirectionToCoordinates(creep, approach.x, approach.y);
   if (direction) {
     clearMovementState(creep);
-    measureCreepIntent(() => creep.move(direction));
+    issueMove(creep, direction);
   }
   return true;
 }
@@ -607,19 +746,6 @@ function attackAdjacentHostileOnRoute(creep: Creep): boolean {
     .some((target) => measureCreepIntent(() => creep.attack(target)) === OK);
 }
 
-function attackWeakestAdjacentBreachTarget(creep: Creep): boolean {
-  const blocker = findWeakestAdjacentBreachTarget(creep);
-  if (!blocker) return false;
-
-  measureCreepIntent(() => creep.attack(blocker));
-  return true;
-}
-
-function attackAdjacentWhileHoldingFormation(creep: Creep, includeBreach: boolean): void {
-  if (attackAdjacentHostileOnRoute(creep)) return;
-  if (includeBreach) attackWeakestAdjacentBreachTarget(creep);
-}
-
 function attackRouteBreachWhileTraveling(creep: Creep): boolean {
   if (attackAdjacentHostileOnRoute(creep)) return false;
   if (creep.room.controller?.my) {
@@ -639,7 +765,7 @@ function attackRouteBreachWhileTraveling(creep: Creep): boolean {
 
     const attackCode = measureCreepIntent(() => creep.attack(tracked));
     if (attackCode === ERR_NOT_IN_RANGE) {
-      moveToTarget(creep, tracked, 1, { plainCost: 2, swampCost: 8, reusePath: 3, maxRooms: 1 });
+      moveToTarget(creep, tracked, 1, { plainCost: 2, swampCost: 8, reusePath: 3, maxRooms: 1, completeness: "complete" });
     }
     return true;
   }
@@ -658,36 +784,78 @@ function attackRouteBreachWhileTraveling(creep: Creep): boolean {
   return true;
 }
 
-function findPairedWarHealer(creep: Creep): Creep | null {
-  const healerConfigName = creep.memory._warPartnerConfigName;
-  if (!healerConfigName) return null;
-
-  for (const name of Object.keys(Game.creeps)) {
-    const candidate = Game.creeps[name];
-    if (candidate === creep) continue;
-    if (candidate.memory.role !== "healer") continue;
-    if (candidate.memory.configName !== healerConfigName) continue;
-    return candidate;
+function travelToWarTargetRoom(creep: Creep, targetRoom: string, encodedRouteRooms?: string): void {
+  const moveCode = moveToTargetRoom(creep, targetRoom, encodedRouteRooms, TRAVEL_OPTIONS);
+  if (moveCode === ERR_NO_PATH) {
+    attackRouteBreachWhileTraveling(creep);
+    return;
   }
 
-  return null;
+  // A wall beside the squad is not a reason to stop a valid patrol route.
+  delete creep.memory._warBreachTargetId;
+  delete creep.memory._warBreachResumeUntil;
+  attackAdjacentHostileOnRoute(creep);
 }
 
-function getTargetRoomMoveOptions(creep: Creep) {
-  const healer = findPairedWarHealer(creep);
-  if (!healer || healer.room.name !== creep.room.name) {
-    return TARGET_ROOM_MOVE_OPTIONS;
-  }
+function findPairedWarHealer(creep: Creep): Creep | null { return warPartner(creep, "healer") ?? null; }
 
-  return {
-    ...TARGET_ROOM_MOVE_OPTIONS,
-    costCallback: (roomName: string, matrix: CostMatrix): CostMatrix => {
-      if (roomName === healer.room.name) {
-        matrix.set(healer.pos.x, healer.pos.y, 1);
-      }
-      return matrix;
-    },
-  };
+function isWarFollowTileOpen(attacker: Creep, tile: Readonly<{ x: number; y: number; roomName: string }>): boolean {
+  const room = attacker.room;
+  if (typeof room.lookAt === "function") {
+    return room.lookAt(tile.x, tile.y).every((look) =>
+      look.terrain !== "wall" && !look.source && !look.mineral && !look.deposit
+      && (!look.structure || look.structure.structureType !== STRUCTURE_PORTAL && isWalkableStructure(look.structure))
+      && (!look.constructionSite || !look.constructionSite.my || isWalkableConstructionSite(look.constructionSite))
+      && (!look.creep || look.creep === attacker) && !look.powerCreep,
+    );
+  }
+  // 保留无 lookAt 的房间适配器；生产原生房间只查询上面的两个格子。
+  const roomContext = getTickContextService().getRoomContext(room);
+  const at = (object: { pos: RoomPosition }): boolean => object.pos.x === tile.x && object.pos.y === tile.y;
+  return Game.map.getRoomTerrain(room.name).get(tile.x, tile.y) !== TERRAIN_MASK_WALL
+    && !(roomContext?.getStructures() ?? room.find(FIND_STRUCTURES)).some(s => at(s) && (s.structureType === STRUCTURE_PORTAL || !isWalkableStructure(s)))
+    && !(roomContext?.getConstructionSites() ?? room.find(FIND_CONSTRUCTION_SITES)).some(s => at(s) && s.my && !isWalkableConstructionSite(s))
+    && !(roomContext?.getSources() ?? room.find(FIND_SOURCES)).some(at)
+    && !(roomContext?.getMinerals() ?? room.find(FIND_MINERALS)).some(at)
+    && !(roomContext?.getDeposits() ?? room.find(FIND_DEPOSITS)).some(at)
+    && !(room.controller && at(room.controller))
+    && !getTickContextService().getAllCreeps().some(unit => unit !== attacker && unit.room?.name === room.name && at(unit))
+    && !(roomContext?.getHostileCreeps() ?? room.find(FIND_HOSTILE_CREEPS)).some(unit => unit !== attacker && unit.room?.name === room.name && at(unit))
+    && !(roomContext?.getHostilePowerCreeps() ?? room.find(FIND_HOSTILE_POWER_CREEPS)).some(unit => unit.room?.name === room.name && at(unit))
+    && !Object.values(Game.powerCreeps || {}).some(unit => unit.room?.name === room.name && at(unit));
+}
+
+/** 红绿任一执行序都可补齐同帧跟随；不覆盖已提交的安全移动或出口专用协调。 */
+export function followMovingWarAttacker(healer: Creep, attacker: Creep): boolean {
+  if (attacker.memory._warMoveIntentAt !== Game.time) return true;
+  if (attacker.memory._warDetached || healer.memory._warDetached || attacker.memory._warRetireToRoom || healer.memory._warRetireToRoom
+    || attacker.memory._recycleToRoom || healer.memory._recycleToRoom || attacker.spawning || healer.spawning
+    || attacker.memory._warPartnerConfigName !== healer.memory.configName || healer.memory._warPartnerConfigName !== attacker.memory.configName) return true;
+  const intent = getMoveIntentReceipt(attacker);
+  const interior = (pos: Readonly<{ x: number; y: number }>): boolean => pos.x > 0 && pos.x < 49 && pos.y > 0 && pos.y < 49;
+  if (!intent?.to || intent.to.roomName !== healer.room.name || attacker.room.name !== healer.room.name
+    || !interior(intent.from) || !interior(intent.to) || !interior(healer.pos) || !healer.pos.isNearTo(attacker.pos)) return true;
+  if (Math.max(Math.abs(intent.to.x - healer.pos.x), Math.abs(intent.to.y - healer.pos.y)) <= 1) return true;
+  if (healer.fatigue > 0 || healer.getActiveBodyparts(MOVE) <= 0
+    || hasMoveDestinationConflict(intent.to, [attacker, healer]) || !isWarFollowTileOpen(attacker, intent.to)) return false;
+  const healerIntent = getMoveIntentReceipt(healer);
+  if (healerIntent) {
+    return !!healerIntent.to && healerIntent.to.roomName === intent.to.roomName
+      && (healerIntent.to.x !== intent.to.x || healerIntent.to.y !== intent.to.y)
+      && Math.max(Math.abs(intent.to.x - healerIntent.to.x), Math.abs(intent.to.y - healerIntent.to.y)) <= 1
+      && !hasMoveDestinationConflict(healerIntent.to, [attacker, healer]) && isWarFollowTileOpen(attacker, healerIntent.to);
+  }
+  if (getCreepMovementState(healer)?.movementPushedAt === Game.time || hasMoveDestinationConflict(intent.from, [attacker, healer])
+    || !isWarFollowTileOpen(attacker, intent.from)) return false;
+  const direction = healer.pos.getDirectionTo(attacker.pos);
+  if (!direction) return false;
+  clearMovementState(healer);
+  return issueMove(healer, direction) === OK;
+}
+
+function getTargetRoomMoveOptions(creep: Creep, towerDrain = false) {
+  const baseOptions = { ...TARGET_ROOM_MOVE_OPTIONS, reusePath: 3, avoidExitTiles: !towerDrain };
+  return towerDrain ? { ...baseOptions, ...towerDrainMovementPolicy(creep) } : baseOptions;
 }
 
 function expectsWarHealer(creep: Creep): boolean {
@@ -704,112 +872,12 @@ function synchronizeWarPartnerConfigName(creep: Creep, partnerConfigName?: strin
   delete creep.memory._warPartnerConfigName;
 }
 
-function isOnExitDirection(pos: RoomPosition, direction: DirectionConstant): boolean {
-  if (direction === TOP) return pos.y <= 0;
-  if (direction === RIGHT) return pos.x >= 49;
-  if (direction === BOTTOM) return pos.y >= 49;
-  if (direction === LEFT) return pos.x <= 0;
-  return false;
-}
-
-function moveOffExitIntoRoom(creep: Creep): boolean {
-  if (creep.pos.x > 0 && creep.pos.x < 49 && creep.pos.y > 0 && creep.pos.y < 49) return false;
-  moveOffExit(creep);
-  return true;
-}
-
-function moveToPartnerRoom(creep: Creep, roomName: string): void {
-  const exitDirection = creep.room.findExitTo?.(roomName);
-  if (
-    typeof exitDirection === "number" &&
-    exitDirection >= TOP &&
-    exitDirection <= LEFT &&
-    isOnExitDirection(creep.pos, exitDirection as DirectionConstant)
-  ) {
-    measureCreepIntent(() => creep.move(exitDirection as DirectionConstant));
-    return;
-  }
-
-  moveToTargetRoom(creep, roomName, undefined, TRAVEL_OPTIONS);
-}
-
-function isPoisedToCrossInto(creep: Creep, targetRoom: string): boolean {
-  if (creep.room.name === targetRoom) return false;
-
-  const exitDirection = creep.room.findExitTo?.(targetRoom);
-  if (typeof exitDirection !== "number" || exitDirection < TOP || exitDirection > LEFT) return false;
-  return isOnExitDirection(creep.pos, exitDirection as DirectionConstant);
-}
-
-function isReadyToCrossWithHealer(creep: Creep, healer: Creep, targetRoom: string): boolean {
-  const exitDirection = creep.room.findExitTo?.(targetRoom);
-  if (typeof exitDirection !== "number" || exitDirection < TOP || exitDirection > LEFT) return true;
-  if (!isOnExitDirection(creep.pos, exitDirection as DirectionConstant)) return true;
-
-  return isOnExitDirection(healer.pos, exitDirection as DirectionConstant);
-}
-
-function moveAcrossExitToTargetRoom(creep: Creep, targetRoom: string): boolean {
-  const exitDirection = creep.room.findExitTo?.(targetRoom);
-  if (typeof exitDirection !== "number" || exitDirection < TOP || exitDirection > LEFT) return false;
-  if (!isOnExitDirection(creep.pos, exitDirection as DirectionConstant)) return false;
-
-  measureCreepIntent(() => creep.move(exitDirection as DirectionConstant));
-  return true;
-}
-
-function isNextWarRouteRoom(
-  creep: Creep,
-  partnerRoom: string,
-  targetRoom: string,
-  encodedRouteRooms?: string,
-): boolean {
-  const sourceRoom = creep.memory.configName?.split(":")[0];
-  const orderedRooms = [sourceRoom, ...parseEncodedRouteRooms(encodedRouteRooms), targetRoom].filter(
-    (roomName, index, rooms): roomName is string => !!roomName && rooms.indexOf(roomName) === index,
-  );
-  const currentIndex = orderedRooms.indexOf(creep.room.name);
-  return currentIndex >= 0 && orderedRooms[currentIndex + 1] === partnerRoom;
-}
-
-function waitForWarHealerFormation(
-  creep: Creep,
-  targetRoom: string,
-  encodedRouteRooms?: string,
-): boolean {
+function waitForWarHealerFormation(creep: Creep, targetRoom: string, encodedRouteRooms?: string): boolean {
   if (!expectsWarHealer(creep)) return false;
-
   const healer = findPairedWarHealer(creep);
   if (!healer) return true;
-
-  if (creep.room.name === targetRoom) {
-    if (healer.room.name !== creep.room.name) {
-      if (isPoisedToCrossInto(healer, targetRoom)) {
-        moveOffExitIntoRoom(creep);
-        return true;
-      }
-      moveToPartnerRoom(creep, healer.room.name);
-      return true;
-    }
-
-    return !creep.pos.isNearTo(healer.pos);
-  }
-
-  if (healer.room.name !== creep.room.name) {
-    if (isNextWarRouteRoom(creep, healer.room.name, targetRoom, encodedRouteRooms)) {
-      moveToPartnerRoom(creep, healer.room.name);
-      return true;
-    }
-    if (healer.room.name === targetRoom && moveAcrossExitToTargetRoom(creep, targetRoom)) return true;
-    moveOffExitIntoRoom(creep);
-    return true;
-  }
-
-  if (!creep.pos.isNearTo(healer.pos)) {
-    moveOffExitIntoRoom(creep);
-    return true;
-  }
-  return !isReadyToCrossWithHealer(creep, healer, targetRoom);
+  if (runWarMarch(creep, healer, targetRoom, encodedRouteRooms)) return true;
+  return !creep.pos.isNearTo(healer.pos);
 }
 
 export const meleeAttackerRole: RoleFactory = (
@@ -818,21 +886,23 @@ export const meleeAttackerRole: RoleFactory = (
   boostTaskId?: string,
   encodedBoostCompounds?: string,
   partnerConfigName?: string,
+  configuredTactic?: string,
 ) => ({
   prepare: (creep): boolean => {
     synchronizeWarPartnerConfigName(creep, partnerConfigName);
-    return prepareCombatBoost(creep, boostTaskId, encodedBoostCompounds);
+    return prepareWarCombatBoost(creep, boostTaskId, encodedBoostCompounds);
   },
   source: (creep): boolean => {
     synchronizeWarPartnerConfigName(creep, partnerConfigName);
+    const tactic = activeDrainTactic(creep, configuredTactic);
+    if ((tactic === "towerDrainDuo" || tactic === "t3TowerDrainDuo") && targetRoom && runTowerDrainPair(creep, targetRoom, partnerConfigName ?? "", tactic === "t3TowerDrainDuo")) return false;
     if (targetRoom && waitForWarHealerFormation(creep, targetRoom, encodedRouteRooms)) {
-      attackAdjacentWhileHoldingFormation(creep, creep.room.name === targetRoom);
+      attackAdjacentHostileOnRoute(creep);
       return false;
     }
 
     if (targetRoom && creep.room.name !== targetRoom) {
-      if (attackRouteBreachWhileTraveling(creep)) return false;
-      moveToTargetRoom(creep, targetRoom, encodedRouteRooms, TRAVEL_OPTIONS);
+      travelToWarTargetRoom(creep, targetRoom, encodedRouteRooms);
       return false;
     }
 
@@ -840,14 +910,15 @@ export const meleeAttackerRole: RoleFactory = (
   },
   target: (creep): boolean => {
     synchronizeWarPartnerConfigName(creep, partnerConfigName);
+    const tactic = activeDrainTactic(creep, configuredTactic);
+    if ((tactic === "towerDrainDuo" || tactic === "t3TowerDrainDuo") && targetRoom && runTowerDrainPair(creep, targetRoom, partnerConfigName ?? "", tactic === "t3TowerDrainDuo")) return false;
     if (targetRoom && waitForWarHealerFormation(creep, targetRoom, encodedRouteRooms)) {
-      attackAdjacentWhileHoldingFormation(creep, creep.room.name === targetRoom);
+      attackAdjacentHostileOnRoute(creep);
       return false;
     }
 
     if (targetRoom && creep.room.name !== targetRoom) {
-      if (attackRouteBreachWhileTraveling(creep)) return false;
-      moveToTargetRoom(creep, targetRoom, encodedRouteRooms, TRAVEL_OPTIONS);
+      travelToWarTargetRoom(creep, targetRoom, encodedRouteRooms);
       return false;
     }
 
@@ -856,48 +927,68 @@ export const meleeAttackerRole: RoleFactory = (
       return false;
     }
 
-    if (targetRoom && creep.room.name === targetRoom && runCounterstrikeApproach(creep)) return false;
+    if ((tactic !== "towerDrainDuo" && tactic !== "t3TowerDrainDuo") && targetRoom && creep.room.name === targetRoom && runCounterstrikeApproach(creep)) return false;
 
-    const targetMoveOptions = targetRoom ? getTargetRoomMoveOptions(creep) : TARGET_ROOM_MOVE_OPTIONS;
-    const target = measureCreepDecision(() => (targetRoom ? findWarObjectiveTarget(creep) : findTarget(creep)));
+    const targetMoveOptions = targetRoom ? getTargetRoomMoveOptions(creep, (tactic === "towerDrainDuo" || tactic === "t3TowerDrainDuo")) : TARGET_ROOM_MOVE_OPTIONS;
+    const warApproach = targetRoom ? chooseWarApproach(creep, (tactic === "towerDrainDuo" || tactic === "t3TowerDrainDuo")) : null;
+    const target = targetRoom ? warApproach?.target : measureCreepDecision(() => findTarget(creep));
     if (!target) {
       delete creep.memory._warBreachTargetId;
       if (targetRoom) {
-        moveWarAttackerToTarget(creep, new RoomPosition(25, 25, targetRoom), 3, targetMoveOptions);
+        moveWarAttackerToTarget(creep, new RoomPosition(25, 25, targetRoom), 3, targetMoveOptions, (tactic === "towerDrainDuo" || tactic === "t3TowerDrainDuo"));
       }
       return false;
     }
 
+    const approach = warApproach?.approach;
     if (targetRoom) {
-      const plannedBreach =
-        getTrackedWarBreachTarget(creep) ||
-        measureCreepDecision(() => findFirstBreachOnCombatPath(creep, target));
+      const plannedBreach = approach?.breach;
       if (plannedBreach) {
         creep.memory._warBreachTargetId = plannedBreach.id;
         const breachCode = measureCreepIntent(() => creep.attack(plannedBreach));
+        if (breachCode === OK && tactic === "t3TowerDrainDuo") rememberDrainWall(creep, plannedBreach);
         if (breachCode === ERR_NOT_IN_RANGE) {
-          moveWarAttackerToTarget(creep, plannedBreach, 1, targetMoveOptions);
+          moveWarAttackerToTarget(creep, plannedBreach, 1, targetMoveOptions, (tactic === "towerDrainDuo" || tactic === "t3TowerDrainDuo"));
         }
         return false;
       }
       delete creep.memory._warBreachTargetId;
+      if (approach && !approach.open) {
+        // 搜索未证明可走或可突破的路径时，邻墙不构成攻击许可。
+        return false;
+      }
     }
 
     const code = measureCreepIntent(() => creep.attack(target));
+    if (code === OK && tactic === "t3TowerDrainDuo" && "structureType" in target) rememberDrainWall(creep, target);
     if (code === ERR_NOT_IN_RANGE) {
-      const moveCode = moveWarAttackerToTarget(creep, target, 1, targetMoveOptions);
-      if (moveCode === ERR_NO_PATH && creep.room.name === target.pos.roomName) {
+      const verifiedOptions = approach?.path ? {
+        ...targetMoveOptions,
+        verifiedPath: approach.path,
+        canMoveStep: (pos: RoomPosition) => {
+          const healer = findPairedWarHealer(creep);
+          const partnerTile = healer && healer.room.name === pos.roomName && healer.pos.x === pos.x && healer.pos.y === pos.y;
+          if (!partnerTile && !isWarFollowTileOpen(creep, pos)) return false;
+          if (warGeometry(creep.room).blocked[pos.x * 50 + pos.y]) return false;
+          if (tactic !== "towerDrainDuo" && tactic !== "t3TowerDrainDuo") return pos.roomName === creep.room.name && !isExitTile(pos);
+          const matrix = constrainTowerDrainBreachPath(creep, pos.roomName, new PathFinder.CostMatrix());
+          return matrix.get(pos.x, pos.y) < 0xff;
+        },
+      } : targetMoveOptions;
+      const moveCode = moveWarAttackerToTarget(creep, target, 1, verifiedOptions, (tactic === "towerDrainDuo" || tactic === "t3TowerDrainDuo"));
+      if (moveCode === ERR_NO_PATH && creep.room.name === target.pos.roomName && !approach?.open) {
         attackAdjacentBreachTarget(creep, target);
       }
       return false;
     }
 
-    if (code === ERR_INVALID_TARGET && (target as Creep | Structure).id) {
-      const fallback = creep.pos.findClosestByRange(getHostileStructures(creep.room));
+    // 战争目标失效后下一 tick 重新证明 approach，不能直接改打最近的屏障。
+    if (code === ERR_INVALID_TARGET && !targetRoom && (target as Creep | Structure).id) {
+      const fallback = creep.pos.findClosestByRange(getHostileStructures(creep.room, (tactic === "towerDrainDuo" || tactic === "t3TowerDrainDuo"), creep));
       if (fallback) {
         const fallbackCode = measureCreepIntent(() => creep.attack(fallback));
         if (fallbackCode === ERR_NOT_IN_RANGE) {
-          moveWarAttackerToTarget(creep, fallback, 1, targetMoveOptions);
+          moveWarAttackerToTarget(creep, fallback, 1, targetMoveOptions, (tactic === "towerDrainDuo" || tactic === "t3TowerDrainDuo"));
         }
       }
     }

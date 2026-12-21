@@ -1,3 +1,4 @@
+import { MockPos } from "@mock/powerBank";
 jest.mock("@/roles/energyTargets", () => ({
   pickupEnergyFromPreferredTarget: jest.fn(),
 }));
@@ -21,6 +22,7 @@ jest.mock("@/runtime/workerTaskPool", () => ({
   getWorkerTaskTarget: jest.fn(),
   isWorkerTaskSafeForCreep: jest.fn(),
   releaseWorkerTask: jest.fn(),
+  deferUnreachableWorkerTask: jest.fn(),
 }));
 
 import { pickupEnergyFromPreferredTarget } from "@/roles/energyTargets";
@@ -33,6 +35,7 @@ import {
   getWorkerTaskTarget,
   isWorkerTaskSafeForCreep,
   releaseWorkerTask,
+  deferUnreachableWorkerTask,
 } from "@/runtime/workerTaskPool";
 import type { WorkerTask, WorkerTaskType } from "@/types/system";
 
@@ -169,6 +172,20 @@ describe("workerRole", () => {
     }
   });
 
+  it("图10工人已在控制器旁领取100能量，下一帧直接接受工作", () => {
+    const roomName = "E13S13";
+    const { creep } = createCreep(100, 300);
+    Object.assign(creep, {
+      name: "worker-49452",
+      pos: new MockPos(34, 11, roomName),
+      room: { name: roomName, controller: { my: true, pos: new MockPos(35, 9, roomName) } },
+    });
+    mockedPickupEnergy.mockReturnValue({ picked: false, outOfRange: true });
+    expect(workerRole().source!(creep)).toBe(true);
+    expect(mockedPickupEnergy).not.toHaveBeenCalled();
+    expect(mockedReleasePickupReservation).toHaveBeenCalledWith(creep);
+  });
+
   it("stays in source while no pickup exists or energy movement is pending", () => {
     for (const scenario of [
       { label: "no pickup target", pickup: { picked: false, outOfRange: false } },
@@ -181,6 +198,20 @@ describe("workerRole", () => {
       expect(workerRole().source!(creep)).toBe(false);
       expect(mockedReleasePickupReservation).not.toHaveBeenCalled();
     }
+  });
+
+  it("工人已有部分能量时，等候已选取能目标，供能耗尽则用现有能量施工", () => {
+    const { creep } = createCreep(20, 100);
+    const role = workerRole();
+    mockedPickupEnergy.mockReturnValueOnce({ picked: false, outOfRange: true });
+    expect(role.source!(creep)).toBe(false);
+    expect(mockedReleasePickupReservation).not.toHaveBeenCalled();
+    mockedPickupEnergy.mockReturnValueOnce({ picked: false, outOfRange: false });
+    expect(role.source!(creep)).toBe(true);
+    expect(mockedReleasePickupReservation).toHaveBeenCalledWith(creep);
+    arrangeTask("build");
+    role.target(creep);
+    expect(creep.build).toHaveBeenCalledWith(target);
   });
 
   it("handles missing, vanished, and unsafe task preconditions without issuing work", () => {
@@ -270,7 +301,7 @@ describe("workerRole", () => {
   });
 
   it("keeps or releases unreachable work according to the task retry contract", () => {
-    for (const type of ["build", "upgrade"] as const) {
+    for (const type of ["upgrade"] as const) {
       resetWorkerFixture();
       arrangeTask(type);
       const { creep } = createCreep(50);
@@ -320,4 +351,14 @@ describe("workerRole", () => {
       expect(mockedMoveToTarget).not.toHaveBeenCalled();
     }
   });
+});
+
+
+it("建造目标无路可达时释放并暂缓重试", () => {
+  const { creep } = createCreep(100, 100);
+  const task = arrangeTask("build");
+  (creep.build as jest.Mock).mockReturnValue(ERR_NOT_IN_RANGE);
+  mockedMoveToRemoteWorkTarget.mockReturnValue(ERR_NO_PATH);
+  expect(workerRole().target(creep)).toBe(false);
+  expect(deferUnreachableWorkerTask).toHaveBeenCalledWith(creep, task);
 });

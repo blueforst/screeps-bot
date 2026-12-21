@@ -1,7 +1,9 @@
+import { countCarrierCargo } from "@/runtime/carrierCargo";
 import { POWER_BANK_BODY_TIERS, POWER_BANK_BOOST_REQUIREMENTS } from "@/runtime/powerBankConstants";
 import {
   pauseSynthesisForBoost,
   resumeSynthesisAfterBoost,
+  withdrawSynthesisCarrierTasksForBoost,
 } from "@/runtime/synthesisControl";
 import {
   cancelResourceTransferTask,
@@ -16,7 +18,8 @@ import {
   type CarrierTaskDraft,
 } from "@/runtime/carrierTaskBoard";
 import { getTickContextService } from "@/runtime/runtimeServices";
-import { TERMINAL_ENERGY_PICKUP_RESERVE } from "@/runtime/energyPickupReservation";
+import { resolveRoomEnergyPolicyForRoom } from "@/runtime/roomEnergyPolicy";
+import { collectResourceControlSnapshots, getResourceControlDonorAvailable } from "@/runtime/resourceControlReadModel";
 import {
   ensurePowerBankBoostPrepStore,
   getActivePowerBankBoostLabIds,
@@ -42,6 +45,7 @@ export interface BoostPrepResult {
 
 export interface BoostPrepOptions {
   requireLabEnergy?: boolean;
+  preferLoadedLabs?: boolean;
 }
 
 interface BoostTransferRequest {
@@ -188,11 +192,32 @@ function selectAvailableLabs(
   sourceRoomName: string,
   compounds: ResourceConstant[],
   taskId: string,
+  preferLoadedLabs = false,
 ): StructureLab[] {
   const labs = room.find(FIND_MY_STRUCTURES, {
     filter: (s): s is StructureLab => s.structureType === STRUCTURE_LAB,
-  });
+  }).filter(lab => lab.id !== Memory.cfg?.homeDefense?.rooms?.[sourceRoomName]?.boostLabId);
   const existingPrep = getPowerBankBoostPrep(taskId);
+  if (preferLoadedLabs) {
+    const reserved=getActivePowerBankBoostLabIds(sourceRoomName,taskId);
+    const available=labs.filter(l=>!reserved.has(l.id));
+    const chosen=new Map<ResourceConstant,StructureLab>();
+    const take=(r:ResourceConstant,l:StructureLab|undefined)=>{
+      if(!l)return;
+      chosen.set(r,l);available.splice(available.indexOf(l),1);
+    };
+    // 已装入正确矿的实验室优先，避免把守军的同一种强化依次搬进所有空实验室。
+    for(const r of compounds){
+      const candidates=available.filter(l=>l.mineralType===r && (l.store.getUsedCapacity(r)??0)>0);
+      take(r,candidates.sort((a,b)=>(b.store.getUsedCapacity(r)??0)-(a.store.getUsedCapacity(r)??0))[0]);
+    }
+    for(const r of compounds.filter(c=>!chosen.has(c))){
+      const previous=Object.values(existingPrep?.labs??{}).find(a=>a.compound===r);
+      take(r,available.find(l=>l.id===previous?.labId));
+    }
+    for(const r of compounds.filter(c=>!chosen.has(c)))take(r,available.find(l=>!l.mineralType)??available[0]);
+    return compounds.flatMap(r=>chosen.get(r)??[]);
+  }
   if (existingPrep?.sourceRoomName === sourceRoomName) {
     const labsById = new Map<string, StructureLab>(labs.map((lab) => [lab.id, lab]));
     const assignedLabs = compounds.map((compound) => {
@@ -209,7 +234,7 @@ function selectAvailableLabs(
     if (reservedLabIds.has(lab.id)) return false;
     const mineralType = lab.mineralType as ResourceConstant | undefined;
     if (!mineralType) return true;
-    if (lab.store.getUsedCapacity(mineralType) <= 0) return true;
+    if ((lab.store.getUsedCapacity(mineralType) ?? 0) <= 0) return true;
     return false;
   });
   const pool = preferred.length >= compounds.length ? preferred : labs.filter((lab) => !reservedLabIds.has(lab.id));
@@ -252,11 +277,7 @@ export function prepareBoosts(
     return failBoostPreparation(taskId, sourceRoomName, "room_not_visible");
   }
 
-  if (!pauseSynthesisForBoost(sourceRoomName, taskId)) {
-    return failBoostPreparation(taskId, sourceRoomName, "synthesis_pause_failed");
-  }
-
-  const labs = selectAvailableLabs(room, sourceRoomName, compounds, taskId);
+  const labs = selectAvailableLabs(room, sourceRoomName, compounds, taskId, options.preferLoadedLabs);
   if (labs.length < compounds.length) {
     return failBoostPreparation(taskId, sourceRoomName, "insufficient_labs", labs);
   }
@@ -274,7 +295,12 @@ export function prepareBoosts(
     const needed = requiredAmounts.get(compound) ?? LAB_BOOST_MINERAL;
     const loadedMineral = lab.mineralType as ResourceConstant | undefined;
     if (loadedMineral && loadedMineral !== compound) {
-      const loadedAmount = lab.store.getUsedCapacity(loadedMineral);
+      // 异物清理也会暂停合成，先证明清完后有补给，避免下一 tick 再失败恢复。
+      const missing = Math.max(0, needed - getLocalStock(room, compound) - countCarrierCargo(lab.id, compound) - getOwnedIncomingBoostAmount(taskId, sourceRoomName, compound));
+      if (missing > 0 && !findBestDonorRoom(compound, missing, [sourceRoomName])) {
+        return failBoostPreparation(taskId, sourceRoomName, "insufficient_boost_compound", labs);
+      }
+      const loadedAmount = (lab.store.getUsedCapacity(loadedMineral) ?? 0);
       const target = resolveBoostCleanupTarget(room, loadedMineral);
       const targetFree = Math.max(target?.store.getFreeCapacity(loadedMineral) ?? 0, target?.store.getFreeCapacity() ?? 0);
       const cleanupAmount = Math.min(loadedAmount, targetFree);
@@ -299,11 +325,10 @@ export function prepareBoosts(
       continue;
     }
 
-    const labHas = lab.store.getUsedCapacity(compound);
+    const labHas = (lab.store.getUsedCapacity(compound) ?? 0);
     const localStock = getLocalStock(room, compound);
 
-    const deficit = Math.max(0, needed - labHas);
-    let localSupplyAmount = 0;
+    const deficit = Math.max(0, needed - labHas - countCarrierCargo(lab.id, compound));
 
     if (deficit > 0 && localStock > 0) {
       const source = resolveBoostSupplySource(room, compound);
@@ -312,7 +337,6 @@ export function prepareBoosts(
         const usableFree = getLabFreeCapacityForResource(lab, compound);
         const transferAmt = Math.min(amount, usableFree);
         if (transferAmt > 0) {
-          localSupplyAmount = transferAmt;
           drafts.push({
             id: `powerBankBoost:lab_supply:${taskId}:${compound}`,
             type: "lab_supply",
@@ -335,7 +359,7 @@ export function prepareBoosts(
 
     if (options.requireLabEnergy) {
       const requiredEnergy = getRequiredLabEnergy(needed);
-      const energyDeficit = Math.max(0, requiredEnergy - lab.store.getUsedCapacity(RESOURCE_ENERGY));
+      const energyDeficit = Math.max(0, requiredEnergy - lab.store.getUsedCapacity(RESOURCE_ENERGY) - countCarrierCargo(lab.id, RESOURCE_ENERGY));
       if (energyDeficit > 0) {
         const energySource = resolveBoostSupplySource(room, RESOURCE_ENERGY);
         const transferAmount = Math.min(
@@ -343,7 +367,7 @@ export function prepareBoosts(
           energySource ? getBoostSupplyAmount(energySource, RESOURCE_ENERGY) : 0,
           lab.store.getFreeCapacity(RESOURCE_ENERGY) ?? 0,
         );
-        if (!energySource || transferAmount < energyDeficit) {
+        if (!energySource || ((room.storage ? getBoostSupplyAmount(room.storage, RESOURCE_ENERGY) : 0) + (room.terminal ? getBoostSupplyAmount(room.terminal, RESOURCE_ENERGY) : 0)) < energyDeficit) {
           return failBoostPreparation(taskId, sourceRoomName, "insufficient_lab_energy", labs);
         }
         drafts.push({
@@ -365,7 +389,7 @@ export function prepareBoosts(
       }
     }
 
-    const remainingDeficit = Math.max(0, deficit - localSupplyAmount);
+    const remainingDeficit = Math.max(0, deficit - localStock);
     const incoming = getOwnedIncomingBoostAmount(taskId, sourceRoomName, compound);
     const donorDeficit = Math.max(0, remainingDeficit - incoming);
 
@@ -384,18 +408,6 @@ export function prepareBoosts(
     }
   }
 
-  prepStore[taskId] = {
-    labs: assignments,
-    taskId,
-    sourceRoomName,
-  };
-
-  replaceCarrierTasksForProducerRoom(
-    `${POWER_BANK_BOOST_PRODUCER}:${taskId}`,
-    sourceRoomName,
-    drafts,
-  );
-
   for (const request of transferRequests) {
     const result = createAutomaticResourceTransferTask(
       request.fromRoomName,
@@ -408,6 +420,26 @@ export function prepareBoosts(
       return failBoostPreparation(taskId, sourceRoomName, "boost_transfer_create_failed", labs);
     }
   }
+
+
+  // 先完成可行性检查，再暂停合成；失败重试不能反复清空合成任务。
+  if (!pauseSynthesisForBoost(sourceRoomName, taskId)) {
+    return failBoostPreparation(taskId, sourceRoomName, "synthesis_pause_failed");
+  }
+  prepStore[taskId] = {
+    labs: assignments,
+    taskId,
+    sourceRoomName,
+  };
+
+  withdrawSynthesisCarrierTasksForBoost(sourceRoomName);
+
+  replaceCarrierTasksForProducerRoom(
+    `${POWER_BANK_BOOST_PRODUCER}:${taskId}`,
+    sourceRoomName,
+    drafts,
+  );
+
 
   if (checkBoostReadiness(taskId, compounds, requiredAmounts, options)) {
     return { status: "ready", labs: labs.map((l) => l.id) };
@@ -440,7 +472,7 @@ export function checkBoostReadiness(
     const lab = Game.getObjectById(assignment.labId as Id<StructureLab>);
     if (!lab) return false;
 
-    const labAmount = lab.store.getUsedCapacity(compound);
+    const labAmount = (lab.store.getUsedCapacity(compound) ?? 0);
     const requiredAmount = requiredAmounts?.get(compound) ?? LAB_BOOST_MINERAL;
     if (labAmount < requiredAmount) return false;
     if (options.requireLabEnergy) {
@@ -471,23 +503,23 @@ export function findBestDonorRoom(
   const hubRoomName = Memory.cfg?.hub?.hubRoomName;
   const candidates: Array<{ roomName: string; surplus: number; isHub: boolean }> = [];
 
-  for (const room of getTickContextService().getMyRooms()) {
-    if (excludeRooms.includes(room.name)) continue;
-    if (!room.terminal) continue;
-    if (room.terminal.cooldown > 0) continue;
+  for (const snapshot of collectResourceControlSnapshots([resource])) {
+    if (excludeRooms.includes(snapshot.roomName)) continue;
+    if (snapshot.terminal.cooldown > 0) continue;
+    if (typeof snapshot.terminal.isActive === "function" && !snapshot.terminal.isActive()) continue;
 
     const surplus = Math.max(
       0,
-      room.terminal.store.getUsedCapacity(resource) -
-        getOutgoingResourceTransferAmount(room.name, resource),
+      getResourceControlDonorAvailable(snapshot, resource) -
+        getOutgoingResourceTransferAmount(snapshot.roomName, resource),
     );
 
     if (surplus < amount) continue;
 
     candidates.push({
-      roomName: room.name,
+      roomName: snapshot.roomName,
       surplus,
-      isHub: room.name === hubRoomName,
+      isHub: snapshot.roomName === hubRoomName,
     });
   }
 
@@ -526,7 +558,7 @@ function getBoostSupplyAmount(
 ): number {
   const amount = structure.store.getUsedCapacity(resource);
   if (resource === RESOURCE_ENERGY && structure.structureType === STRUCTURE_TERMINAL) {
-    return Math.max(0, amount - TERMINAL_ENERGY_PICKUP_RESERVE);
+    return Math.max(0, amount - resolveRoomEnergyPolicyForRoom(structure.room?.name ?? structure.pos.roomName).terminalEnergyReserve);
   }
   return amount;
 }

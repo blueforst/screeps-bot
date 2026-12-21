@@ -15,7 +15,7 @@ import { canonicalStableHashV1 } from "@/runtime/marketDirectContinuousPolicy";
 export const MARKET_BASE_RESOURCE_SCHEMA_VERSION = 3 as const;
 export const MARKET_BASE_RESOURCE_CATALOG_REVISION = "base-mineral-v1" as const;
 export const MARKET_BASE_RESOURCE_ENGINE_REVISION =
-  "market-base-resource-engine-v1" as const;
+  "market-base-resource-engine-v3" as const;
 export const MARKET_BASE_RESOURCE_BOOTSTRAP_REVISION =
   "floor-bootstrap-v1" as const;
 export const MARKET_BASE_RESOURCE_BOOTSTRAP_HISTORY_DATE =
@@ -25,7 +25,9 @@ export const MARKET_BASE_RESOURCE_EVIDENCE_SHA256 =
 export const MARKET_BASE_RESOURCE_EVIDENCE_IMPLEMENTATION_BLOB =
   "f55503b3d45352e14513e9928706251c82992ecc" as const;
 export const MARKET_BASE_RESOURCE_CONFIG_REVISION =
-  "market-base-resource-v3-r4" as const;
+  "market-base-resource-v3-r8" as const;
+/** 冷却期间最多约 30 笔，十亿是有限整数运算中的非约束哨值。 */
+export const MARKET_BASE_RESOURCE_UNBOUNDED_QUOTA_LIMIT = 1_000_000_000 as const;
 
 export const MARKET_BASE_RESOURCE_MAX_ROOMS = 16 as const;
 export const MARKET_BASE_RESOURCE_MAX_KNOWN_ROOM_NAMES = 32 as const;
@@ -129,13 +131,16 @@ export interface MarketBaseResourcePolicy {
   readonly resourceClass: "base-mineral";
   readonly hardFloor: number;
   readonly economicFloor: number;
-  readonly laneReserve: 100000;
+  readonly laneReserve: number;
   readonly minOrderAmount: 1000;
   readonly minOrderNotional: number;
   readonly maxDealAmount: 1000;
-  readonly cooldownTicks: 1000;
+  /** Signed lower bound. A durable, scoped trial must still authorize 100. */
+  readonly cooldownTicks: 100 | 1000;
   readonly rollingWindowTicks: 30000;
   readonly rollingMaxAmount: number;
+  /** 仅用于库存压力和生产缓冲标尺；滚动成交额度另行放开。 */
+  readonly inventoryReferenceAmount: number;
   readonly rollingOpportunityReserveAmount: 1000;
   readonly maxRawOrdersScanned: 1000;
   readonly maxEligibleOrdersPriced: 200;
@@ -143,11 +148,14 @@ export interface MarketBaseResourcePolicy {
   readonly terminalEnergyReserve: 25000;
   /**
    * 动态价格阈值（observe/enforce 共用参数；mode=observe 时只投影不参与
-   * planner 合成）。listingBuffer 是 bookEMA 之上的最低溢价缓冲，
-   * maxDailyDynamicDrop 是 dynamicFloor 单日最大下移比例，surplusLow/High
-   * 把保护后盈余倍数线性映射为 inventoryFactor ∈ [0,1]。
+   * planner 合成）。listingBuffer 保留挂单溢价合同；Direct 净价使用
+   * directNetBidRatio，从可信买价 EMA 与库存压力得出可执行的净价下限。
+   * maxDailyDynamicDrop 限制单日下移，surplusLow/High 把保护后盈余
+   * 倍数线性映射为 inventoryFactor ∈ [0,1]。
    */
   readonly listingBuffer: number;
+  /** Direct 净价相对可信买价 EMA 的最低比例；库存压力越大越接近此值。 */
+  readonly directNetBidRatio: number;
   readonly maxDailyDynamicDrop: number;
   readonly surplusLow: number;
   readonly surplusHigh: number;
@@ -165,24 +173,26 @@ const RAW_MARKET_BASE_RESOURCE_POLICIES = deepFreeze<
 >([
   {
     policyId: "base-h-v3-r1",
-    policyRevision: "base-h-v3-r2",
+    policyRevision: "base-h-v3-r5",
     resource: "H",
     resourceClass: "base-mineral",
     hardFloor: 428,
     economicFloor: 451,
-    laneReserve: 100_000,
+    laneReserve: 16_000,
     minOrderAmount: 1_000,
     minOrderNotional: 451_000,
     maxDealAmount: 1_000,
     cooldownTicks: 1_000,
     rollingWindowTicks: 30_000,
-    rollingMaxAmount: 8_000,
+    rollingMaxAmount: MARKET_BASE_RESOURCE_UNBOUNDED_QUOTA_LIMIT,
+    inventoryReferenceAmount: 8_000,
     rollingOpportunityReserveAmount: 1_000,
     maxRawOrdersScanned: 1_000,
     maxEligibleOrdersPriced: 200,
     maxTransactionEnergy: 1_000,
     terminalEnergyReserve: 25_000,
     listingBuffer: 0.03,
+    directNetBidRatio: 0.85,
     maxDailyDynamicDrop: 0.15,
     surplusLow: 1,
     surplusHigh: 3,
@@ -190,24 +200,26 @@ const RAW_MARKET_BASE_RESOURCE_POLICIES = deepFreeze<
   },
   {
     policyId: "base-k-v3-r1",
-    policyRevision: "base-k-v3-r2",
+    policyRevision: "base-k-v3-r5",
     resource: "K",
     resourceClass: "base-mineral",
-    hardFloor: 96,
-    economicFloor: 101,
-    laneReserve: 100_000,
+    hardFloor: 33,
+    economicFloor: 34,
+    laneReserve: 10_000,
     minOrderAmount: 1_000,
-    minOrderNotional: 101_000,
+    minOrderNotional: 34_000,
     maxDealAmount: 1_000,
     cooldownTicks: 1_000,
     rollingWindowTicks: 30_000,
-    rollingMaxAmount: 5_000,
+    rollingMaxAmount: MARKET_BASE_RESOURCE_UNBOUNDED_QUOTA_LIMIT,
+    inventoryReferenceAmount: 5_000,
     rollingOpportunityReserveAmount: 1_000,
     maxRawOrdersScanned: 1_000,
     maxEligibleOrdersPriced: 200,
     maxTransactionEnergy: 1_000,
     terminalEnergyReserve: 25_000,
     listingBuffer: 0.03,
+    directNetBidRatio: 0.85,
     maxDailyDynamicDrop: 0.15,
     surplusLow: 1,
     surplusHigh: 3,
@@ -215,24 +227,26 @@ const RAW_MARKET_BASE_RESOURCE_POLICIES = deepFreeze<
   },
   {
     policyId: "base-l-v3-r1",
-    policyRevision: "base-l-v3-r2",
+    policyRevision: "base-l-v3-r6",
     resource: "L",
     resourceClass: "base-mineral",
     hardFloor: 161,
     economicFloor: 169,
-    laneReserve: 100_000,
+    laneReserve: 10_000,
     minOrderAmount: 1_000,
     minOrderNotional: 169_000,
     maxDealAmount: 1_000,
-    cooldownTicks: 1_000,
+    cooldownTicks: 100,
     rollingWindowTicks: 30_000,
-    rollingMaxAmount: 5_000,
+    rollingMaxAmount: MARKET_BASE_RESOURCE_UNBOUNDED_QUOTA_LIMIT,
+    inventoryReferenceAmount: 5_000,
     rollingOpportunityReserveAmount: 1_000,
     maxRawOrdersScanned: 1_000,
     maxEligibleOrdersPriced: 200,
     maxTransactionEnergy: 1_000,
     terminalEnergyReserve: 25_000,
     listingBuffer: 0.03,
+    directNetBidRatio: 0.85,
     maxDailyDynamicDrop: 0.15,
     surplusLow: 1,
     surplusHigh: 3,
@@ -240,24 +254,26 @@ const RAW_MARKET_BASE_RESOURCE_POLICIES = deepFreeze<
   },
   {
     policyId: "base-o-v3-r1",
-    policyRevision: "base-o-v3-r2",
+    policyRevision: "base-o-v3-r5",
     resource: "O",
     resourceClass: "base-mineral",
-    hardFloor: 138,
-    economicFloor: 145,
-    laneReserve: 100_000,
+    hardFloor: 71,
+    economicFloor: 74,
+    laneReserve: 10_000,
     minOrderAmount: 1_000,
-    minOrderNotional: 145_000,
+    minOrderNotional: 74_000,
     maxDealAmount: 1_000,
     cooldownTicks: 1_000,
     rollingWindowTicks: 30_000,
-    rollingMaxAmount: 5_000,
+    rollingMaxAmount: MARKET_BASE_RESOURCE_UNBOUNDED_QUOTA_LIMIT,
+    inventoryReferenceAmount: 5_000,
     rollingOpportunityReserveAmount: 1_000,
     maxRawOrdersScanned: 1_000,
     maxEligibleOrdersPriced: 200,
     maxTransactionEnergy: 1_000,
     terminalEnergyReserve: 25_000,
     listingBuffer: 0.03,
+    directNetBidRatio: 0.85,
     maxDailyDynamicDrop: 0.15,
     surplusLow: 1,
     surplusHigh: 3,
@@ -265,24 +281,26 @@ const RAW_MARKET_BASE_RESOURCE_POLICIES = deepFreeze<
   },
   {
     policyId: "base-u-v3-r1",
-    policyRevision: "base-u-v3-r2",
+    policyRevision: "base-u-v3-r5",
     resource: "U",
     resourceClass: "base-mineral",
-    hardFloor: 44,
-    economicFloor: 46,
-    laneReserve: 100_000,
+    hardFloor: 31,
+    economicFloor: 32,
+    laneReserve: 10_000,
     minOrderAmount: 1_000,
-    minOrderNotional: 46_000,
+    minOrderNotional: 32_000,
     maxDealAmount: 1_000,
     cooldownTicks: 1_000,
     rollingWindowTicks: 30_000,
-    rollingMaxAmount: 5_000,
+    rollingMaxAmount: MARKET_BASE_RESOURCE_UNBOUNDED_QUOTA_LIMIT,
+    inventoryReferenceAmount: 5_000,
     rollingOpportunityReserveAmount: 1_000,
     maxRawOrdersScanned: 1_000,
     maxEligibleOrdersPriced: 200,
     maxTransactionEnergy: 1_000,
     terminalEnergyReserve: 25_000,
     listingBuffer: 0.03,
+    directNetBidRatio: 0.85,
     maxDailyDynamicDrop: 0.15,
     surplusLow: 1,
     surplusHigh: 3,
@@ -290,24 +308,26 @@ const RAW_MARKET_BASE_RESOURCE_POLICIES = deepFreeze<
   },
   {
     policyId: "base-x-v3-r2",
-    policyRevision: "base-x-v3-r3",
+    policyRevision: "base-x-v3-r7",
     resource: "X",
     resourceClass: "base-mineral",
-    hardFloor: 480,
-    economicFloor: 480,
-    laneReserve: 100_000,
+    hardFloor: 371,
+    economicFloor: 390,
+    laneReserve: 16_000,
     minOrderAmount: 1_000,
-    minOrderNotional: 480_000,
+    minOrderNotional: 390_000,
     maxDealAmount: 1_000,
-    cooldownTicks: 1_000,
+    cooldownTicks: 100,
     rollingWindowTicks: 30_000,
-    rollingMaxAmount: 8_000,
+    rollingMaxAmount: MARKET_BASE_RESOURCE_UNBOUNDED_QUOTA_LIMIT,
+    inventoryReferenceAmount: 8_000,
     rollingOpportunityReserveAmount: 1_000,
     maxRawOrdersScanned: 1_000,
     maxEligibleOrdersPriced: 200,
     maxTransactionEnergy: 1_000,
     terminalEnergyReserve: 25_000,
     listingBuffer: 0.03,
+    directNetBidRatio: 0.85,
     maxDailyDynamicDrop: 0.15,
     surplusLow: 1,
     surplusHigh: 3,
@@ -315,24 +335,26 @@ const RAW_MARKET_BASE_RESOURCE_POLICIES = deepFreeze<
   },
   {
     policyId: "base-z-v3-r1",
-    policyRevision: "base-z-v3-r2",
+    policyRevision: "base-z-v3-r5",
     resource: "Z",
     resourceClass: "base-mineral",
     hardFloor: 43,
     economicFloor: 45,
-    laneReserve: 100_000,
+    laneReserve: 10_000,
     minOrderAmount: 1_000,
     minOrderNotional: 45_000,
     maxDealAmount: 1_000,
     cooldownTicks: 1_000,
     rollingWindowTicks: 30_000,
-    rollingMaxAmount: 5_000,
+    rollingMaxAmount: MARKET_BASE_RESOURCE_UNBOUNDED_QUOTA_LIMIT,
+    inventoryReferenceAmount: 5_000,
     rollingOpportunityReserveAmount: 1_000,
     maxRawOrdersScanned: 1_000,
     maxEligibleOrdersPriced: 200,
     maxTransactionEnergy: 1_000,
     terminalEnergyReserve: 25_000,
     listingBuffer: 0.03,
+    directNetBidRatio: 0.85,
     maxDailyDynamicDrop: 0.15,
     surplusLow: 1,
     surplusHigh: 3,
@@ -373,6 +395,24 @@ export const MARKET_BASE_RESOURCE_POLICIES = deepFreeze<
       MARKET_BASE_RESOURCE_CATALOG.indexOf(right.resource),
   ),
 );
+
+/** 只承认已发布的固定储备策略向当前按资源标尺缓冲迁移，不放宽其它执行字段。 */
+export function isMarketBaseResourceReserveMigration(oldPolicy: MarketBaseResourcePolicy, newPolicy: MarketBaseResourcePolicy): boolean {
+  const accepted: Record<MarketBaseResource, readonly string[]> = {
+    H: ["base-h-v3-r4"], K: ["base-k-v3-r4"], L: ["base-l-v3-r4", "base-l-v3-r5"],
+    O: ["base-o-v3-r4"], U: ["base-u-v3-r4"], X: ["base-x-v3-r5", "base-x-v3-r6"], Z: ["base-z-v3-r4"],
+  };
+  const current = MARKET_BASE_RESOURCE_POLICIES.find(policy => policy.resource === oldPolicy.resource);
+  if (!current || !accepted[oldPolicy.resource]?.includes(oldPolicy.policyRevision) || oldPolicy.laneReserve !== 100_000 ||
+    newPolicy.laneReserve !== newPolicy.inventoryReferenceAmount * 2 || canonicalStableHashV1(current) !== canonicalStableHashV1(newPolicy)) return false;
+  const { fingerprint: oldFingerprint, policyRevision: _oldRevision, laneReserve: _oldReserve, cooldownTicks: oldCooldown, ...oldRest } = oldPolicy;
+  const { fingerprint: _newFingerprint, policyRevision: _newRevision, laneReserve: _newReserve, cooldownTicks: newCooldown, ...newRest } = newPolicy;
+  const { fingerprint: _oldFingerprint, ...oldPayload } = oldPolicy;
+  const cooldownUpgrade = oldCooldown === 1_000 && newCooldown === 100 &&
+    (oldPolicy.policyRevision === "base-x-v3-r5" || oldPolicy.policyRevision === "base-l-v3-r4");
+  return oldFingerprint === computeMarketBaseResourcePolicyFingerprint(oldPayload) &&
+    (oldCooldown === newCooldown || cooldownUpgrade) && canonicalStableHashV1(oldRest) === canonicalStableHashV1(newRest);
+}
 
 export const MARKET_BASE_RESOURCE_POLICY_BY_RESOURCE = deepFreeze<
   Record<MarketBaseResource, MarketBaseResourcePolicy>
@@ -579,17 +619,29 @@ function sameNumber(left: unknown, right: number): boolean {
   );
 }
 
+// 2026-07-28 的 bootstrap 证据是历史事实，后续签名 policy 迁移不应
+// 反过来改写该文件。新价格校准另附当期市场证据。
+const JULY_BOOTSTRAP_POLICY = deepFreeze({
+  H: { hard: 428, economic: 451 },
+  K: { hard: 96, economic: 101 },
+  L: { hard: 161, economic: 169 },
+  O: { hard: 138, economic: 145 },
+  U: { hard: 44, economic: 46 },
+  X: { hard: 480, economic: 480 },
+  Z: { hard: 43, economic: 45 },
+} as const);
+
 function evidencePolicyMatches(
   raw: Record<string, unknown>,
   resource: MarketBaseResource,
 ): boolean {
   const entry = raw[resource];
-  const policy = MARKET_BASE_RESOURCE_POLICY_BY_RESOURCE[resource];
+  const policy = JULY_BOOTSTRAP_POLICY[resource];
   const bootstrap = MARKET_BASE_RESOURCE_FLOOR_BOOTSTRAP.resources[resource];
   return Boolean(
     isPlainRecord(entry) &&
-    entry.hard === policy.hardFloor &&
-    entry.economic === policy.economicFloor &&
+    entry.hard === policy.hard &&
+    entry.economic === policy.economic &&
     entry.bootstrapRatchet === bootstrap.ratchetFloor &&
     exactStringArray(Object.keys(entry).sort(), [
       "bootstrapRatchet",
@@ -2689,9 +2741,10 @@ export interface MarketBaseDynamicFloorComputation {
 
 /**
  * 动态地板纯计算（observe 投影与未来 enforce 共用）：
- * dynamicFloor = max(hardFloor, min(ratchetFloor, bookEma × (1 + listingBuffer × inventoryFactor)))。
- * bookFloor 只降不升地板上界、永不击穿 hardFloor；surplusRatio 缺失时
- * inventoryFactor=0（退化为纯 ratchet）。日降幅钳制由调用方基于持久化
+ * dynamicFloor = max(hardFloor, min(ratchetFloor,
+ *   bookEma × (1 − (1 − directNetBidRatio) × inventoryFactor)))。
+ * Direct 与 Maker 挂单溢价分离；最大折让只在保护后盈余充分时生效，
+ * 且不击穿硬下限。日降幅钳制由调用方基于持久化
  * 的前值另行应用（clampMarketBaseDynamicFloorDailyDrop）。
  */
 export function computeMarketBaseDynamicFloor(input: {
@@ -2726,13 +2779,14 @@ export function computeMarketBaseDynamicFloor(input: {
   ) {
     return { inventoryFactor, rawDynamicFloor: input.ratchetFloor };
   }
-  const listingFloor =
-    input.bookEma * (1 + policy.listingBuffer * inventoryFactor);
+  const bookNetFloor =
+    input.bookEma *
+    (1 - (1 - policy.directNetBidRatio) * inventoryFactor);
   return {
     inventoryFactor,
     rawDynamicFloor: Math.max(
       policy.hardFloor,
-      Math.min(input.ratchetFloor, listingFloor),
+      Math.min(input.ratchetFloor, bookNetFloor),
     ),
   };
 }
@@ -2774,6 +2828,10 @@ export const MARKET_BASE_BOOK_EMA_TICK_TIME_CONSTANT = 7_200;
 export const MARKET_BASE_BOOK_EMA_MAX_AGE_TICKS =
   MARKET_BASE_BOOK_EMA_TICK_TIME_CONSTANT * 2;
 
+/** 旧 observe 上浮报价的日锚不得成为 Direct 净价模型的执行地板。 */
+export const MARKET_BASE_DYNAMIC_FLOOR_MODEL_REVISION =
+  "direct-net-v2" as const;
+
 function marketBaseIsoDayNumber(date: string): number {
   return (
     Date.UTC(+date.slice(0, 4), +date.slice(5, 7) - 1, +date.slice(8, 10)) /
@@ -2787,7 +2845,7 @@ export function updateMarketBaseBookEma(input: {
   readonly observedPrice: number;
   readonly tick: number;
   readonly timeConstantTicks?: number;
-}): { ema: number; observedAt: number } {
+}): { ema: number | null; observedAt: number } {
   const timeConstant =
     input.timeConstantTicks ?? MARKET_BASE_BOOK_EMA_TICK_TIME_CONSTANT;
   if (
@@ -2842,6 +2900,7 @@ export interface MarketBaseDynamicFloorEntryState {
 
 export interface MarketBaseDynamicFloorState {
   readonly schemaVersion: 1;
+  readonly modelRevision: typeof MARKET_BASE_DYNAMIC_FLOOR_MODEL_REVISION;
   readonly updatedAt: number;
   readonly entries: readonly MarketBaseDynamicFloorEntryState[];
 }
@@ -2858,7 +2917,10 @@ export function marketBaseEnforcedDynamicFloors(
   projection: MarketBaseDynamicFloorState | undefined,
 ): Partial<Record<MarketBaseResource, number>> {
   const enforced: Partial<Record<MarketBaseResource, number>> = {};
-  if (!projection) return enforced;
+  if (
+    !projection ||
+    projection.modelRevision !== MARKET_BASE_DYNAMIC_FLOOR_MODEL_REVISION
+  ) return enforced;
   for (const entry of projection.entries) {
     if (
       MARKET_BASE_RESOURCE_POLICY_BY_RESOURCE[entry.resource]
@@ -2905,8 +2967,15 @@ export function buildMarketBaseDynamicFloorState(input: {
     Record<string, number | undefined>
   >;
 }): MarketBaseDynamicFloorState {
+  // 持久化的旧 observe 投影可以留作历史，但不能把旧 listingBuffer
+  // 锚点移植到新 Direct 净价模型。新模型仅从本次可信 book/保护后
+  // 盈余首次立锚；之后仍执行同一模型内的日降幅限制。
+  const previousState =
+    input.previous?.modelRevision === MARKET_BASE_DYNAMIC_FLOOR_MODEL_REVISION
+      ? input.previous
+      : undefined;
   const previousByResource = new Map(
-    (input.previous?.entries ?? []).map((entry) => [entry.resource, entry]),
+    (previousState?.entries ?? []).map((entry) => [entry.resource, entry]),
   );
   const priceByResource = new Map(
     input.bookBestPrices.map((entry) => [entry.resource, entry.price]),
@@ -2965,12 +3034,22 @@ export function buildMarketBaseDynamicFloorState(input: {
       bookEma !== null &&
       (!Number.isSafeInteger(latestObservedAt) ||
         input.tick - latestObservedAt > MARKET_BASE_BOOK_EMA_MAX_AGE_TICKS);
+    // 库存已远超保护量时，可信的当轮可执行买价下跌应立即反映到
+    // Direct 底价；EMA 继续平滑上行和一般库存。日跌幅、硬/经济底价
+    // 仍对下行设限，不能由不可执行小单或瞬时低价直接击穿。
+    const pricingBookReference =
+      bookEma !== null &&
+      observedPrice !== undefined &&
+      surplusRatio !== null &&
+      surplusRatio >= policy.surplusHigh
+        ? Math.min(bookEma, observedPrice)
+        : bookEma;
     const computation =
-      !emaStale && ratchet !== null && bookEma !== null
+      !emaStale && ratchet !== null && pricingBookReference !== null
         ? computeMarketBaseDynamicFloor({
             policy,
             ratchetFloor: ratchet,
-            bookEma,
+            bookEma: pricingBookReference,
             surplusRatio,
           })
         : null;
@@ -2983,7 +3062,8 @@ export function buildMarketBaseDynamicFloorState(input: {
         // 首次建立投影：当日首个投影值直接立锚，无限幅历史可比。
         dynamicFloor = computation.rawDynamicFloor;
       } else {
-        // 同日沿用当日锚；跨日限幅基准是前日锚，限幅后的投影成为新日锚。
+        // 同日始终沿用当日首次锚作为单日跌幅基准，不按观测次数叠降；
+        // 跨日限幅基准是前日锚，限幅后的投影成为新日锚。
         // 观测中断数日时按日序差叠加限幅（允许 N 日累积降幅），否则一次
         // 跨多日的恢复会跌穿本应逐日约束的下界。
         const dayGap = previous
@@ -2995,7 +3075,7 @@ export function buildMarketBaseDynamicFloorState(input: {
           previous: previousAnchor,
           maxDailyDynamicDrop: policy.maxDailyDynamicDrop,
           daysAdvanced: sameDay
-            ? 0
+            ? 1
             : Number.isSafeInteger(dayGap) && dayGap >= 1
               ? dayGap
               : 1,
@@ -3028,6 +3108,7 @@ export function buildMarketBaseDynamicFloorState(input: {
   });
   return {
     schemaVersion: 1,
+    modelRevision: MARKET_BASE_DYNAMIC_FLOOR_MODEL_REVISION,
     updatedAt: input.tick,
     entries,
   };

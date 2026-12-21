@@ -16,9 +16,12 @@ const EXPECTED_ROLES = [
   "claimer",
   "colonizerHarvester",
   "colonizerWorker",
+  "colonizerUpgrader",
   "meleeAttacker",
+  "siegeUnit",
   "healer",
   "homeDefender",
+  "warGuard",
   "crossShardClaimer",
   "crossShardColonizerHarvester",
   "crossShardColonizerWorker",
@@ -29,6 +32,7 @@ const EXPECTED_ROLES = [
   "powerBankAttacker",
   "powerBankHealer",
   "powerBankHauler",
+  "depositHarvester",
   "remoteMiningReserver",
   "remoteWorker",
   "remoteDefender",
@@ -58,7 +62,7 @@ void roleGuardMatchesExpected;
 void assertRoleNameNarrowing;
 
 describe("roleCatalog", () => {
-  it("contains exactly the 27 supported role identities", () => {
+  it("contains exactly the 29 supported role identities", () => {
     expect(Object.keys(ROLE_CATALOG).sort()).toEqual(
       [...EXPECTED_ROLES].sort(),
     );
@@ -76,7 +80,7 @@ describe("roleCatalog", () => {
     expect(activeRoles).toEqual(
       EXPECTED_ROLES.filter((role) => role !== "hubUpgrader").sort(),
     );
-    expect(activeRoles).toHaveLength(26);
+    expect(activeRoles).toHaveLength(30);
     expect(legacyRoles).toEqual(["hubUpgrader"]);
     expect(Object.isFrozen(ROLE_CATALOG)).toBe(true);
   });

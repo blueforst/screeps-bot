@@ -1,16 +1,17 @@
-jest.mock("@/roles/combatBoosts", () => ({ prepareCombatBoost: jest.fn(() => false) }));
+import { getCreepConfigService } from "@/runtime/runtimeServices";
+jest.mock("@/roles/optionalCombatBoosts", () => ({ prepareOptionalCombatBoost: jest.fn(() => false) }));
 jest.mock("@/roles/energyTargets", () => ({
   pickupEnergyFromPreferredTarget: jest.fn(() => ({ picked: false, outOfRange: false })),
 }));
 jest.mock("@/roles/shared", () => ({ moveToTarget: jest.fn() }));
 
-import { prepareCombatBoost } from "@/roles/combatBoosts";
+import { prepareOptionalCombatBoost } from "@/roles/optionalCombatBoosts";
 import { pickupEnergyFromPreferredTarget } from "@/roles/energyTargets";
 import { moveToTarget } from "@/roles/shared";
 import { upgraderRole } from "@/roles/upgrader";
 import { createMockStore } from "@mock/powerBank";
 
-const mockedPrepareBoost = prepareCombatBoost as jest.MockedFunction<typeof prepareCombatBoost>;
+const mockedPrepareBoost = prepareOptionalCombatBoost as jest.MockedFunction<typeof prepareOptionalCombatBoost>;
 const mockedPickupEnergy = pickupEnergyFromPreferredTarget as jest.MockedFunction<typeof pickupEnergyFromPreferredTarget>;
 const mockedMoveToTarget = moveToTarget as jest.MockedFunction<typeof moveToTarget>;
 
@@ -87,11 +88,60 @@ describe("upgraderRole", () => {
     const room = createRoom([], 8, true, "E4N58", 195_000);
     Game.rooms.E4N58 = room;
     Memory.data!.manualUpgraders!.E4N58.maintenance = true;
-    Memory.data!.creepConfigs!["E4N58:upgrader:0"].args = ["E4N58"];
+    getCreepConfigService().patch("E4N58:upgrader:0", { args: ["E4N58"] });
     const creep = createCreep(room, 100);
 
     expect(upgraderRole("E4N58").prepare?.(creep)).toBe(true);
     expect(upgraderRole("E4N58").target(creep)).toBe(false);
     expect(creep.upgradeController).not.toHaveBeenCalled();
+  });
+
+  it("runs a self-boosted RCL7 upgrader with its configured upgrade boost compound", () => {
+    const room = createRoom([], 7);
+    Game.rooms.E4N58 = room;
+    Memory.data!.manualUpgraders!.E4N58 = {
+      createdAt: Game.time,
+      updatedAt: Game.time,
+      boostedUpgrade: true,
+      boostCompound: RESOURCE_GHODIUM_ACID,
+    };
+    getCreepConfigService().patch("E4N58:upgrader:0", {
+      args: ["E4N58", "upgrader:E4N58", RESOURCE_GHODIUM_ACID],
+    });
+    const creep = createCreep(room, 100);
+
+    expect(upgraderRole("E4N58", "upgrader:E4N58", RESOURCE_GHODIUM_ACID).prepare?.(creep)).toBe(false);
+    expect(mockedPrepareBoost).toHaveBeenCalledWith(creep, "upgrader:E4N58", RESOURCE_GHODIUM_ACID);
+    expect(upgraderRole("E4N58", "upgrader:E4N58", RESOURCE_GHODIUM_ACID).target(creep)).toBe(false);
+    expect(creep.upgradeController).toHaveBeenCalledWith(room.controller);
+  });
+
+  it("reuses TickContext typed structures when sourcing controller link or container energy", () => {
+    const link = {
+      id: "link1",
+      structureType: STRUCTURE_LINK,
+      pos: { getRangeTo: jest.fn(() => 2) },
+      store: createMockStore({ [RESOURCE_ENERGY]: 400 }, 800),
+    } as unknown as StructureLink;
+    const container = {
+      id: "cont1",
+      structureType: STRUCTURE_CONTAINER,
+      pos: { getRangeTo: jest.fn(() => 1) },
+      store: createMockStore({ [RESOURCE_ENERGY]: 1000 }, 2000),
+    } as unknown as StructureContainer;
+    const room = createRoom([container, link], 8, true, "E4N58", 100_000);
+    Game.rooms.E4N58 = room;
+    Memory.data!.manualUpgraders!.E4N58.maintenance = true;
+    getCreepConfigService().patch("E4N58:upgrader:0", { args: ["E4N58"] });
+    const creepA = createCreep(room, 0);
+    const creepB = createCreep(room, 0);
+
+    const role = upgraderRole("E4N58");
+    role.source?.(creepA);
+    role.source?.(creepB);
+
+    expect(creepA.withdraw).toHaveBeenCalledWith(link, RESOURCE_ENERGY);
+    expect(creepB.withdraw).toHaveBeenCalledWith(link, RESOURCE_ENERGY);
+    expect(room.find).toHaveBeenCalledTimes(1);
   });
 });

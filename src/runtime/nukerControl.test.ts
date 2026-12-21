@@ -1,3 +1,5 @@
+import { cadenceOffset, isDue } from "@/runtime/cadence";
+const cadenceTick = (tick: number): number => tick + cadenceOffset("nuker.plan", 25);
 import {
   clearCarrierTaskBoardForTest,
   listCarrierTasksByRoom,
@@ -169,7 +171,7 @@ describe("nukerControl", () => {
     clearCarrierTaskBoardForTest();
     clearCreepAssignmentStateForTest();
     resetRuntimeServices();
-    Game.time = 100;
+    Game.time = cadenceTick(100);
     Game.rooms = {};
     Game.creeps = {};
     Game.flags = {};
@@ -224,7 +226,7 @@ describe("nukerControl", () => {
         reserveMode: false,
         ghodiumDeficit: 5_000,
         energyDeficit: 300_000,
-        safeEnergy: 78_171,
+        safeEnergy: 76_795,
         carrierTaskCount: 2,
       }),
     );
@@ -286,7 +288,10 @@ describe("nukerControl", () => {
     );
     if (typeof expired === "string") throw new Error(expired);
     markResourceTransferTaskBlocked(expired.task, "receiver_capacity");
-    Game.time += 500;
+    Game.time += 501; // TTL 已过但尚未到新的错峰规划点。
+    runNukerControl();
+    expect(Object.values(ensureResourceTransferTaskStore())).toHaveLength(1);
+    Game.time += (25 + cadenceOffset("nuker.plan", 25) - Game.time % 25) % 25;
     runNukerControl();
     const ghodiumTransfers = Object.values(
       ensureResourceTransferTaskStore(),
@@ -301,4 +306,26 @@ describe("nukerControl", () => {
       ghodiumTransfers.some((task) => task.id !== expired.task.id),
     ).toBe(true);
   });
+  it("preserves a failed room's tasks, reservations and global demand while continuing healthy rooms", () => {
+    const bad = createRoomScenario({ roomName: "W1N1", storageGhodium: 5000, storageEnergy: 500000 });
+    const good = createRoomScenario({ roomName: "W2N2", storageGhodium: 5000, storageEnergy: 500000 });
+    runNukerControl();
+    const previous = Memory.runtime!.nukerControl;
+    const tasks = listCarrierTasksByRoom(bad.room.name);
+    const reservations = listProductionReservations().filter(r => r.roomName === bad.room.name);
+    expect(tasks.length).toBeGreaterThan(0);
+    expect(reservations.length).toBeGreaterThan(0);
+    Game.time++;
+    resetRuntimeServices();
+    bad.room.find = jest.fn(() => { throw new Error("unavailable nuker input"); });
+    (good.nuker!.store as MutableStore).set(RESOURCE_GHODIUM, 5000);
+    runNukerControl();
+    expect(listCarrierTasksByRoom(bad.room.name)).toEqual(tasks);
+    expect(listProductionReservations().filter(r => r.roomName === bad.room.name)).toEqual(
+      expect.arrayContaining(reservations.map(r => expect.objectContaining({ holderId: r.holderId, amount: r.amount }))),
+    );
+    expect(listCarrierTasksByRoom(good.room.name).some(task => task.steps.some(step => step.resource === RESOURCE_GHODIUM))).toBe(false);
+    expect(Memory.runtime!.nukerControl).toBe(previous);
+  });
+
 });

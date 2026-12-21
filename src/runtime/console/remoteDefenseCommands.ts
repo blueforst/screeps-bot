@@ -1,5 +1,7 @@
-import type { CreepConfig } from "@/types/system";
-import type { DamageSnapshot, RemoteDefenseReason, RemoteMiningTask } from "@/runtime/remoteMining";
+import { getCreepConfigService, getTickContextService } from "@/runtime/runtimeServices";
+import { jsonCommand } from "@/runtime/console/jsonCommand";
+import { type CreepConfig } from "@/types/system";
+import { type DamageSnapshot, type RemoteDefenseReason, type RemoteMiningTask } from "@/runtime/remoteMining";
 
 type ActiveCombatPartCounts = Record<"attack" | "ranged_attack" | "heal" | "work", number>;
 
@@ -215,7 +217,7 @@ function buildOwnCreepSnapshot(creep: Creep): RemoteDefenseCreepSnapshot {
 }
 
 function buildRelatedConfigs(targetRoom: string, task: RemoteMiningTask | null): RemoteDefenseConfigSnapshot[] {
-  const configs = Memory.data?.creepConfigs ?? {};
+  const configs = getCreepConfigService().readStore();
   const prefix = task ? getTaskPrefix(task) : null;
   const entries = Object.entries(configs).filter(([configName, config]) => {
     if (prefix && configName.startsWith(prefix)) return true;
@@ -258,7 +260,7 @@ function buildRelatedSpawnQueues(targetRoom: string, task: RemoteMiningTask | nu
 
 function getOwnRemoteCreeps(task: RemoteMiningTask | null): Creep[] {
   if (!task) return [];
-  return Object.values(Game.creeps).filter((creep) => isTaskCreep(creep, task));
+  return getTickContextService().getAllCreeps().filter((creep) => isTaskCreep(creep, task));
 }
 
 function getContainersNearSources(task: RemoteMiningTask, room: Room): StructureContainer[] {
@@ -396,9 +398,7 @@ export function remoteDefenseStatusRaw(targetRoom: string): RemoteDefenseStatusS
   };
 }
 
-export function remoteDefenseStatusCommand(targetRoom: string): string {
-  return JSON.stringify(remoteDefenseStatusRaw(targetRoom), null, 2);
-}
+export const remoteDefenseStatusCommand = jsonCommand((targetRoom: string) => remoteDefenseStatusRaw(targetRoom), 2);
 
 export function registerRemoteDefenseConsoleCommands(): void {
   global.remoteDefenseStatus = remoteDefenseStatusCommand;

@@ -16,12 +16,13 @@ import {
   type MarketBaseResourceV3RuntimeState,
   type MarketBaseResourceTerminalRead,
 } from "@/runtime/marketBaseResourceAutomation";
+import { type MarketDirectContinuousEntryInput } from "@/runtime/marketDirectContinuousPlanner";
 import {
-  MARKET_DIRECT_CONTINUOUS_LANE_ROLLING_CAP,
-  MARKET_DIRECT_CONTINUOUS_ROOM_ROLLING_CAP,
-  type MarketDirectContinuousEntryInput,
-} from "@/runtime/marketDirectContinuousPlanner";
-import { roundMarketPriceUp, type MarketOrderSnapshot } from "@/runtime/marketSalePricing";
+  MARKET_BASE_RESOURCE_GLOBAL_QUOTA_LIMIT,
+  MARKET_BASE_RESOURCE_LANE_QUOTA_LIMIT,
+  MARKET_BASE_RESOURCE_ROOM_QUOTA_LIMIT,
+} from "@/runtime/marketBaseResourceLedger";
+import type { MarketOrderSnapshot } from "@/runtime/marketSalePricing";
 import {
   MARKET_BASE_RESOURCE_CATALOG,
   MARKET_BASE_RESOURCE_CATALOG_REVISION,
@@ -32,7 +33,6 @@ import {
   createMarketBaseSharedPolicy,
   marketBaseDerivedLaneLifecycleCheckpointCommitment,
   marketBaseDerivedLaneSetFingerprint,
-  marketBaseEnforcedDynamicFloors,
   type MarketBaseDerivedLaneLifecycle,
   type MarketBaseRoomObservation,
 } from "@/runtime/marketBaseResourcePolicy";
@@ -53,8 +53,10 @@ import {
 } from "@/runtime/marketBaseResourcePermit";
 import {
   acceptMarketBaseResourcePermit,
+  proposeMarketBaseResourcePermit,
   proposeMarketBaseResourcePolicyMigration,
 } from "@/runtime/marketSaleAutomation";
+import * as marketSaleProtectionAdapterModule from "@/runtime/marketSaleProtectionAdapter";
 import {
   buildMarketBaseResourceAuthenticatedV2LedgerMigrationBasis,
   buildMarketBaseResourceLedgerRuntimeAnchor,
@@ -133,7 +135,7 @@ function entry(
       complete: true,
       revision: `quota:${resource}`,
       resourceType: resource,
-      rollingCap: 8_000,
+      rollingCap: immutable?.rollingMaxAmount || 8_000,
       confirmedAmount: 0,
       unmatchedPlannedAmount: 0,
       opportunityReserveSatisfied: true,
@@ -167,10 +169,10 @@ function entry(
       quota: {
         complete: true,
         revision: `lane-quota:${roomName}:${resource}`,
-        roomRollingCap: MARKET_DIRECT_CONTINUOUS_ROOM_ROLLING_CAP,
+        roomRollingCap: MARKET_BASE_RESOURCE_ROOM_QUOTA_LIMIT,
         roomConfirmedAmount: 0,
         roomUnmatchedPlannedAmount: 0,
-        laneRollingCap: MARKET_DIRECT_CONTINUOUS_LANE_ROLLING_CAP,
+        laneRollingCap: MARKET_BASE_RESOURCE_LANE_QUOTA_LIMIT,
         laneConfirmedAmount: 0,
         laneUnmatchedPlannedAmount: 0,
       },
@@ -218,7 +220,7 @@ function scope(
     globalQuota: {
       complete: true,
       revision: "global-quota",
-      rollingCap: 12_000,
+      rollingCap: MARKET_BASE_RESOURCE_GLOBAL_QUOTA_LIMIT,
       confirmedAmount: 0,
       unmatchedPlannedAmount: 0,
     },
@@ -356,7 +358,9 @@ function v3Config() {
     maxDirectDealAmount: 1_000,
     maxDirectDealsPerCycle: 1,
     minDirectOrderAmount: 1_000,
-    minDirectOrderNotional: 480_000,
+    minDirectOrderNotional: Math.max(
+      ...MARKET_BASE_RESOURCE_POLICIES.map((policy) => policy.minOrderNotional),
+    ),
     maxDirectRawOrdersScannedPerCycle: 1_000,
     maxDirectEligibleOrdersPricedPerCycle: 200,
     maxDirectTransactionEnergy: 1_000,
@@ -963,6 +967,103 @@ describe("Market Base V3 运行时重合同（高风险决策/WAL/证据隔离/o
       expect(result.actualTransactionEnergyEvaluations).toBe(4);
     }
 
+    // H 房间保护账本未刷新时，只隔离 H；X 仍须完整双读才可成交。
+    {
+      const h = entry(RESOURCE_HYDROGEN, ["W1N1"], "writable");
+      const x = entry(RESOURCE_CATALYST, ["W2N2"], "writable");
+      h.lanes[0].protection.complete = false;
+      const deps = dependencies({
+        scope: scope([h, x]),
+        books: {
+          [RESOURCE_HYDROGEN]: [
+            order("h-blocked", RESOURCE_HYDROGEN, 900, 1_000, "E20S20"),
+          ],
+          [RESOURCE_CATALYST]: [
+            order("x-eligible", RESOURCE_CATALYST, 700, 1_000, "E21S21"),
+          ],
+        },
+      });
+      const result = planMarketBaseResourceTwoRead(deps);
+      expect(result.complete).toBe(true);
+      expect(result.selected).toMatchObject({
+        resourceType: RESOURCE_CATALYST,
+        order: { id: "x-eligible" },
+      });
+      expect(
+        deps.readCurrentBuyOrders.mock.calls.filter(
+          ([resource]) => resource === RESOURCE_HYDROGEN,
+        ),
+      ).toHaveLength(0);
+      expect(
+        deps.readCurrentBuyOrders.mock.calls.filter(
+          ([resource]) => resource === RESOURCE_CATALYST,
+        ),
+      ).toHaveLength(2);
+    }
+
+    // 可写 lane 存在时暂停 Shadow cohort：仍完整双读可写订单，保留
+    // Shadow cursor/资格证据，不让观察成本挤掉本轮实际出货预算。
+    {
+      const x = entry(RESOURCE_CATALYST, ["W2N2"], "writable");
+      const k = entry(RESOURCE_KEANIUM, ["W1N1"], "suspended_shadow");
+      const deps = dependencies({
+        scope: scope([x, k]),
+        books: {
+          [RESOURCE_CATALYST]: [
+            order("x-canary", RESOURCE_CATALYST, 700, 1_000, "E21S21"),
+          ],
+          [RESOURCE_KEANIUM]: [
+            order("k-shadow", RESOURCE_KEANIUM, 100, 1_000, "E20S20"),
+          ],
+        },
+      });
+      const cursor = "mbr-shadow-cursor-v2|K|lane:K:W1N1";
+      const result = planMarketBaseResourceTwoRead(deps, cursor);
+
+      expect(result.complete).toBe(true);
+      expect(result.selected).toMatchObject({
+        resourceType: RESOURCE_CATALYST,
+        order: { id: "x-canary" },
+      });
+      expect(result.sampledShadowLaneIds).toEqual([]);
+      expect(result.nextShadowCursor).toBe(cursor);
+      expect(result.shadowObservations).toEqual([]);
+      expect(
+        deps.readCurrentBuyOrders.mock.calls.filter(
+          ([resource]) => resource === RESOURCE_CATALYST,
+        ),
+      ).toHaveLength(2);
+      expect(
+        deps.readCurrentBuyOrders.mock.calls.filter(
+          ([resource]) => resource === RESOURCE_KEANIUM,
+        ),
+      ).toHaveLength(0);
+    }
+
+    // 价格/库存证据完整但提交 WAL 所需 CPU 余量不足时，先保留一次性
+    // canary；不能先写 pending 再被同窗口 CPU 门禁截断。
+    {
+      const { state, deps, input } = v3RuntimeFixture();
+      let used = 1;
+      deps.cpuUsed.mockImplementation(() => used);
+      const originalBookRead = deps.readCurrentBuyOrders.getMockImplementation()!;
+      deps.readCurrentBuyOrders.mockImplementation((resource: ResourceConstant) => {
+        used = 16;
+        return originalBookRead(resource);
+      });
+
+      const result = runMarketBaseResourceAutomation(state, input(), deps);
+
+      expect(result.rejectedByReason).toHaveProperty(
+        "market_base_v3_prepare_cpu_headroom_insufficient",
+      );
+      expect(state.lastPlanningSnapshot?.selected).toBeDefined();
+      expect(state.ledger?.pending).toBeUndefined();
+      expect(deps.commitPreparedState).not.toHaveBeenCalled();
+      expect(deps.claimPrepared).not.toHaveBeenCalled();
+      expect(deps.executePrepared).not.toHaveBeenCalled();
+    }
+
     // 子场景 2：fresh runtime fixture，第二读只改变 protection contribution 也必须零写拒绝。
     {
       const { state, harness, deps, input } = v3RuntimeFixture();
@@ -1424,25 +1525,17 @@ describe("Market Base V3 运行时重合同（高风险决策/WAL/证据隔离/o
     expect(x.bookEma).toBe(700);
     expect(x.lastObservedPrice).toBe(700);
     expect(x.dynamicFloor).not.toBeNull();
-    expect(x.dynamicFloor!).toBeLessThanOrEqual(700 * (1 + 0.03));
+    expect(x.dynamicFloor!).toBeLessThanOrEqual(700);
     const h = projection!.entries.find(
       (candidate) => candidate.resource === RESOURCE_HYDROGEN,
     )!;
     expect(h.bookEma).toBeNull();
     expect(h.dynamicFloor).toBeNull();
-    // enforce 切换端到端（r4）：常量翻 enforce 后，同一投影经
-    // marketBaseEnforcedDynamicFloors 必须产出 X 的生效地板（milli 归一）；
-    // 无观测资源（H）缺席，消费方回退 observe 四分量语义。
-    const enforced = marketBaseEnforcedDynamicFloors(projection);
-    expect(enforced[RESOURCE_CATALYST]).toBe(
-      roundMarketPriceUp(x.dynamicFloor!),
-    );
-    expect(enforced[RESOURCE_HYDROGEN]).toBeUndefined();
   };
 
   const scenarioObserveProjectionNoSelection = () => {
-    const { state, deps, input, harness } = v3RuntimeFixture();
-    // 490 eligible（490k ≥ minOrderNotional 480k）但低于有效地板
+    const { state, deps, input } = v3RuntimeFixture();
+    // 490 eligible（490k ≥ 当前 minOrderNotional）但低于有效地板
     // （fixture X trusted floor 559.43）→ planner 无可成交订单。断流
     // 回归：该路径必须仍把 book 观测转交投影，否则 EMA 恰在市场价低于
     // 地板（最需要跟踪的场景）时断流。
@@ -1458,43 +1551,37 @@ describe("Market Base V3 运行时重合同（高风险决策/WAL/证据隔离/o
     )!;
     expect(x.bookEma).toBe(490);
     expect(x.lastObservedPrice).toBe(490);
-    // df = min(ratchet 559.43, 490×1.03) = 504.7（受 ratchet 只降不升）。
-    expect(x.dynamicFloor).toBeCloseTo(490 * 1.03, 6);
-    // enforce 区分性负例（r4）：第二轮投影非空，X df=504.7 ≠ observe
-    // trusted 559.43。候选仍按 observe 语义携带 559.43 → candidatePricing
-    // Complete 以 max(hard, economic, df) 对称重算不匹配 → fail-closed 拒单。
-    // observe 常量下该轮 planComplete=true，本断言只在 enforce 生效时成立。
-    harness.tick += 1;
-    const second = runMarketBaseResourceAutomation(state, input(), deps);
-    expect(second.planComplete).toBe(false);
-    expect(
-      Object.keys(second.rejectedByReason ?? {}).some((key) =>
-        key.startsWith("market_base_v3_candidate_incomplete:"),
-      ),
-    ).toBe(true);
-    // enforce 激活链路正向（r4）：第三轮注入 enforce 语义候选
-    // （X effectiveNetFloor=max(hard 480, econ 480, df)=roundUp(504.7)，
-    // history/ratchet 分量保持 observe 值以证明被 df 整体替代）→
-    // candidatePricingComplete 对称重算通过，planning 恢复完整。
-    harness.tick += 1;
-    const thirdInput = input();
-    const originalReadCandidates = thirdInput.readCandidates!;
-    thirdInput.readCandidates = () =>
-      originalReadCandidates().map((candidate) =>
-        candidate.resourceType === RESOURCE_CATALYST
-          ? {
-              ...candidate,
-              effectiveNetFloor: roundMarketPriceUp(x.dynamicFloor!),
-            }
-          : candidate,
-      );
-    const third = runMarketBaseResourceAutomation(state, thirdInput, deps);
-    expect(third.planComplete).toBe(true);
-    expect(
-      Object.keys(third.rejectedByReason ?? {}).some((key) =>
-        key.startsWith("market_base_v3_candidate_incomplete:"),
-      ),
-    ).toBe(false);
+    // 保护后盈余足够时 Direct 净价按盘口折让，且受硬底价兜底。
+    expect(x.dynamicFloor).toBeCloseTo(490 * 0.85, 6);
+
+    // terminal 暂无货也要按 storage 中真实的保护后盈余定价；执行
+    // 仍由 terminal-backed protection.sellableAmount=0 阻止。
+    const storageOnly = v3RuntimeFixture();
+    storageOnly.harness.terminalResource = 0;
+    const storageInput = storageOnly.input();
+    const originalReadCandidates = storageInput.readCandidates!;
+    storageInput.readCandidates = () => originalReadCandidates().map((candidate) =>
+      candidate.resourceType === RESOURCE_CATALYST
+        ? {
+            ...candidate,
+            protectionEntry: {
+              ...candidate.protectionEntry,
+              terminalStock: 0,
+              sellableAmount: 0,
+            },
+          }
+        : candidate,
+    );
+    expect(runMarketBaseResourceAutomation(
+      storageOnly.state,
+      storageInput,
+      storageOnly.deps,
+    ).planComplete).toBe(true);
+    const storageProjection = storageOnly.state.dynamicFloorProjection?.entries.find(
+      (candidate) => candidate.resource === RESOURCE_CATALYST,
+    );
+    expect(storageProjection?.surplusRatio).toBeGreaterThan(1);
+    expect(storageOnly.state.lastPlanningSnapshot?.selected).toBeUndefined();
   };
 
   const scenarioCandidateIsolation = () => {
@@ -1544,6 +1631,55 @@ describe("Market Base V3 运行时重合同（高风险决策/WAL/证据隔离/o
     expect(zLaneBefore.stage).toBe("shadow");
   };
 
+  // deferred tick（fullPlanningTick=false）：外层未授权 planning 时 V3 只运行
+  // 每 tick 安全 preflight；不得推进 planning 状态、不得读全量候选、
+  // 不得产生 deal/commit。修复前该输入形态从未被直接测试过。
+  const scenarioDeferredTickNoPlanningProgress = () => {
+    const { state, deps, input } = v3RuntimeFixture();
+    const deferredInput = { ...input(), fullPlanningTick: false };
+    let candidateReads = 0;
+    const originalReadCandidates = deferredInput.readCandidates!;
+    deferredInput.readCandidates = () => {
+      candidateReads += 1;
+      return originalReadCandidates();
+    };
+    const planningOwnedBefore = JSON.stringify({
+      pricingRatchet: state.pricingRatchet,
+      dynamicFloorProjection: state.dynamicFloorProjection,
+      lastPlanningSnapshot: state.lastPlanningSnapshot,
+      laneStages: state.scope?.laneLifecycles?.map((lane) => lane.stage),
+      shadowEvidence: state.scope?.laneLifecycles?.map(
+        (lane) => lane.shadowEvidence,
+      ),
+      ledgerPending: state.ledger?.pending,
+    });
+
+    const result = runMarketBaseResourceAutomation(state, deferredInput, deps);
+
+    expect(result.planComplete).toBe(false);
+    expect(result.writes).toBe(0);
+    expect(result.rejectedByReason).toHaveProperty(
+      "market_base_v3_not_full_planning_tick",
+    );
+    // planning 独占的推进全部未发生：无候选读、无 prepared commit、无 deal。
+    expect(candidateReads).toBe(0);
+    expect(deps.commitPreparedState).not.toHaveBeenCalled();
+    expect(deps.claimPrepared).not.toHaveBeenCalled();
+    expect(deps.executePrepared).not.toHaveBeenCalled();
+    expect(
+      JSON.stringify({
+        pricingRatchet: state.pricingRatchet,
+        dynamicFloorProjection: state.dynamicFloorProjection,
+        lastPlanningSnapshot: state.lastPlanningSnapshot,
+        laneStages: state.scope?.laneLifecycles?.map((lane) => lane.stage),
+        shadowEvidence: state.scope?.laneLifecycles?.map(
+          (lane) => lane.shadowEvidence,
+        ),
+        ledgerPending: state.ledger?.pending,
+      }),
+    ).toBe(planningOwnedBefore);
+  };
+
   it("覆盖最高净价/二读 CAS/retirement、WAL CPU fallback 与证据生命周期、候选证据隔离与动态地板投影", () => {
     scenarioHighRisk();
     scenarioWalCpuCut();
@@ -1551,6 +1687,7 @@ describe("Market Base V3 运行时重合同（高风险决策/WAL/证据隔离/o
     scenarioObserveProjection();
     scenarioObserveProjectionNoSelection();
     scenarioCandidateIsolation();
+    scenarioDeferredTickNoPlanningProgress();
   });
 });
 
@@ -1559,17 +1696,34 @@ describe("Market Base policy migration 重合同（re-sign 常量升级）", () 
     policies: typeof MARKET_BASE_RESOURCE_POLICIES;
     shared: ReturnType<typeof createMarketBaseSharedPolicy>;
   } {
+    // 精确复原现役 r3 的字段形状：旧 permit 没有 directNetBidRatio，
+    // engineRevision=v1，X 的旧 hard/economic 都是 480。
+    const oldPrices = {
+      H: { hard: 428, economic: 451, revision: "base-h-v3-r2" },
+      K: { hard: 96, economic: 101, revision: "base-k-v3-r2" },
+      L: { hard: 161, economic: 169, revision: "base-l-v3-r2" },
+      O: { hard: 138, economic: 145, revision: "base-o-v3-r2" },
+      U: { hard: 44, economic: 46, revision: "base-u-v3-r2" },
+      X: { hard: 480, economic: 480, revision: "base-x-v3-r3" },
+      Z: { hard: 43, economic: 45, revision: "base-z-v3-r2" },
+    } as const;
     const policies = MARKET_BASE_RESOURCE_POLICIES.map((policy) => {
-      const { fingerprint: _fp, ...raw } = policy;
-      const altered =
-        raw.resource === RESOURCE_HYDROGEN
-          ? {
-              ...raw,
-              hardFloor: 400,
-              economicFloor: 410,
-              minOrderNotional: 410_000,
-            }
-          : raw;
+      const {
+        fingerprint: _fp,
+        directNetBidRatio: _ratio,
+        inventoryReferenceAmount: _inventoryReference,
+        ...raw
+      } = policy;
+      const old = oldPrices[raw.resource];
+      const altered = {
+        ...raw,
+        policyRevision: old.revision,
+        hardFloor: old.hard,
+        economicFloor: old.economic,
+        minOrderNotional: old.economic * 1_000,
+        rollingMaxAmount: raw.resource === "H" || raw.resource === "X" ? 8_000 : 5_000,
+        dynamicFloorMode: "observe" as const,
+      };
       return {
         ...altered,
         fingerprint: canonicalStableHashV1({
@@ -1582,12 +1736,16 @@ describe("Market Base policy migration 重合同（re-sign 常量升级）", () 
     const base = createMarketBaseSharedPolicy(V3_TEST_ACCOUNT);
     const { fingerprint: _sf, ...payload } = base;
     const fingerprints = policies.map((policy) => policy.fingerprint).sort();
-    const shared = {
-      ...base,
+    const oldPayload = {
+      ...payload,
+      engineRevision: "market-base-resource-engine-v1",
       resourcePolicyFingerprints: fingerprints,
+    };
+    const shared = {
+      ...oldPayload,
       fingerprint: canonicalStableHashV1({
         domain: "market-base-resource:shared-policy-v1",
-        payload: { ...payload, resourcePolicyFingerprints: fingerprints },
+        payload: oldPayload,
       }),
     } as ReturnType<typeof createMarketBaseSharedPolicy>;
     return { policies, shared };
@@ -1596,11 +1754,14 @@ describe("Market Base policy migration 重合同（re-sign 常量升级）", () 
   function installPastV3World(
     options: {
       armCanary?: boolean;
+      qualifiedSuspended?: boolean;
       persistentBlocker?: string;
       retireFirstLane?: boolean;
+      unsignedShadowRoom?: boolean;
     } = {},
   ): {
     laneIds: string[];
+    canaryLaneId?: string;
     retiredLaneId?: string;
     data: NonNullable<Memory["data"]>["marketSaleAutomation"];
   } {
@@ -1618,6 +1779,10 @@ describe("Market Base policy migration 重合同（re-sign 常量升级）", () 
     (Game as unknown as { shard?: { name: string } }).shard = {
       name: "shard1",
     };
+    if (options.unsignedShadowRoom) Game.rooms.W8N9 = {
+      name: "W8N9", controller: { my: true, owner: { username: V3_TEST_ACCOUNT } },
+      terminal: { id: "terminal:W8N9", my: true, owner: { username: V3_TEST_ACCOUNT } },
+    } as unknown as Room;
     const past = pastPolicySet();
     const reconciled = reconcileLiveMarketBaseResourceScope({
       tick: 100,
@@ -1632,10 +1797,12 @@ describe("Market Base policy migration 重合同（re-sign 常量升级）", () 
           terminalOwned: true,
           roomClass: "normal",
         },
+        ...(options.unsignedShadowRoom ? [{ roomName: "W8N9", visible: true, controllerMy: true,
+          controllerOwner: V3_TEST_ACCOUNT, terminalId: "terminal:W8N9", terminalOwned: true, roomClass: "normal" as const }] : []),
       ],
     });
     if (!reconciled.ok) throw new Error("fixture scope rejected");
-    const allPastLanes = reconciled.state.laneLifecycles.map((lane, index) => {
+    const allPastLanes = reconciled.state.laneLifecycles.map((lane) => {
       const policy = past.policies.find(
         (candidate) => candidate.resource === lane.resource,
       )!;
@@ -1651,13 +1818,14 @@ describe("Market Base policy migration 重合同（re-sign 常量升级）", () 
       };
       // armCanary 时首条 lane 已晋级 canary 并持 enabled 新成交授权——
       // 这是"迁移前必须先解决 armed canary"协议的拒绝场景。
-      const canary = options.armCanary === true && index === 0;
+      const canary = options.armCanary === true && lane.resource === RESOURCE_CATALYST;
       return {
         ...stable,
-        stage: canary ? ("canary" as const) : ("shadow" as const),
+        stage: canary ? ("canary" as const) :
+          options.qualifiedSuspended ? ("qualified" as const) : ("shadow" as const),
         status: canary ? ("writable" as const) : ("suspended" as const),
         shadowEvidence: {
-          completeCycles: canary ? 100 : 42,
+          completeCycles: canary || options.qualifiedSuspended ? 100 : 42,
           lastCompleteTick: 99,
           evidenceDigest: v3Digest("past-lane-evidence"),
         },
@@ -1671,7 +1839,9 @@ describe("Market Base policy migration 重合同（re-sign 常量升级）", () 
     // 保留其 tombstone grant（迁移须省略而非 re-sign 的场景）。
     const retiredLane =
       options.retireFirstLane === true ? allPastLanes[0] : undefined;
-    const pastLanes = retiredLane ? allPastLanes.slice(1) : allPastLanes;
+    const oldSignedLanes = options.unsignedShadowRoom ? allPastLanes.filter(lane => lane.sellerRoomName === V3_TEST_ROOM) : allPastLanes;
+    const pastLanes = retiredLane ? oldSignedLanes.slice(1) : oldSignedLanes;
+    const presentLanes = options.unsignedShadowRoom ? allPastLanes : pastLanes;
     const rawLegacyPermit = buildMarketDirectContinuousPermit({
       epoch: 1,
       accountIdentity: V3_TEST_ACCOUNT,
@@ -1767,7 +1937,7 @@ describe("Market Base policy migration 重合同（re-sign 常量升级）", () 
         }),
     });
     let effectiveLedger = ledger;
-    if (options.armCanary || retiredLane) {
+    if (options.armCanary || options.qualifiedSuspended || retiredLane) {
       // canary 授权与 lane 退役都由 successor permit 承载（首张 v3
       // permit 必须全 shadow+suspended active），并 rebind ledger anchor。
       const grants = [
@@ -1790,7 +1960,7 @@ describe("Market Base policy migration 重合同（re-sign 常量升级）", () 
               })
             : buildMarketBaseResourceSignedLaneGrant({
                 lane,
-                stage: "shadow",
+                stage: lane.stage,
               }),
         ),
       ];
@@ -1868,8 +2038,8 @@ describe("Market Base policy migration 重合同（re-sign 常量升级）", () 
       scope: {
         ...reconciled.state,
         sharedPolicyFingerprint: past.shared.fingerprint,
-        laneLifecycles: pastLanes,
-        laneSetFingerprint: marketBaseDerivedLaneSetFingerprint(pastLanes),
+        laneLifecycles: presentLanes,
+        laneSetFingerprint: marketBaseDerivedLaneSetFingerprint(presentLanes),
       },
       permitChain: chain,
       ledger: effectiveLedger,
@@ -1947,11 +2117,47 @@ describe("Market Base policy migration 重合同（re-sign 常量升级）", () 
       },
     } as unknown as Memory["data"];
     return {
-      laneIds: pastLanes.map((lane) => lane.laneId),
+      laneIds: presentLanes.map((lane) => lane.laneId),
+      canaryLaneId: pastLanes.find((lane) => lane.stage === "canary")?.laneId,
       retiredLaneId: retiredLane?.laneId,
       data: Memory.data.marketSaleAutomation,
     };
   }
+
+  it("策略迁移覆盖新增房间的未签名shadow lane，保留WAL且不授予成交或晋级", () => {
+    installPastV3World({ unsignedShadowRoom: true });
+    const read = () => (Memory.data!.marketSaleAutomation as unknown as {
+      directAutomation: { baseResourceV3: MarketBaseResourceV3RuntimeState };
+    }).directAutomation.baseResourceV3;
+    const before = read();
+    const head = before.ledger!.receiptHeadHash;
+    const nextSeq = before.ledger!.nextAttemptSeq;
+    const prior = before.permitChain!.retainedPermits.slice(-1)[0]! as MarketBaseResourcePermit;
+    expect(prior.signedLaneGrants).toHaveLength(7);
+    expect(before.scope!.laneLifecycles).toHaveLength(14);
+    const proposal = proposeMarketBaseResourcePolicyMigration() as { ok: boolean; proposalId?: string; error?: string };
+    expect(proposal).toMatchObject({ ok: true });
+    expect(acceptMarketBaseResourcePermit(proposal.proposalId!)).toMatchObject({ ok: true });
+    const after = read();
+    const permit = after.permitChain!.retainedPermits.slice(-1)[0]! as MarketBaseResourcePermit;
+    expect(permit.signedLaneGrants).toHaveLength(14);
+    const newRoom = permit.signedLaneGrants.filter(grant => grant.sellerRoom === "W8N9");
+    expect(newRoom).toHaveLength(7);
+    expect(newRoom.every(grant => grant.stage === "shadow" && grant.status === "active" && grant.newDealGrant === "suspended")).toBe(true);
+    expect(after.ledger!.receiptHeadHash).toBe(head);
+    expect(after.ledger!.nextAttemptSeq).toBe(nextSeq);
+    expect(validateMarketBaseResourcePermitChain(after.permitChain!).ok).toBe(true);
+
+    installPastV3World({ unsignedShadowRoom: true });
+    const state = read();
+    const lane = state.scope!.laneLifecycles.find(value => value.sellerRoomName === "W8N9")!;
+    const lanes = state.scope!.laneLifecycles.map(value => value !== lane ? value : {
+      ...value, stage: "qualified" as const, shadowEvidence: { ...value.shadowEvidence, completeCycles: 100 },
+    });
+    state.scope = { ...state.scope!, laneLifecycles: lanes, laneSetFingerprint: marketBaseDerivedLaneSetFingerprint(lanes) };
+    expect(proposeMarketBaseResourcePolicyMigration()).toMatchObject({ ok: false,
+      error: expect.stringContaining("market_base_migration_ungranted_lane_requires_shadow") });
+  });
 
   const scenarioMigrationRoundTrip = () => {
     const world = installPastV3World();
@@ -1961,6 +2167,21 @@ describe("Market Base policy migration 重合同（re-sign 常量升级）", () 
       proposalId?: string;
     };
     expect(propose.ok).toBe(true);
+    const proposedState = (Memory.data!.marketSaleAutomation as {
+      directAutomation: { baseResourceV3: MarketBaseResourceV3RuntimeState };
+    }).directAutomation.baseResourceV3;
+    const compact = proposedState.proposedPermit!;
+    expect(compact.migrationChainEncoding).toBe("appended-permit-only-v1");
+    expect(compact.targetPermitChain.retainedPermits).toHaveLength(1);
+    expect(JSON.stringify(compact.targetPermitChain).length).toBeLessThan(
+      JSON.stringify({
+        ...compact.targetPermitChain,
+        retainedPermits: [
+          ...proposedState.permitChain!.retainedPermits,
+          ...compact.targetPermitChain.retainedPermits,
+        ],
+      }).length,
+    );
     const accept = acceptMarketBaseResourcePermit(
       propose.proposalId!,
     ) as unknown as { ok: boolean; error?: string; permitEpoch?: number };
@@ -2063,14 +2284,44 @@ describe("Market Base policy migration 重合同（re-sign 常量升级）", () 
   expect(result.ok).toBe(false);
   expect(result.error).toContain("base_resource");
 
-    { // --- armed canary 未解决 ---
-  installPastV3World({ armCanary: true });
-  const result = proposeMarketBaseResourcePolicyMigration() as {
+    { // --- 已授权 canary 原位重签，不要求先成交 ---
+  const world = installPastV3World({ armCanary: true, qualifiedSuspended: true });
+  const before = (Memory.data!.marketSaleAutomation as {
+    directAutomation: { baseResourceV3: MarketBaseResourceV3RuntimeState };
+  }).directAutomation.baseResourceV3;
+  const receiptHead = before.ledger!.receiptHeadHash;
+  const confirmed = before.ledger!.lifetimeConfirmed;
+  const propose = proposeMarketBaseResourcePolicyMigration() as {
+    ok: boolean;
+    error?: string;
+    proposalId?: string;
+  };
+  expect(propose.error).toBeUndefined();
+  expect(propose.ok).toBe(true);
+  const accept = acceptMarketBaseResourcePermit(propose.proposalId!) as {
     ok: boolean;
     error?: string;
   };
-  expect(result.ok).toBe(false);
-  expect(result.error).toContain("market_base_migration_canary_unresolved");
+  expect(accept.ok).toBe(true);
+  const after = (Memory.data!.marketSaleAutomation as {
+    directAutomation: { baseResourceV3: MarketBaseResourceV3RuntimeState };
+  }).directAutomation.baseResourceV3;
+  const lane = after.scope!.laneLifecycles.find((entry) => entry.laneId === world.canaryLaneId);
+  const records = after.permitChain!.retainedPermits;
+  const permit = records[records.length - 1];
+  const grant = permit?.schemaVersion === 3
+    ? permit.signedLaneGrants.find((entry) => entry.laneId === world.canaryLaneId)
+    : undefined;
+  expect(lane).toMatchObject({ stage: "canary", status: "writable" });
+  expect(grant).toMatchObject({ stage: "canary", newDealGrant: "enabled" });
+  const qualified = after.scope!.laneLifecycles.find((entry) => entry.laneId !== world.canaryLaneId);
+  const qualifiedGrant = permit?.schemaVersion === 3
+    ? permit.signedLaneGrants.find((entry) => entry.laneId === qualified?.laneId)
+    : undefined;
+  expect(qualified).toMatchObject({ stage: "qualified", status: "suspended" });
+  expect(qualifiedGrant).toMatchObject({ stage: "qualified", newDealGrant: "suspended" });
+  expect(after.ledger!.receiptHeadHash).toBe(receiptHead);
+  expect(after.ledger!.lifetimeConfirmed).toEqual(confirmed);
 
     }
     { // --- 闩锁态 blocker 清除 ---
@@ -2145,9 +2396,122 @@ describe("Market Base policy migration 重合同（re-sign 常量升级）", () 
     }
   };
 
-  it("round-trip/tombstone 零损失保留，cfg/canary/闩锁/源变化五类拒绝覆盖同一合同面", () => {
+  it("round-trip/tombstone/canary 零损失保留及 cfg/闩锁/源变化拒绝", () => {
     scenarioMigrationRoundTrip();
     scenarioMigrationTombstone();
     scenarioMigrationRejections();
+  });
+
+  it("未尝试的 armed canary 仅在无保护后余量或无合适买盘时暂停，并在 accept 重查", () => {
+    const run = (grossSurplus: number, globalBlocked = false, buyPrice = 500, reboundPrice?: number) => {
+      const world = installPastV3World({ armCanary: true, qualifiedSuspended: true });
+      const migration = proposeMarketBaseResourcePolicyMigration() as {
+        ok: boolean; proposalId?: string; error?: string;
+      };
+      expect(migration.error).toBeUndefined();
+      expect(acceptMarketBaseResourcePermit(migration.proposalId!)).toMatchObject({ ok: true });
+      const before = (Memory.data!.marketSaleAutomation as {
+        directAutomation: { baseResourceV3: MarketBaseResourceV3RuntimeState };
+      }).directAutomation.baseResourceV3;
+      const receiptHead = before.ledger!.receiptHeadHash;
+      const permitHead = before.permitChain!.permitChainHead;
+      Game.time = Math.max(101, Game.time + 1);
+      const spy = jest.spyOn(
+        marketSaleProtectionAdapterModule,
+        "collectLiveMarketSaleProtectionLedger",
+      ).mockImplementation(() => ({
+        globalBlocked,
+        entries: {
+          [`${V3_TEST_ROOM}:${RESOURCE_CATALYST}`]: {
+            roomName: V3_TEST_ROOM,
+            resource: RESOURCE_CATALYST,
+            revision: Game.time,
+            observedAt: Game.time,
+            expiresAt: Game.time,
+            fresh: true,
+            blocked: false,
+            grossSurplus,
+            terminalStock: 0,
+            sourceContributions: [],
+          },
+        },
+      } as ReturnType<typeof marketSaleProtectionAdapterModule.collectLiveMarketSaleProtectionLedger>));
+      const previousMarket = Game.market;
+      Game.market = {
+        ...(previousMarket || {}),
+        getAllOrders: jest.fn(() => [{
+        id: "buy-test",
+        type: ORDER_BUY,
+        resourceType: RESOURCE_CATALYST,
+        price: buyPrice,
+        remainingAmount: 1_000,
+        amount: 1_000,
+        roomName: "W1N1",
+        }] as unknown as Order[]),
+      } as Market;
+      try {
+        const proposal = proposeMarketBaseResourcePermit({
+          laneId: world.canaryLaneId,
+          targetStage: "suspend",
+        }) as { ok: boolean; proposalId?: string; error?: string };
+        const after = (Memory.data!.marketSaleAutomation as {
+          directAutomation: { baseResourceV3: MarketBaseResourceV3RuntimeState };
+        }).directAutomation.baseResourceV3;
+        expect(after.ledger!.receiptHeadHash).toBe(receiptHead);
+        expect(after.permitChain!.permitChainHead).toBe(permitHead);
+        if (reboundPrice !== undefined) {
+          Game.market.getAllOrders = jest.fn(() => [{
+            id: "buy-rebound",
+            type: ORDER_BUY,
+            resourceType: RESOURCE_CATALYST,
+            price: reboundPrice,
+            remainingAmount: 1_000,
+            amount: 1_000,
+            roomName: "W1N1",
+          }] as unknown as Order[]);
+        }
+        const accept = proposal.ok
+          ? acceptMarketBaseResourcePermit(proposal.proposalId!)
+          : undefined;
+        return { proposal, accept, world, receiptHead };
+      } finally {
+        spy.mockRestore();
+        Game.market = previousMarket;
+      }
+    };
+    const blocked = run(1_000);
+    expect(blocked.proposal).toMatchObject({
+      ok: false,
+      error: "market_base_canary_suspension_requires_terminal_attempt",
+    });
+    const incomplete = run(0, true);
+    expect(incomplete.proposal).toMatchObject({
+      ok: false,
+      error: "market_base_canary_suspension_requires_terminal_attempt",
+    });
+    const allowed = run(0);
+    expect(allowed.proposal.error).toBeUndefined();
+    expect(allowed.proposal.ok).toBe(true);
+    expect(allowed.accept).toMatchObject({ ok: true });
+    const after = (Memory.data!.marketSaleAutomation as {
+      directAutomation: { baseResourceV3: MarketBaseResourceV3RuntimeState };
+    }).directAutomation.baseResourceV3;
+    const permit = after.permitChain!.retainedPermits[after.permitChain!.retainedPermits.length - 1];
+    const grant = permit.schemaVersion === 3
+      ? permit.signedLaneGrants.find((entry) => entry.laneId === allowed.world.canaryLaneId)
+      : undefined;
+    expect(grant).toMatchObject({ stage: "canary", newDealGrant: "suspended" });
+    expect(after.ledger!.receiptHeadHash).toBe(allowed.receiptHead);
+    expect(after.ledger!.pending).toBeUndefined();
+
+    const noBid = run(1_000, false, 1);
+    expect(noBid.proposal).toMatchObject({ ok: true });
+    expect(noBid.accept).toMatchObject({ ok: true });
+    const rebound = run(1_000, false, 1, 500);
+    expect(rebound.proposal).toMatchObject({ ok: true });
+    expect(rebound.accept).toMatchObject({
+      ok: false,
+      error: "market_base_canary_suspension_requires_terminal_attempt",
+    });
   });
 });

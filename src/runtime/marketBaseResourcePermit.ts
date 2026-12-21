@@ -1,3 +1,5 @@
+import { isMarketBaseResourceReserveMigration } from "@/runtime/marketBaseResourcePolicy";
+import { AUTHORITY_EXECUTOR_SHARD } from "@/config/deployment";
 /**
  * 基础矿物 Direct V3 permit chain。
  *
@@ -815,7 +817,7 @@ export interface MarketBaseResourcePermit {
   readonly selfHash: string;
   readonly permitHead: string;
   readonly accountIdentity: string;
-  readonly executorShard: "shard1";
+  readonly executorShard: typeof AUTHORITY_EXECUTOR_SHARD;
   readonly sharedPolicy: MarketBaseSharedPolicy;
   readonly resourcePolicies: readonly MarketBaseResourcePolicy[];
   readonly ratchetHighWater: readonly MarketBaseResourceRatchetHighWater[];
@@ -1228,7 +1230,7 @@ function mintMarketBaseResourcePermit(
     hashRevision: MARKET_BASE_RESOURCE_PERMIT_HASH_REVISION,
     epoch: input.epoch,
     accountIdentity: input.accountIdentity,
-    executorShard: "shard1",
+    executorShard: AUTHORITY_EXECUTOR_SHARD,
     sharedPolicy: clone(input.sharedPolicy),
     resourcePolicies,
     ratchetHighWater,
@@ -1878,7 +1880,7 @@ function validV3PermitSelfIdentity(permit: MarketBaseResourcePermit): boolean {
     permit.schemaVersion !== 3 ||
     permit.capability !== MARKET_BASE_RESOURCE_PERMIT_CAPABILITY ||
     permit.hashRevision !== MARKET_BASE_RESOURCE_PERMIT_HASH_REVISION ||
-    permit.executorShard !== "shard1"
+    permit.executorShard !== AUTHORITY_EXECUTOR_SHARD
   ) {
     return false;
   }
@@ -2140,10 +2142,34 @@ export function isMarketBaseResourcePermitDeepFrozen(value: unknown): boolean {
   );
 }
 
+/** 证明外部 segment 解码产物是不可变纯数据；访问器、可变子树与异常代理不缓存。 */
+function isRestoredImmutablePermitInput(root: unknown): boolean {
+  if (!root || typeof root !== "object") return false;
+  const pending: object[] = [root], seen = new Set<object>();
+  try {
+    while (pending.length) {
+      const value = pending.pop()!;
+      if (seen.has(value)) continue;
+      if (seen.size >= 50_000 || !Object.isFrozen(value)) return false;
+      const prototype = Object.getPrototypeOf(value);
+      if (prototype !== null && prototype !== Object.prototype && prototype !== Array.prototype) return false;
+      seen.add(value);
+      for (const name of Reflect.ownKeys(value)) {
+        if (typeof name !== "string") return false;
+        const descriptor = Object.getOwnPropertyDescriptor(value, name)!;
+        if (!("value" in descriptor) || typeof descriptor.value === "function") return false;
+        if (descriptor.value && typeof descriptor.value === "object") pending.push(descriptor.value);
+      }
+    }
+    return true;
+  } catch { return false; }
+}
+
 /**
  * Canonical builders 返回递归 frozen 的不可变 chain；同一 runtime object 的
  * 重复 reader/plan 校验可安全复用首次完整结果。来自 Memory reset 的普通
- * mutable object 仍每次完整重验，任何 nested bit flip 都不会命中缓存。
+ * mutable object 仍每次完整重验。外部恢复的纯数据首次完整校验后，按不可变对象身份
+ * （segment manifest/epoch 改变时会换对象）门控静态重验；实时账本和许可门禁不复用。
  */
 export function validateMarketBaseResourcePermitChain(
   state: MarketBaseResourcePermitChainState,
@@ -2155,10 +2181,13 @@ export function validateMarketBaseResourcePermitChain(
     readonly laneTombstoneCheckpointCommitment?: string;
   },
 ): MarketBaseResourcePermitChainValidation {
-  if (highWaterCheckpoint === undefined && permitDeepFrozenValues.has(state)) {
+  if (highWaterCheckpoint === undefined && (
+    permitDeepFrozenValues.has(state) || isRestoredImmutablePermitInput(state)
+  )) {
     const cached = permitChainValidationCache.get(state);
     if (cached) return cached;
-    const validation = validateMarketBaseResourcePermitChainUncached(state);
+    const validation = Object.freeze(validateMarketBaseResourcePermitChainUncached(state));
+    if (validation.ok) permitDeepFrozenValues.add(state);
     permitChainValidationCache.set(state, validation);
     return validation;
   }
@@ -2232,7 +2261,7 @@ function currentPermitRuntimeAuthorityCommitment(
       permit.schemaVersion !== 3 ||
       permit.capability !== MARKET_BASE_RESOURCE_PERMIT_CAPABILITY ||
       permit.hashRevision !== MARKET_BASE_RESOURCE_PERMIT_HASH_REVISION ||
-      permit.executorShard !== "shard1" ||
+      permit.executorShard !== AUTHORITY_EXECUTOR_SHARD ||
       !isPositiveSafeInteger(permit.epoch) ||
       !isSafeTick(permit.createdAt) ||
       typeof permit.accountIdentity !== "string" ||
@@ -2685,6 +2714,119 @@ function stageRank(stage: MarketBaseLaneStage): number {
   }
 }
 
+/** 策略重签保留原 lane 状态；v3 显式放开数量帽时仍须保留执行安全参数。 */
+function isPreservedPolicyMigrationGrant(
+  prior: MarketBaseResourcePermit,
+  next: MarketBaseResourcePermit,
+  old: MarketBaseResourceSignedLaneGrant | undefined,
+  grant: MarketBaseResourceSignedLaneGrant,
+): boolean {
+  if (
+    !old ||
+    prior.sharedPolicy.fingerprint === next.sharedPolicy.fingerprint ||
+    old.status !== "active" || grant.status !== "active" ||
+    old.stage !== grant.stage ||
+    old.newDealGrant !== grant.newDealGrant ||
+    !sameCanonical({
+      laneId: old.laneId, resource: old.resource,
+      resourcePolicyId: old.resourcePolicyId,
+      roomInstanceId: old.roomInstanceId,
+      sellerRoom: old.sellerRoom, roomFingerprint: old.roomFingerprint,
+    }, {
+      laneId: grant.laneId, resource: grant.resource,
+      resourcePolicyId: grant.resourcePolicyId,
+      roomInstanceId: grant.roomInstanceId,
+      sellerRoom: grant.sellerRoom, roomFingerprint: grant.roomFingerprint,
+    }) ||
+    !sameCanonical({
+      schemaVersion: prior.sharedPolicy.schemaVersion,
+      catalogRevision: prior.sharedPolicy.catalogRevision,
+      catalog: prior.sharedPolicy.catalog,
+      energyDisposition: prior.sharedPolicy.energyDisposition,
+      roomAdmissionPolicy: prior.sharedPolicy.roomAdmissionPolicy,
+      laneDerivationPolicy: prior.sharedPolicy.laneDerivationPolicy,
+    }, {
+      schemaVersion: next.sharedPolicy.schemaVersion,
+      catalogRevision: next.sharedPolicy.catalogRevision,
+      catalog: next.sharedPolicy.catalog,
+      energyDisposition: next.sharedPolicy.energyDisposition,
+      roomAdmissionPolicy: next.sharedPolicy.roomAdmissionPolicy,
+      laneDerivationPolicy: next.sharedPolicy.laneDerivationPolicy,
+    })
+  ) return false;
+  const oldPolicy = prior.resourcePolicies.find((policy) => policy.resource === old.resource);
+  const newPolicy = next.resourcePolicies.find((policy) => policy.resource === grant.resource);
+  if (!oldPolicy || !newPolicy) return false;
+  const executionShape = (policy: MarketBaseResourcePolicy) => ({
+    policyId: policy.policyId,
+    resource: policy.resource,
+    resourceClass: policy.resourceClass,
+    laneReserve: policy.laneReserve,
+    minOrderAmount: policy.minOrderAmount,
+    maxDealAmount: policy.maxDealAmount,
+    rollingWindowTicks: policy.rollingWindowTicks,
+    rollingOpportunityReserveAmount: policy.rollingOpportunityReserveAmount,
+    maxRawOrdersScanned: policy.maxRawOrdersScanned,
+    maxEligibleOrdersPriced: policy.maxEligibleOrdersPriced,
+    maxTransactionEnergy: policy.maxTransactionEnergy,
+    terminalEnergyReserve: policy.terminalEnergyReserve,
+  });
+  if (!sameCanonical(executionShape(oldPolicy), executionShape(newPolicy)) &&
+      !isMarketBaseResourceReserveMigration(oldPolicy, newPolicy)) {
+    return false;
+  }
+  const boundedR2CooldownUpgrade =
+    ((old.resource === "X" && oldPolicy.policyRevision === "base-x-v3-r5") ||
+     (old.resource === "L" && oldPolicy.policyRevision === "base-l-v3-r4")) &&
+    oldPolicy.cooldownTicks === 1_000 && newPolicy.cooldownTicks === 100 &&
+    sameCanonical(newPolicy, MARKET_BASE_RESOURCE_POLICIES.find((policy) =>
+      policy.resource === old.resource)) &&
+    sameCanonical({
+      hardFloor: oldPolicy.hardFloor,
+      economicFloor: oldPolicy.economicFloor,
+      minOrderNotional: oldPolicy.minOrderNotional,
+      inventoryReferenceAmount: oldPolicy.inventoryReferenceAmount,
+      listingBuffer: oldPolicy.listingBuffer,
+      directNetBidRatio: oldPolicy.directNetBidRatio,
+      maxDailyDynamicDrop: oldPolicy.maxDailyDynamicDrop,
+      surplusLow: oldPolicy.surplusLow,
+      surplusHigh: oldPolicy.surplusHigh,
+      dynamicFloorMode: oldPolicy.dynamicFloorMode,
+    }, {
+      hardFloor: newPolicy.hardFloor,
+      economicFloor: newPolicy.economicFloor,
+      minOrderNotional: newPolicy.minOrderNotional,
+      inventoryReferenceAmount: newPolicy.inventoryReferenceAmount,
+      listingBuffer: newPolicy.listingBuffer,
+      directNetBidRatio: newPolicy.directNetBidRatio,
+      maxDailyDynamicDrop: newPolicy.maxDailyDynamicDrop,
+      surplusLow: newPolicy.surplusLow,
+      surplusHigh: newPolicy.surplusHigh,
+      dynamicFloorMode: newPolicy.dynamicFloorMode,
+    });
+  if (oldPolicy.cooldownTicks !== newPolicy.cooldownTicks &&
+      !boundedR2CooldownUpgrade) return false;
+  const sameVolumeCap =
+    oldPolicy.rollingMaxAmount === newPolicy.rollingMaxAmount;
+  const authorizedUnboundedUpgrade =
+    prior.sharedPolicy.engineRevision !== "market-base-resource-engine-v3" &&
+    next.sharedPolicy.engineRevision === "market-base-resource-engine-v3" &&
+    newPolicy.rollingMaxAmount === 1_000_000_000 &&
+    newPolicy.inventoryReferenceAmount === oldPolicy.rollingMaxAmount;
+  if (!sameVolumeCap && !authorizedUnboundedUpgrade) return false;
+  if (
+    (old.stage === "continuous" || old.stage === "review_paused") &&
+    old.reviewDigest !== grant.reviewDigest
+  ) return false;
+  if (old.stage === "qualified") return true;
+  if (old.stage === "continuous" || old.stage === "review_paused") return true;
+  if (old.stage === "canary" && old.newDealGrant === "suspended") return true;
+  const oldQualification = evidenceFor(prior, old.laneId, "shadow_qualification");
+  const newQualification = evidenceFor(next, grant.laneId, "shadow_qualification");
+  return oldQualification?.digest === old.lifecycleEvidenceDigest &&
+    newQualification?.digest === grant.lifecycleEvidenceDigest;
+}
+
 function tombstoneDischargeFromGrant(
   grant: MarketBaseResourceSignedLaneGrant,
   successor: MarketBaseResourcePermit,
@@ -2834,6 +2976,9 @@ function validateGrantTransition(
       return "tombstoned_grant_rewrite";
     }
     if (identityChanged) {
+      if (isPreservedPolicyMigrationGrant(prior, next, old, grant)) {
+        continue;
+      }
       if (grant.stage !== "shadow" || grant.newDealGrant !== "suspended") {
         return "new_or_changed_grant_must_be_shadow_suspended";
       }
@@ -3320,7 +3465,7 @@ export function appendMarketBaseResourcePermit(
     };
   }
   if (
-    input.currentShard !== "shard1" ||
+    input.currentShard !== AUTHORITY_EXECUTOR_SHARD ||
     permit.executorShard !== input.currentShard ||
     permit.epoch !== state.permitEpochHighWater + 1 ||
     permit.previousPermitId !== state.currentPermitId ||
@@ -3566,7 +3711,7 @@ function marketBaseResourcePermitAllowsNewDealCore(
   skipFullValidation: boolean,
 ): boolean {
   if (
-    input.shard !== "shard1" ||
+    input.shard !== AUTHORITY_EXECUTOR_SHARD ||
     (skipFullValidation
       ? !(
           state.v2EventCutoverCheckpoint &&
@@ -3772,7 +3917,7 @@ function buildMarketBaseResourceReadinessAuthorizationCore(
       !marketBaseResourcePermitAllowsNewDealCore(
         state,
         {
-          shard: "shard1",
+          shard: AUTHORITY_EXECUTOR_SHARD,
           lane,
         },
         skipFullValidation,

@@ -1,3 +1,5 @@
+import { cadenceOffset, isDue } from "@/runtime/cadence";
+const cadenceTick = (tick: number): number => tick + cadenceOffset("mineralExtraction.plan", 10);
 import { runMineralExtraction } from "@/runtime/mineralExtraction";
 import { clearCarrierTaskBoardForTest, getCarrierTasksByRoom } from "@/runtime/carrierTaskBoard";
 
@@ -75,14 +77,14 @@ function createRoom(options: {
       id: `${name}-terminal`,
       structureType: STRUCTURE_TERMINAL,
       store: {
-        getFreeCapacity: () => options.terminalFree ?? 10000,
+        getFreeCapacity: () => options.terminalFree ?? 100000,
       },
     } as unknown as StructureTerminal,
     storage: {
       id: `${name}-storage`,
       structureType: STRUCTURE_STORAGE,
       store: {
-        getFreeCapacity: () => options.storageFree ?? 10000,
+        getFreeCapacity: () => options.storageFree ?? 300_000,
       },
     } as unknown as StructureStorage,
     find(type: FindConstant) {
@@ -100,7 +102,7 @@ describe("runMineralExtraction", () => {
   beforeEach(() => {
     clearCarrierTaskBoardForTest();
     resetRuntimeServices();
-    Game.time = 10;
+    Game.time = cadenceTick(10);
     Memory.rooms = {};
   });
 
@@ -126,6 +128,15 @@ describe("runMineralExtraction", () => {
         ],
       },
     });
+  });
+
+  it("终端达到留白目标后改送 storage，避免采矿灌满终端", () => {
+    const room = createRoom({ terminalFree: 60_000 });
+    const mineral = createMineral(room, { containerAmount: 800 });
+    room.find = ((type: FindConstant) => type === FIND_MINERALS ? [mineral] : []) as Room["find"];
+    Game.rooms[room.name] = room;
+    runMineralExtraction();
+    expect(getCarrierTasksByRoom(room.name)[`mineral:mineral_haul:${room.name}:${mineral.id}`]).toMatchObject({ steps: [{ toKind: "storage", amount: 800 }] });
   });
 
   it("does not create a task when container stock is at or below threshold", () => {

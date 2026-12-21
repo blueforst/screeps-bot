@@ -1,3 +1,6 @@
+import { isDue } from "@/runtime/cadence";
+import { forEachIsolatedRoom, runIsolatedTowerOperation } from "@/runtime/runtimeIsolation";
+import { setTowerBurstTarget } from "@/runtime/defenseCoordination";
 import { recordFixedCpuAction } from "@/runtime/cpuPhaseProfiler";
 import { getRoomDefenseCoordination, getTowerFocusFront, setTowerFocusFront } from "@/runtime/defenseCoordination";
 import { chooseBoundaryBurstEngagement, chooseInsideBurstTarget } from "@/runtime/hostilePriorities";
@@ -7,7 +10,7 @@ import { getBoundaryRamparts } from "@/runtime/safeZoneHelpers";
 
 const TOWER_MIN_REPAIR_ENERGY = 400;
 const TOWER_MIN_EMERGENCY_REPAIR_ENERGY = 200;
-const RAMPART_EMERGENCY_TRIGGER_HITS = 3000;
+const RAMPART_EMERGENCY_TRIGGER_HITS = 6000;
 const RAMPART_EMERGENCY_TARGET_HITS = 6000;
 const TOWER_FOCUS_STALL_HITS_DELTA = 40;
 const TOWER_FOCUS_STALL_TICKS = 2;
@@ -119,18 +122,19 @@ export function calcEffectiveDamage(creep: Creep, rawDamage: number): number {
   return rawDamage - Math.round(damageReduce);
 }
 
-function createTowerCombatAnalysis(towers: StructureTower[], hostiles: Creep[]): TowerCombatAnalysis {
+function createTowerCombatAnalysis(roomName: string, towers: StructureTower[], hostiles: Creep[]): TowerCombatAnalysis {
   const totalTowerAttackByHostileId = new Map<Id<Creep>, number>();
   const incomingHealByHostileId = new Map<Id<Creep>, number>();
   const towerAttackByTowerId = new Map<Id<StructureTower>, Map<Id<Creep>, number>>();
 
   for (const tower of towers) {
-    const damageByHostileId = new Map<Id<Creep>, number>();
-    for (const hostile of hostiles) {
-      const damage = getTowerAttackPowerByRange(tower.pos.getRangeTo(hostile.pos));
-      damageByHostileId.set(hostile.id, damage);
-      totalTowerAttackByHostileId.set(hostile.id, (totalTowerAttackByHostileId.get(hostile.id) || 0) + damage);
-    }
+    const damageByHostileId = runIsolatedTowerOperation(roomName, tower.id, () => {
+      const damage = new Map<Id<Creep>, number>();
+      for (const hostile of hostiles) damage.set(hostile.id, getTowerAttackPowerByRange(tower.pos.getRangeTo(hostile.pos)));
+      return damage;
+    });
+    if (!damageByHostileId) continue;
+    for (const [id, damage] of damageByHostileId) totalTowerAttackByHostileId.set(id, (totalTowerAttackByHostileId.get(id) || 0) + damage);
     towerAttackByTowerId.set(tower.id, damageByHostileId);
   }
 
@@ -187,6 +191,7 @@ function chooseFocusTarget(hostiles: Creep[], analysis: TowerCombatAnalysis): Cr
 }
 
 function assignSpreadTargets(
+  roomName: string,
   towers: StructureTower[],
   hostiles: Creep[],
   analysis: TowerCombatAnalysis,
@@ -197,34 +202,37 @@ function assignSpreadTargets(
 
   const sortedTowers = [...towers].sort((left, right) => left.id.localeCompare(right.id));
   for (const tower of sortedTowers) {
-    let best: Creep | null = null;
-    let bestScore = Number.NEGATIVE_INFINITY;
-    const candidatePool = hostiles.filter((hostile) => !assignedTargetIds.has(hostile.id));
-    const candidates = candidatePool.length > 0 ? candidatePool : hostiles;
-    const towerDamageByHostileId = analysis.towerAttackByTowerId.get(tower.id);
+    const selected = runIsolatedTowerOperation(roomName, tower.id, () => {
+      let best: Creep | null = null;
+      let bestScore = Number.NEGATIVE_INFINITY;
+      const candidatePool = hostiles.filter((hostile) => !assignedTargetIds.has(hostile.id));
+      const candidates = candidatePool.length > 0 ? candidatePool : hostiles;
+      const towerDamageByHostileId = analysis.towerAttackByTowerId.get(tower.id);
 
-    for (const hostile of candidates) {
-      const range = tower.pos.getRangeTo(hostile.pos);
-      const damage = towerDamageByHostileId?.get(hostile.id) || 0;
-      const heal = analysis.incomingHealByHostileId.get(hostile.id) || 0;
-      const currentPressure = appliedPressure[hostile.id] || 0;
-      const projectedNet = damage - Math.max(0, heal - currentPressure);
-      const finishingBonus = hostile.hits <= damage * 1.2 ? 120 : 0;
-      const score = projectedNet * 1000 + finishingBonus - range * 2 - hostile.hits * 0.02;
+      for (const hostile of candidates) {
+        const range = tower.pos.getRangeTo(hostile.pos);
+        const damage = towerDamageByHostileId?.get(hostile.id) || 0;
+        const heal = analysis.incomingHealByHostileId.get(hostile.id) || 0;
+        const currentPressure = appliedPressure[hostile.id] || 0;
+        const projectedNet = damage - Math.max(0, heal - currentPressure);
+        const finishingBonus = hostile.hits <= damage * 1.2 ? 120 : 0;
+        const score = projectedNet * 1000 + finishingBonus - range * 2 - hostile.hits * 0.02;
 
-      if (score > bestScore) {
-        best = hostile;
-        bestScore = score;
+        if (score > bestScore) {
+          best = hostile;
+          bestScore = score;
+        }
       }
-    }
 
-    if (!best) {
-      continue;
-    }
-
-    assignments.set(tower.id, best);
-    assignedTargetIds.add(best.id);
-    appliedPressure[best.id] = (appliedPressure[best.id] || 0) + (towerDamageByHostileId?.get(best.id) || 0);
+      if (!best) {
+        return undefined;
+      }
+      return { best, damage: towerDamageByHostileId?.get(best.id) || 0 };
+    });
+    if (!selected) continue;
+    assignments.set(tower.id, selected.best);
+    assignedTargetIds.add(selected.best.id);
+    appliedPressure[selected.best.id] = (appliedPressure[selected.best.id] || 0) + selected.damage;
   }
 
   return assignments;
@@ -316,13 +324,13 @@ export function canTowersHandleHostiles(room: Room, hostiles: Creep[]): boolean 
   }
 
   const towers = (getTickContextService().getRoomContext(room)?.getTowers() || []).filter(
-    (tower) => tower.store.getUsedCapacity(RESOURCE_ENERGY) > 0,
+    (tower) => runIsolatedTowerOperation(room.name, tower.id, () => tower.store.getUsedCapacity(RESOURCE_ENERGY) >= TOWER_ENERGY_COST),
   );
   if (towers.length === 0) {
     return false;
   }
 
-  const analysis = createTowerCombatAnalysis(towers, hostiles);
+  const analysis = createTowerCombatAnalysis(room.name, towers, hostiles);
   return hostiles.every(
     (hostile) =>
       (analysis.totalTowerAttackByHostileId.get(hostile.id) || 0) >
@@ -353,7 +361,8 @@ function getHomeDefenders(room: Room): Creep[] {
 
 function getParticipatingDefenderBurstDamage(room: Room, target: Creep): number {
   return getHomeDefenders(room)
-    .filter((creep) => creep.pos.getRangeTo(target.pos) <= 1)
+    .filter((creep) => creep.pos.getRangeTo(target.pos) <= 1 && creep.room.find(FIND_MY_STRUCTURES,
+      { filter: structure => structure.structureType === STRUCTURE_RAMPART }).some(rampart => creep.pos.isEqualTo(rampart.pos)))
     .reduce((sum, creep) => sum + creep.getActiveBodyparts(ATTACK) * ATTACK_POWER, 0);
 }
 
@@ -387,24 +396,30 @@ function chooseCoordinatedBurstTarget(
   return combinedBurst > incomingHeal ? preferredTarget : null;
 }
 
-function runTowerCombat(room: Room, towers: StructureTower[], hostiles: Creep[], woundedCreeps: Creep[]): boolean {
+function runTowerCombat(room: Room, towers: StructureTower[], hostiles: Creep[], woundedCreeps: Creep[], emergencyRamparts: StructureRampart[]): boolean {
   if (hostiles.length <= 0 || towers.length <= 0) {
     return false;
   }
 
   const attackTowers: StructureTower[] = [];
+  let healed = false;
   for (const tower of towers) {
-    if (woundedCreeps.length > 0) {
-      const target = tower.pos.findClosestByRange(woundedCreeps);
-      if (target) {
-        const code = tower.heal(target);
-        if (code === OK) {
-          recordFixedCpuAction("towerControl");
+    const needsAttack = runIsolatedTowerOperation(room.name, tower.id, () => {
+      if (tower.store.getUsedCapacity(RESOURCE_ENERGY) < TOWER_ENERGY_COST) return false;
+      if (!healed && woundedCreeps.length > 0) {
+        const target = tower.pos.findClosestByRange(woundedCreeps);
+        if (target) {
+          const code = tower.heal(target);
+          if (code === OK) {
+            healed = true;
+            recordFixedCpuAction("towerControl");
+            return false;
+          }
         }
-        continue;
       }
-    }
-    attackTowers.push(tower);
+      return true;
+    });
+    if (needsAttack) attackTowers.push(tower);
   }
 
   if (attackTowers.length === 0) {
@@ -421,10 +436,12 @@ function runTowerCombat(room: Room, towers: StructureTower[], hostiles: Creep[],
   setTowerFocusFront(room.name, activeFront?.id);
 
   const state = ensureTowerCombatRoomState(room.name);
-  const analysis = createTowerCombatAnalysis(attackTowers, hostiles);
+  const analysis = createTowerCombatAnalysis(room.name, attackTowers, hostiles);
+  const readyTowers = attackTowers.filter(tower => analysis.towerAttackByTowerId.has(tower.id));
   const coordinatedBurstTarget = chooseCoordinatedBurstTarget(room, combatHostiles, analysis);
 
   if (!coordinatedBurstTarget && isAllHostilesImmune(analysis, combatHostiles)) {
+    for (const tower of readyTowers) runIsolatedTowerOperation(room.name, tower.id, () => runTowerPeaceFlow(tower, emergencyRamparts, [], []));
     delete state.focusTargetId;
     delete state.lastFocusHits;
     delete state.stalledTicks;
@@ -462,24 +479,29 @@ function runTowerCombat(room: Room, towers: StructureTower[], hostiles: Creep[],
     state.spreadUntil = Game.time + TOWER_SPREAD_PROBE_DURATION;
   }
 
-  const useSpread = shouldForceSpread || shouldProbeSpread;
+  const useSpread = !coordinatedBurstTarget && (shouldForceSpread || shouldProbeSpread);
+  setTowerBurstTarget(room.name, useSpread ? undefined : focusTarget.id);
   if (useSpread) {
-    const spreadAssignments = assignSpreadTargets(attackTowers, combatHostiles, analysis);
-    for (const tower of attackTowers) {
-      const target = spreadAssignments.get(tower.id);
-      if (target) {
-        const code = tower.attack(target);
+    const spreadAssignments = assignSpreadTargets(room.name, readyTowers, combatHostiles, analysis);
+    for (const tower of readyTowers) {
+      runIsolatedTowerOperation(room.name, tower.id, () => {
+        const target = spreadAssignments.get(tower.id);
+        if (target) {
+          const code = tower.attack(target);
+          if (code === OK) {
+            recordFixedCpuAction("towerControl");
+          }
+        }
+      });
+    }
+  } else {
+    for (const tower of readyTowers) {
+      runIsolatedTowerOperation(room.name, tower.id, () => {
+        const code = tower.attack(focusTarget);
         if (code === OK) {
           recordFixedCpuAction("towerControl");
         }
-      }
-    }
-  } else {
-    for (const tower of attackTowers) {
-      const code = tower.attack(focusTarget);
-      if (code === OK) {
-        recordFixedCpuAction("towerControl");
-      }
+      });
     }
   }
 
@@ -491,22 +513,29 @@ function runTowerCombat(room: Room, towers: StructureTower[], hostiles: Creep[],
 export function runTowerControl(): void {
   const tickContext = getTickContextService();
   const rooms = tickContext.getMyRooms();
-  for (const room of rooms) {
+  forEachIsolatedRoom("towerControl", rooms, room => {
     const roomContext = tickContext.getRoomContext(room);
-    const emergencyRamparts = collectEmergencyRamparts(room);
     const hostiles = roomContext?.getHostileCreeps() || [];
     const towers = roomContext?.getTowers() || [];
-    const woundedCreeps = (roomContext?.getMyCreeps() || []).filter((creep) => creep.hits < creep.hitsMax);
-    const damagedStructures = (roomContext?.getStructures() || []).filter(
-      (structure) =>
-        structure.hits < structure.hitsMax &&
-        structure.structureType !== STRUCTURE_WALL &&
-        structure.structureType !== STRUCTURE_RAMPART,
-    );
-
-    if (runTowerCombat(room, towers, hostiles, woundedCreeps)) {
-      continue;
+    // 没有 Tower 的房间立即跳过：应急路障 store 与受损扫描都只服务于 Tower。
+    if (towers.length === 0) {
+      return;
     }
+    const emergencyRamparts = collectEmergencyRamparts(room);
+    const woundedCreeps = (roomContext?.getMyCreeps() || []).filter((creep) => creep.hits < creep.hitsMax);
+
+    if (runTowerCombat(room, towers, hostiles, woundedCreeps, emergencyRamparts)) {
+      return;
+    }
+
+    // 普通受损结构扫描严格放在战斗分支之后：战斗 tick 完全不扫描、不解析。
+    // 扫描策略（无损伤负缓存优先）：
+    // - 上次扫描无损伤：缓存空候选，非扫描点直接返回空，零解析开销；
+    // - 上次扫描有候选：逐 id 现场解析（被摧毁/修满立即退出候选），并在
+    //   TOWER_DAMAGED_RESCAN_WHILE_CANDIDATES tick 内重扫，新受损关键结构
+    //   不会因旧候选存在而延迟多个 tick；
+    // - 候选全部耗尽时立即重扫。
+    const damagedStructures = getTowerDamagedStructures(room, roomContext);
 
     setTowerFocusFront(room.name, undefined);
     const state = ensureTowerCombatRoomState(room.name);
@@ -516,7 +545,152 @@ export function runTowerControl(): void {
     delete state.spreadUntil;
 
     for (const tower of towers) {
-      runTowerPeaceFlow(tower, emergencyRamparts, woundedCreeps, damagedStructures);
+      runIsolatedTowerOperation(room.name, tower.id, () => runTowerPeaceFlow(tower, emergencyRamparts, woundedCreeps, damagedStructures));
+    }
+  });
+}
+
+interface TowerDamagedScanCacheEntry {
+  /** 最近一次全量扫描的 tick。 */
+  scannedAt: number;
+  structureIds: Id<Structure>[];
+}
+
+const TOWER_DAMAGED_SCAN_INTERVAL = 10;
+// 上次扫描存在受损候选时改用更短的重扫间隔：旧候选存在期间，新受损的
+// 关键结构最迟 TOWER_DAMAGED_RESCAN_WHILE_CANDIDATES tick 内被发现。
+const TOWER_DAMAGED_RESCAN_WHILE_CANDIDATES = 2;
+const TOWER_DAMAGED_SCAN_CACHE_MAX = 30;
+const towerDamagedScanCache = new Map<string, TowerDamagedScanCacheEntry>();
+
+export function clearTowerDamagedScanCacheForTest(): void {
+  towerDamagedScanCache.clear();
+}
+
+/** 仅供测试观测缓存条目数。 */
+export function getTowerDamagedScanCacheSizeForTest(): number {
+  return towerDamagedScanCache.size;
+}
+
+function isTowerRepairableDamaged(structure: Structure<StructureConstant>): boolean {
+  return (
+    structure.hits < structure.hitsMax &&
+    structure.structureType !== STRUCTURE_WALL &&
+    structure.structureType !== STRUCTURE_RAMPART
+  );
+}
+
+function stableRoomNameHash(roomName: string): number {
+  let hash = 0;
+  for (let index = 0; index < roomName.length; index += 1) {
+    hash = (hash * 31 + roomName.charCodeAt(index)) | 0;
+  }
+  return Math.abs(hash);
+}
+
+function resolveDamagedStructuresByIds(structureIds: Id<Structure>[]): Structure<StructureConstant>[] {
+  const resolved: Structure<StructureConstant>[] = [];
+  for (const structureId of structureIds) {
+    const structure = Game.getObjectById?.(structureId);
+    if (structure && isTowerRepairableDamaged(structure)) {
+      resolved.push(structure);
     }
   }
+  return resolved;
+}
+
+function scanDamagedStructures(
+  room: Room,
+  roomContext: ReturnType<ReturnType<typeof getTickContextService>["getRoomContext"]>,
+): Structure<StructureConstant>[] {
+  const damaged = (roomContext?.getStructures() || []).filter(isTowerRepairableDamaged);
+  towerDamagedScanCache.set(room.name, {
+    scannedAt: Game.time,
+    structureIds: damaged.map((structure) => structure.id),
+  });
+  pruneTowerDamagedScanCache();
+  return damaged;
+}
+
+function pruneTowerDamagedScanCache(): void {
+  if (towerDamagedScanCache.size <= TOWER_DAMAGED_SCAN_CACHE_MAX) {
+    return;
+  }
+  let oldestRoom: string | undefined;
+  let oldestScannedAt = Infinity;
+  for (const [roomName, entry] of towerDamagedScanCache.entries()) {
+    if (entry.scannedAt < oldestScannedAt) {
+      oldestScannedAt = entry.scannedAt;
+      oldestRoom = roomName;
+    }
+  }
+  if (oldestRoom !== undefined) {
+    towerDamagedScanCache.delete(oldestRoom);
+  }
+}
+
+function getTowerDamagedStructures(
+  room: Room,
+  roomContext: ReturnType<ReturnType<typeof getTickContextService>["getRoomContext"]>,
+): Structure<StructureConstant>[] {
+  const interval = TOWER_DAMAGED_SCAN_INTERVAL;
+  const scanPhase = stableRoomNameHash(room.name) % interval;
+  const due = isDue(`tower.damage:${room.name}`, interval, Game.time, scanPhase);
+  const cached = towerDamagedScanCache.get(room.name);
+
+  if (cached && !due) {
+    // 无损伤负缓存：空候选在下一个扫描点前直接短路，不做任何解析。
+    if (cached.structureIds.length === 0) {
+      return [];
+    }
+    const resolved = resolveDamagedStructuresByIds(cached.structureIds);
+    if (resolved.length > 0) {
+      // 旧候选仍在：最多延迟 TOWER_DAMAGED_RESCAN_WHILE_CANDIDATES tick 全量
+      // 重扫一次，保证期间出现的新损伤不被旧候选掩盖多个 tick。
+      if (Game.time - cached.scannedAt >= TOWER_DAMAGED_RESCAN_WHILE_CANDIDATES) {
+        return scanDamagedStructures(room, roomContext);
+      }
+      return resolved;
+    }
+    // 缓存候选全部修满/失效：立即重扫而非等到下一个扫描点。
+  }
+
+  return scanDamagedStructures(room, roomContext);
+}
+
+
+export function cleanupTowerEmergencyMemory(ownedRooms: ReadonlySet<string>): number {
+  if (!Memory.runtime?.towerEmergencyRamparts) {
+    return 0;
+  }
+
+  let removed = 0;
+  for (const roomName of Object.keys(Memory.runtime.towerEmergencyRamparts)) {
+    if (!ownedRooms.has(roomName)) {
+      delete Memory.runtime.towerEmergencyRamparts[roomName];
+      removed += 1;
+    }
+  }
+
+  return removed;
+}
+
+export function cleanupTowerCombatMemory(ownedRooms: ReadonlySet<string>): number {
+  if (!Memory.runtime?.towerCombat) {
+    return 0;
+  }
+
+  let removed = 0;
+  for (const roomName of Object.keys(Memory.runtime.towerCombat)) {
+    if (!ownedRooms.has(roomName)) {
+      delete Memory.runtime.towerCombat[roomName];
+      removed += 1;
+    }
+  }
+
+  if (Object.keys(Memory.runtime.towerCombat).length === 0) {
+    delete Memory.runtime.towerCombat;
+  }
+
+  return removed;
 }

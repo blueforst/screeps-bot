@@ -1,25 +1,47 @@
+import { creepEnergyCapacity } from "@/runtime/spawnEnergy";
+import { readSpawnQueue, replaceSpawnQueue, requestSpawn, consumeSpawnRequest, recordAcceptedSpawn, hasSpawnAcceptedIntent, rejectSpawnRequest } from "@/runtime/spawnRequests";
+import { isRoomInReserveMode } from "@/runtime/roomReserve";
+import { fixedBodyExceedsCapacity, getSpawnAdmission } from "@/runtime/outboundMissionPolicy";
+import { readSpawnExitDirections } from "@/config/deployment";
+import { issueMove, reserveSpawnBirthTile } from "@/movement/traffic";
 import { isSpawnActive } from "@/runtime/tickContext";
 import { getHarvesterBody, spawnProfiles } from "@/config/spawnProfiles";
+import { resolveRemoteMiningBody } from "@/runtime/remoteBodyPolicy";
 import { recordFixedCpuAction } from "@/runtime/cpuPhaseProfiler";
 import { getCreepConfigService } from "@/runtime/runtimeServices";
 import { isRcl8MaintenanceUpgraderConfig } from "@/runtime/upgraderPolicy";
-import type { RoleName } from "@/types/system";
+import { type CreepConfig, type RoleName } from "@/types/system";
+import { canExecuteSpawnRequest, notifySpawnRequestAccepted } from "@/runtime/spawnRequestOwners";
+import { removeQueuedSpawnConfig } from "@/runtime/spawnHelpers";
+
+let spawnNameGame: typeof Game | undefined;
+let spawnNameTick = -1;
+let reservedSpawnNames = new Set<string>();
+
+function chooseCreepName(spawn: StructureSpawn, config: CreepConfig): string {
+  if (config.name) return config.name;
+  if (spawnNameGame !== Game || spawnNameTick !== Game.time) {
+    spawnNameGame = Game; spawnNameTick = Game.time; reservedSpawnNames = new Set();
+  }
+  const base = `${getCreepNamePrefix(config.role)}-${Game.time}`;
+  const occupied = (name: string) => reservedSpawnNames.has(name) || !!Game.creeps[name] ||
+    Object.values(Game.spawns).some(other => other.spawning?.name === name);
+  let name = base;
+  if (occupied(name)) name = `${base}-${spawn.name}`;
+  let suffix = 1;
+  while (occupied(name)) name = `${base}-${spawn.name}-${suffix++}`;
+  reservedSpawnNames.add(name);
+  return name;
+}
 
 function isTransientConfigName(configName: string): boolean {
   return configName.includes(":manual:") || configName.includes(":emergency:");
 }
 
-function ensureQueue(spawn: StructureSpawn): string[] {
-  if (!spawn.memory.spawnList) {
-    spawn.memory.spawnList = [];
-  }
-  return spawn.memory.spawnList;
-}
-
 function chooseBody(spawn: StructureSpawn, configName: string): BodyPartConstant[] {
   const config = getCreepConfigService().get(configName);
   if (config?.body && config.body.length > 0) {
-    return config.body;
+    return [...config.body];
   }
 
   if (!config) {
@@ -28,6 +50,11 @@ function chooseBody(spawn: StructureSpawn, configName: string): BodyPartConstant
 
   if (config.role === "harvester") {
     return getHarvesterBody(spawn.room);
+  }
+
+  const remoteBody = resolveRemoteMiningBody(spawn.room, configName, config);
+  if (remoteBody) {
+    return remoteBody;
   }
 
   return spawnProfiles[config.role](spawn.room);
@@ -42,12 +69,7 @@ function getCreepNamePrefix(role: RoleName): string {
 }
 
 function getSpawnExitDirections(spawn: StructureSpawn): DirectionConstant[] | undefined {
-  if (spawn.room.name === "E5N59" && spawn.name === "Spawn20") {
-    // Spawn20 的南侧出口通向永久封闭的双格空间，只允许从北侧落地。
-    return [TOP];
-  }
-
-  return undefined;
+  return readSpawnExitDirections(spawn.room.name, spawn.name);
 }
 
 const EXIT_DIRECTION_DELTAS: Readonly<Record<DirectionConstant, readonly [number, number]>> = {
@@ -90,8 +112,10 @@ function isClearExitTile(room: Room, x: number, y: number): boolean {
 }
 
 function getSpawnBirthPositions(spawn: StructureSpawn): RoomPosition[] {
-  const exits = getSpawnExitDirections(spawn);
-  if (!exits) {
+  // 配置更新只影响后续孵化；已在孵化的 creep 以引擎保存的出口为准。
+  const nativeExits = spawn.spawning?.directions;
+  const exits = Array.isArray(nativeExits) ? nativeExits : getSpawnExitDirections(spawn);
+  if (!exits || exits.length === 0) {
     // 无 directions 约束时新生儿由引擎放置在 spawn 相邻的可用格
     // （spawn 自身格不可落 creep），出生位集合取全部 8 邻格；挡位
     // creep 只会出现在可走格上，无需在此预过滤地形。
@@ -135,6 +159,18 @@ const BIRTH_TILE_DELTAS: readonly (readonly [number, number])[] = [
  */
 function directBlockingCreepsOffSpawn(spawn: StructureSpawn): void {
   const birthPositions = getSpawnBirthPositions(spawn);
+  // 让位者下一帧可能立即走回唯一空格，使新生儿在 remainingTime=0 时一直无法落地。
+  // 多个出口可用时不限制交通；全被占用时继续执行下方的主动让位。
+  let onlyExit: RoomPosition | undefined;
+  for (const pos of birthPositions) {
+    if (!isClearExitTile(spawn.room, pos.x, pos.y)) continue;
+    if (onlyExit) {
+      onlyExit = undefined;
+      break;
+    }
+    onlyExit = pos;
+  }
+  if (onlyExit) reserveSpawnBirthTile(onlyExit);
   const blockers: Array<Creep | PowerCreep> = birthPositions.flatMap((pos) => [
     ...pos.lookFor(LOOK_CREEPS),
     ...pos.lookFor(LOOK_POWER_CREEPS),
@@ -144,15 +180,16 @@ function directBlockingCreepsOffSpawn(spawn: StructureSpawn): void {
   }
   const birthKeys = new Set(birthPositions.map((pos) => `${pos.x}:${pos.y}`));
   for (const blocker of blockers) {
+    if (!blocker.my) continue;
     const exit = DEFAULT_EXIT_DIRECTIONS.find((direction) => {
       const [dx, dy] = EXIT_DIRECTION_DELTAS[direction];
       const x = blocker.pos.x + dx;
       const y = blocker.pos.y + dy;
-      return !birthKeys.has(`${x}:${y}`) && isClearExitTile(blocker.room, x, y);
+      return !birthKeys.has(`${x}:${y}`) && isClearExitTile(spawn.room, x, y);
     });
     if (exit) {
       blocker.memory._spawnYield = { dir: exit, tick: Game.time };
-      blocker.move(exit);
+      issueMove(blocker, exit);
     }
   }
 }
@@ -185,12 +222,12 @@ function isSpawnableEmergencyCarrierConfig(spawn: StructureSpawn, configName: st
     const partCost = BODYPART_COST[part];
     return typeof partCost === "number" && Number.isFinite(partCost) ? sum + partCost : Number.NaN;
   }, 0);
-  return Number.isFinite(bodyCost) && bodyCost <= spawn.room.energyCapacityAvailable;
+  return Number.isFinite(bodyCost) && bodyCost <= creepEnergyCapacity(spawn.room);
 }
 
 function hasWaitingEmergencyCarrierOnAnotherSpawn(spawn: StructureSpawn): boolean {
   return Object.values(Game.spawns).some((candidate) => {
-    if (candidate === spawn || candidate.room.name !== spawn.room.name || !isSpawnActive(candidate)) {
+    if (candidate === spawn || candidate.spawning || candidate.room.name !== spawn.room.name || !isSpawnActive(candidate)) {
       return false;
     }
 
@@ -207,20 +244,24 @@ function hasWaitingWarSpawn(spawn: StructureSpawn): boolean {
     if (!isSpawnActive(candidate)) {
       return false;
     }
-
-    return (candidate.memory.spawnList ?? []).some((configName) => {
+    if (candidate.spawning) return false;
+    // 只为当帧能执行的战争队首保留能量；排在后面或尚缺能量的任务不能锁住房间经济。
+    return (candidate.memory.spawnList ?? []).slice(0, 1).some((configName) => {
       if (!isWarConfigName(configName) || !getCreepConfigService().get(configName)) {
         return false;
       }
 
       const bodyCost = chooseBody(candidate, configName)
         .reduce((sum, part) => sum + BODYPART_COST[part], 0);
-      return bodyCost <= candidate.room.energyCapacityAvailable;
+      return bodyCost <= candidate.room.energyAvailable && bodyCost <= creepEnergyCapacity(candidate.room);
     });
   });
 }
 
 function shouldYieldEnergyToWar(spawn: StructureSpawn, configName: string): boolean {
+  if (isRoomInReserveMode(spawn.room.name)) return false;
+  const config = getCreepConfigService().get(configName);
+  if (config?.role === "homeDefender" || config?.roomName === spawn.room.name && ["miner", "harvester"].includes(config.role)) return false;
   if (isWarConfigName(configName) || isSourceRoomCarrierConfig(spawn, configName)) {
     return false;
   }
@@ -254,11 +295,7 @@ function hasWaitingRcl8MaintenanceOnAnotherSpawn(spawn: StructureSpawn): boolean
 
 export function mountSpawn(): void {
   StructureSpawn.prototype.addTask = function addTask(configName: string): number {
-    const queue = ensureQueue(this);
-    if (!queue.includes(configName)) {
-      queue.push(configName);
-    }
-    return queue.length;
+    return requestSpawn(this, configName);
   };
 
   StructureSpawn.prototype.mainSpawn = function mainSpawn(configName: string): boolean {
@@ -268,8 +305,18 @@ export function mountSpawn(): void {
       return true;
     }
 
+    if (hasSpawnAcceptedIntent(this.name) || !getSpawnAdmission(configName, config, this.room.name).allowed ||
+        !canExecuteSpawnRequest(configName, config)) return false;
+
     const body = chooseBody(this, configName);
-    const name = config.name || `${getCreepNamePrefix(config.role)}-${Game.time}`;
+    const bodyCost = body.reduce((sum, part) => sum + BODYPART_COST[part], 0);
+    if (bodyCost > creepEnergyCapacity(this.room)) {
+      this.memory._lastSpawnFail = { tick: Game.time, spawnName: this.name, configName, role: config.role,
+        code: ERR_NOT_ENOUGH_ENERGY, bodyCost,
+        bodyParts: body.length, roomEnergyAvailable: this.room.energyAvailable, roomEnergyCapacityAvailable: creepEnergyCapacity(this.room) };
+      return true;
+    }
+    const name = chooseCreepName(this, config);
     const options: SpawnOptions = {
       memory: {
         role: config.role,
@@ -286,6 +333,9 @@ export function mountSpawn(): void {
     const code = this.spawnCreep(body, name, options);
 
     if (code === OK) {
+      recordAcceptedSpawn(this, configName, name);
+      if (config.spawnOnce) removeQueuedSpawnConfig(Object.values(Game.spawns), configName);
+      notifySpawnRequestAccepted(configName, config, name);
       recordFixedCpuAction("spawnWork");
       if (isTransientConfigName(configName)) {
         creepConfigs.remove(configName);
@@ -297,10 +347,10 @@ export function mountSpawn(): void {
         configName,
         role: config.role,
         code,
-        bodyCost: body.reduce((sum, part) => sum + BODYPART_COST[part], 0),
+        bodyCost,
         bodyParts: body.length,
         roomEnergyAvailable: this.room.energyAvailable,
-        roomEnergyCapacityAvailable: this.room.energyCapacityAvailable,
+        roomEnergyCapacityAvailable: creepEnergyCapacity(this.room),
       };
     }
 
@@ -322,7 +372,32 @@ export function mountSpawn(): void {
       return;
     }
 
-    const queue = ensureQueue(this);
+    while (readSpawnQueue(this).length) {
+      const queue = readSpawnQueue(this);
+      const config = getCreepConfigService().get(queue[0]);
+      const exceedsCapacity = !!config && fixedBodyExceedsCapacity(config, creepEnergyCapacity(this.room));
+      const admission = config && getSpawnAdmission(queue[0], config, this.room.name);
+      if (config && !exceedsCapacity && admission?.allowed) break;
+      if (config && exceedsCapacity) {
+        this.memory._lastSpawnFail = { tick: Game.time, spawnName: this.name, configName: queue[0], role: config.role,
+          code: ERR_NOT_ENOUGH_ENERGY, bodyCost: (config.body ?? []).reduce((sum, part) => sum + BODYPART_COST[part], 0),
+          bodyParts: config.body?.length ?? 0, roomEnergyAvailable: this.room.energyAvailable,
+          roomEnergyCapacityAvailable: creepEnergyCapacity(this.room) };
+      }
+      const reason = !config ? "missing_config" : exceedsCapacity ? "body_capacity" :
+        admission?.allowed === false ? admission.reason : "missing_config";
+      rejectSpawnRequest(this, queue[0], reason);
+    }
+    // Owner 当帧未就绪的请求保留排队，不能阻止同档其它请求执行。
+    const waiting = readSpawnQueue(this);
+    const readyIndex = waiting.findIndex(name => {
+      const config = getCreepConfigService().get(name);
+      return !!config && !fixedBodyExceedsCapacity(config, creepEnergyCapacity(this.room)) &&
+        getSpawnAdmission(name, config, this.room.name).allowed && canExecuteSpawnRequest(name, config);
+    });
+    if (readyIndex < 0) return;
+    if (readyIndex > 0) replaceSpawnQueue(this, [waiting[readyIndex], ...waiting.filter((_, index) => index !== readyIndex)]);
+    const queue = readSpawnQueue(this);
     if (queue.length === 0) {
       return;
     }
@@ -330,18 +405,18 @@ export function mountSpawn(): void {
     const currentTask = queue[0];
     const currentConfig = getCreepConfigService().get(currentTask);
     const isRcl8Maintenance = isRcl8MaintenanceUpgraderConfig(currentTask, currentConfig);
-    if (!isRcl8Maintenance && hasWaitingRcl8MaintenanceOnAnotherSpawn(this)) {
+    if (currentConfig?.role !== "homeDefender" && !isRcl8Maintenance && hasWaitingRcl8MaintenanceOnAnotherSpawn(this)) {
       return;
     }
     if (!isRcl8Maintenance && shouldYieldEnergyToWar(this, currentTask)) {
       return;
     }
-    if (!isRcl8Maintenance && shouldYieldToEmergencyCarrier(this, currentTask)) {
+    if (currentConfig?.role !== "homeDefender" && !isRcl8Maintenance && shouldYieldToEmergencyCarrier(this, currentTask)) {
       return;
     }
     const success = this.mainSpawn(currentTask);
     if (success) {
-      queue.shift();
+      consumeSpawnRequest(this, currentTask);
     }
   };
 }

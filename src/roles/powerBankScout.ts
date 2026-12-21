@@ -1,5 +1,9 @@
-import type { RoleFactory } from "@/types/system";
-import { POWER_BANK_PATROL_ROOMS, isPowerBankPatrolRoom } from "@/runtime/powerBankConstants";
+import { getCreepConfigService, getTickContextService } from "@/runtime/runtimeServices";
+
+import { type RoleFactory } from "@/types/system";
+import { isPowerBankSearchRoom } from "@/runtime/powerBankConstants";
+import { getPowerBankSearchCandidates, getPowerBankSearchRooms } from "@/runtime/powerBankSearch";
+import { getPowerBankRoomStatus } from "@/runtime/powerBankMapFacts";
 import { recordPowerBankDiscovery } from "@/runtime/powerBankDiscovery";
 import { moveToTargetRoom } from "@/roles/shared";
 
@@ -8,6 +12,11 @@ const TRANSIT_DANGER_TTL = 500;
 interface PatrolMemory {
   patrolIndex?: number;
   patrolDirection?: 1 | -1;
+  originRoomName?: string;
+  catalogVersion?: 1;
+  catalogKey?: string;
+  targetRoomName?: string;
+  targetScope?: "sources" | "origin";
 }
 
 function ensurePatrolMemory(creep: Creep): PatrolMemory {
@@ -17,16 +26,16 @@ function ensurePatrolMemory(creep: Creep): PatrolMemory {
   return creep.memory._patrol as PatrolMemory;
 }
 
-function getCurrentPatrolTarget(patrol: PatrolMemory): string {
-  const index = patrol.patrolIndex ?? 0;
-  return POWER_BANK_PATROL_ROOMS[index % POWER_BANK_PATROL_ROOMS.length];
+function getCurrentPatrolTarget(patrol: PatrolMemory, rooms: readonly string[]): string {
+  const index = Number.isSafeInteger(patrol.patrolIndex) ? patrol.patrolIndex! : 0;
+  return rooms[((index % rooms.length) + rooms.length) % rooms.length];
 }
 
-function advancePatrol(patrol: PatrolMemory): void {
-  const length = POWER_BANK_PATROL_ROOMS.length;
+function advancePatrol(patrol: PatrolMemory, rooms: readonly string[]): void {
+  const length = rooms.length;
   if (length <= 1) return;
 
-  const rawIndex = patrol.patrolIndex ?? 0;
+  const rawIndex = Number.isSafeInteger(patrol.patrolIndex) ? patrol.patrolIndex! : 0;
   const current = ((rawIndex % length) + length) % length;
   const direction = patrol.patrolDirection === -1 ? -1 : 1;
   const lastIndex = length - 1;
@@ -47,8 +56,49 @@ function advancePatrol(patrol: PatrolMemory): void {
   patrol.patrolDirection = direction;
 }
 
+function createRoomStatusCheck(checked: Map<string, boolean>): (roomName: string) => boolean {
+  // 往返可能经过同一房两次；异常也只在本次选房中读取一次，不跨 tick 缓存许可。
+  return (roomName) => {
+    const cached = checked.get(roomName);
+    if (cached !== undefined) return cached;
+    let open = false;
+    try {
+      if (typeof Game.map.getRoomStatus !== "function") open = true;
+      else {
+        const status = getPowerBankRoomStatus(roomName);
+        open = status !== null && status.status !== "closed";
+      }
+    } catch {
+      // 保持完整目录对 closed、缺失状态和原生查询异常的 fail-closed 语义。
+    }
+    checked.set(roomName, open);
+    return open;
+  };
+}
+
+function selectPatrolTarget(
+  patrol: PatrolMemory,
+  rooms: readonly string[],
+  danger: ReadonlySet<string>,
+  isOpen: (roomName: string) => boolean,
+  currentRoom: string,
+): { target?: string; anyOpen: boolean } {
+  let anyOpen = false;
+  // 从中间向一端开始时，需要完整往返周期才能覆盖另一端，不能只走 rooms.length 步。
+  const steps = rooms.length <= 1 ? rooms.length : 2 * (rooms.length - 1);
+  for (let step = 0; step < steps; step += 1) {
+    const roomName = getCurrentPatrolTarget(patrol, rooms);
+    if (!danger.has(roomName) && isOpen(roomName)) {
+      anyOpen = true;
+      if (roomName !== currentRoom) return { target: roomName, anyOpen };
+    }
+    advancePatrol(patrol, rooms);
+  }
+  return { anyOpen };
+}
+
 function scanRoomForPowerBanks(creep: Creep): void {
-  if (!isPowerBankPatrolRoom(creep.room.name)) {
+  if (!isPowerBankSearchRoom(creep.room.name)) {
     return;
   }
 
@@ -85,7 +135,7 @@ function hasHostileController(room: Room): boolean {
   if (room.controller?.reservation && !room.controller.my) {
     const myUser =
       Object.values(Game.spawns)[0]?.owner.username ||
-      Object.values(Game.creeps)[0]?.owner.username;
+      getTickContextService().getAllCreeps()[0]?.owner.username;
     if (!myUser || room.controller.reservation.username !== myUser) {
       return true;
     }
@@ -114,10 +164,6 @@ export function getActiveTransitDangerRooms(): string[] {
   const permanent = runtime.powerBankPermanentDangerRooms;
   if (permanent) {
     for (const room of Object.keys(permanent)) {
-      if (isPowerBankPatrolRoom(room)) {
-        delete permanent[room];
-        continue;
-      }
       active.add(room);
     }
   }
@@ -125,7 +171,7 @@ export function getActiveTransitDangerRooms(): string[] {
   const temporary = runtime.transitDangerRooms;
   if (temporary) {
     for (const [room, expiresAt] of Object.entries(temporary)) {
-      if (expiresAt <= now || isPowerBankPatrolRoom(room)) {
+      if (expiresAt <= now) {
         delete temporary[room];
         continue;
       }
@@ -138,8 +184,6 @@ export function getActiveTransitDangerRooms(): string[] {
 
 function checkAndMarkTransitDanger(creep: Creep): void {
   const roomName = creep.room.name;
-  if (isPowerBankPatrolRoom(roomName)) return;
-
   const lastHits = creep.memory._lastHits;
   const currentHits = creep.hits;
   creep.memory._lastHits = currentHits;
@@ -156,21 +200,90 @@ function checkAndMarkTransitDanger(creep: Creep): void {
 export const powerBankScoutRole: RoleFactory = () => ({
   source: (creep: Creep): boolean => {
     const patrol = ensurePatrolMemory(creep);
-    const targetRoom = getCurrentPatrolTarget(patrol);
+    const migrateLegacyPatrol = patrol.catalogVersion !== 1 &&
+      (patrol.patrolIndex !== undefined || patrol.patrolDirection !== undefined || patrol.originRoomName !== undefined);
+    const configName = creep.memory.configName;
+    const configuredOrigin = configName ? getCreepConfigService().get(configName)?.roomName : undefined;
+    const origin = configuredOrigin || patrol.originRoomName || creep.room.name;
+    if (patrol.originRoomName !== origin) {
+      patrol.originRoomName = origin;
+      patrol.patrolIndex = 0;
+      patrol.patrolDirection = 1;
+      delete patrol.targetRoomName;
+      delete patrol.targetScope;
+    }
 
     checkAndMarkTransitDanger(creep);
     scanRoomForPowerBanks(creep);
 
     const avoidRooms = getActiveTransitDangerRooms();
+    const danger = new Set(avoidRooms);
+    // 输入每 tick 仍 fresh；跨 tick 复用的只有纯几何目录与目标身份，不缓存开放许可。
+    const sourceRooms = getPowerBankSearchCandidates();
+    const originRooms = getPowerBankSearchCandidates(origin);
+    const catalogKey = JSON.stringify([origin, sourceRooms, originRooms]);
+    const catalogChanged = patrol.catalogKey !== undefined && patrol.catalogKey !== catalogKey;
+    patrol.catalogKey = catalogKey;
+    const checked = new Map<string, boolean>();
+    const isOpen = createRoomStatusCheck(checked);
 
-    if (creep.room.name === targetRoom) {
-      advancePatrol(patrol);
-      const nextTarget = getCurrentPatrolTarget(patrol);
-      moveToTargetRoom(creep, nextTarget, undefined, { plainCost: 1, swampCost: 1, reusePath: 5, avoidRooms });
+    if (migrateLegacyPatrol) {
+      // 旧 index 属于“开放且非危险”列表，不能当成几何 index。仅升级这一帧读取完整目录。
+      const freshSources = getPowerBankSearchRooms();
+      const freshSourceSet = new Set(freshSources);
+      for (const roomName of sourceRooms) checked.set(roomName, freshSourceSet.has(roomName));
+      const scope = freshSources.length > 0 ? "sources" : "origin";
+      const legacyRooms = (scope === "sources" ? freshSources : originRooms.filter(isOpen))
+        .filter((roomName) => !danger.has(roomName));
+      patrol.catalogVersion = 1;
+      if (legacyRooms.length === 0) return false;
+      patrol.targetRoomName = getCurrentPatrolTarget(patrol, legacyRooms);
+      patrol.targetScope = scope;
+    }
+    patrol.catalogVersion = 1;
+
+    let target = patrol.targetRoomName;
+    let scope = patrol.targetScope ?? "sources";
+    let rooms: readonly string[] = scope === "sources" ? sourceRooms : originRooms;
+    // 原点回退只在本轮来源不变时延续；真实来源或世界边界变化后重新优先检查来源并集。
+    if (scope === "origin" && catalogChanged) target = undefined;
+    const targetIndex = target === undefined ? -1 : rooms.indexOf(target);
+    if (targetIndex >= 0) patrol.patrolIndex = targetIndex;
+    if (target !== undefined && targetIndex >= 0 && !danger.has(target) && isOpen(target) && creep.room.name !== target) {
+      moveToTargetRoom(creep, target, undefined, { plainCost: 1, swampCost: 1, reusePath: 5, avoidRooms });
       return false;
     }
 
-    moveToTargetRoom(creep, targetRoom, undefined, { plainCost: 1, swampCost: 1, reusePath: 5, avoidRooms });
+    const previousTarget = target;
+    const previousScope = scope;
+    const setCursor = (nextScope: "sources" | "origin", nextRooms: readonly string[]) => {
+      scope = nextScope;
+      rooms = nextRooms;
+      const previousIndex = previousScope === scope && previousTarget !== undefined ? rooms.indexOf(previousTarget) : -1;
+      patrol.patrolIndex = previousIndex >= 0 ? previousIndex : 0;
+      if (previousIndex < 0) patrol.patrolDirection = 1;
+      if (previousTarget === creep.room.name && previousIndex >= 0) advancePatrol(patrol, rooms);
+    };
+    setCursor("sources", sourceRooms);
+    let selection = selectPatrolTarget(patrol, rooms, danger, isOpen, creep.room.name);
+    // 旧逻辑先判来源开放，再过滤危险房。存在开放但危险的来源房时仍 hold，不借原点绕开危险。
+    const hasOpenSource = selection.anyOpen || (selection.target === undefined && sourceRooms.some(isOpen));
+    if (!selection.target && !hasOpenSource) {
+      setCursor("origin", originRooms);
+      selection = selectPatrolTarget(patrol, rooms, danger, isOpen, creep.room.name);
+    }
+
+    target = selection.target;
+    if (!target) {
+      // 只剩当前开放房时保留身份，下次抵达选房仍可发现新开放候选；全关闭则无任务等待。
+      target = selection.anyOpen && rooms.includes(creep.room.name) && !danger.has(creep.room.name)
+        ? creep.room.name : undefined;
+    }
+    patrol.targetRoomName = target;
+    patrol.targetScope = scope;
+    if (!target || target === creep.room.name) return false;
+
+    moveToTargetRoom(creep, target, undefined, { plainCost: 1, swampCost: 1, reusePath: 5, avoidRooms });
     return false;
   },
   target: (): boolean => false,

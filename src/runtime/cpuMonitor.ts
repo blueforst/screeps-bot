@@ -1,3 +1,4 @@
+import { tickPhase } from "@/runtime/cadence";
 /**
  * CPU Monitor v2 — types, config defaults, normalization, and runtime store.
  *
@@ -14,6 +15,9 @@ import {
   CPU_PROFILER_MIN_SAMPLE_INTERVAL,
 } from "@/runtime/cpuProfilerConfig";
 import { getMemoryService } from "@/runtime/runtimeServices";
+import type { CpuTickHealthSummary } from "@/runtime/cpuTickHealth";
+import type { CpuSchedulerShadow } from "@/runtime/cpuSchedulerShadow";
+import type { getRuntimeRoomFaults } from "@/runtime/runtimeIsolation";
 
 // ─── v2 Config ────────────────────────────────────────────────────────────────
 
@@ -45,6 +49,14 @@ export interface CpuMonitorSnapshotV2 {
   tick: number;
   shard: string;
   totalUsed: number;
+  /** 业务阶段计时前已经消耗的 CPU；包含首次 Memory 解析等启动开销。 */
+  startupUsed?: number;
+  /** flush 边界的累计 CPU；不含其后的样本持久化及引擎收尾。 */
+  tickUsedAtFlush?: number;
+  /** 仅最外层 measure 的总量，不重复累加 inclusive 子阶段。 */
+  topLevelUsed?: number;
+  schedulerShadow?: CpuSchedulerShadow;
+  roomFaults?: ReturnType<typeof getRuntimeRoomFaults>;
   bucket: number;
   limit: number;
   tickLimit: number;
@@ -93,7 +105,11 @@ export interface CpuMonitorHistoryEntryV2 extends CpuMonitorSnapshotV2 {}
 // ─── v2 Aggregated summary ────────────────────────────────────────────────────
 
 /** Aggregated statistics computed over recent history. */
+export interface CpuCadencePhaseSummary { samples: number; avgUsed: number; maxUsed: number }
+
 export interface CpuMonitorSummaryV2 {
+  /** 采样窗口按 tick 相位分桶；空相位不伪造零值，最多 100 桶。 */
+  cadencePhases?: Record<string, CpuCadencePhaseSummary>;
   ticks: number;
   avgTotalUsed: number;
   maxTotalUsed: number;
@@ -121,6 +137,8 @@ export interface CpuMonitorMemoryV2 {
   historyLimit: number;
   latest: CpuMonitorSnapshotV2;
   summary: CpuMonitorSummaryV2 | null;
+  /** global 丢失时只能记录重建与完成 tick 缺口，不能推断丢失的阶段。 */
+  health?: CpuTickHealthSummary;
 }
 
 // ─── Raw config input type (read from Memory.cfg.cpuProfiler) ─────────────────
@@ -206,10 +224,30 @@ export function normalizeCpuMonitorConfig(raw: CpuMonitorRawConfig | undefined |
 
 // ─── Global store ─────────────────────────────────────────────────────────────
 
+/**
+ * 增量滚动统计：push 时累加新样本贡献，淘汰旧样本时减去其贡献，
+ * 避免 persist 时对完整 history 的 O(H×P) 重扫。窗口化的 max/min 无法
+ * 增量维护，仅做一次 O(H) 数值遍历（不触及 phase map）。
+ */
+export interface CpuMonitorRollingSummary {
+  ticks: number;
+  sumTotalUsed: number;
+  sumBucket: number;
+  sumUntracked: number;
+  phaseSums: Record<string, number>;
+  fixedActionSums: Record<string, number>;
+}
+
+interface CpuMonitorRollingState extends CpuMonitorRollingSummary {
+  phaseSampleCounts: Record<string, number>;
+  fixedActionSampleCounts: Record<string, number>;
+}
+
 interface CpuMonitorGlobalStore {
   history: CpuMonitorSnapshotV2[];
   emaTotalUsed: number;
   seeded: boolean;
+  rolling: CpuMonitorRollingState;
 }
 
 type GlobalWithCpuMonitor = typeof global & {
@@ -218,15 +256,69 @@ type GlobalWithCpuMonitor = typeof global & {
 
 const cpuMonitorGlobal: GlobalWithCpuMonitor = global;
 
+function createEmptyRollingSummary(): CpuMonitorRollingState {
+  return {
+    ticks: 0,
+    sumTotalUsed: 0,
+    sumBucket: 0,
+    sumUntracked: 0,
+    phaseSums: {},
+    fixedActionSums: {},
+    phaseSampleCounts: {},
+    fixedActionSampleCounts: {},
+  };
+}
+
+function applyRollingMap(
+  sums: Record<string, number>,
+  sampleCounts: Record<string, number>,
+  values: Record<string, number>,
+  direction: 1 | -1,
+): void {
+  for (const [key, value] of Object.entries(values)) {
+    const nextCount = (sampleCounts[key] || 0) + direction;
+    if (nextCount <= 0) {
+      // 最后一份样本离开窗口时直接删除，避免浮点减法残差保留幽灵键。
+      delete sampleCounts[key];
+      delete sums[key];
+    } else {
+      sampleCounts[key] = nextCount;
+      sums[key] = (sums[key] || 0) + direction * safeFinite(value, 0);
+    }
+  }
+}
+
+function applySnapshotToRollingSummary(
+  rolling: CpuMonitorRollingState,
+  snapshot: CpuMonitorSnapshotV2,
+  direction: 1 | -1,
+): void {
+  rolling.ticks += direction;
+  rolling.sumTotalUsed += direction * safeFinite(snapshot.totalUsed, 0);
+  rolling.sumBucket += direction * safeFinite(snapshot.bucket, 0);
+  rolling.sumUntracked += direction * safeFinite(snapshot.untracked, 0);
+  applyRollingMap(rolling.phaseSums, rolling.phaseSampleCounts, snapshot.phases, direction);
+  applyRollingMap(rolling.fixedActionSums, rolling.fixedActionSampleCounts, snapshot.fixedActionCounts, direction);
+}
+
 function ensureCpuMonitorStore(): CpuMonitorGlobalStore {
   if (!cpuMonitorGlobal.__cpuMonitor) {
     cpuMonitorGlobal.__cpuMonitor = {
       history: [],
       emaTotalUsed: 0,
       seeded: false,
+      rolling: createEmptyRollingSummary(),
     };
   }
-  return cpuMonitorGlobal.__cpuMonitor;
+  const store = cpuMonitorGlobal.__cpuMonitor;
+  // 兼容旧 global store：保留 history/EMA，仅为首次读取补齐新的内部计数。
+  if (!store.rolling?.phaseSampleCounts || !store.rolling?.fixedActionSampleCounts) {
+    store.rolling = createEmptyRollingSummary();
+    for (const snapshot of store.history) {
+      applySnapshotToRollingSummary(store.rolling, snapshot, 1);
+    }
+  }
+  return store;
 }
 
 export function getCpuMonitorHistory(): CpuMonitorSnapshotV2[] {
@@ -242,6 +334,7 @@ export function resetCpuMonitorStore(): void {
     history: [],
     emaTotalUsed: 0,
     seeded: false,
+    rolling: createEmptyRollingSummary(),
   };
 }
 
@@ -291,6 +384,18 @@ export function captureCpuMonitorHeap(config: CpuMonitorConfig): CpuMonitorHeapS
 
 // ─── Summary calculations ─────────────────────────────────────────────────────
 
+export function summarizeCpuCadencePhases(history: readonly Pick<CpuMonitorSnapshotV2, "tick" | "totalUsed">[]): Record<string, CpuCadencePhaseSummary> {
+  const buckets: Record<string, { samples: number; sum: number; max: number }> = {};
+  for (const entry of history) {
+    if (!Number.isFinite(entry.tick) || !Number.isFinite(entry.totalUsed)) continue;
+    const key = String(tickPhase(entry.tick, 100));
+    const bucket = buckets[key] ??= { samples: 0, sum: 0, max: -Infinity };
+    bucket.samples++; bucket.sum += entry.totalUsed; bucket.max = Math.max(bucket.max, entry.totalUsed);
+  }
+  return Object.fromEntries(Object.entries(buckets).map(([key, value]) => [key,
+    { samples: value.samples, avgUsed: value.sum / value.samples, maxUsed: value.max }]));
+}
+
 export function computeCpuMonitorSummary(history: CpuMonitorSnapshotV2[], emaTotalUsed: number): CpuMonitorSummaryV2 | null {
   if (history.length === 0) {
     return null;
@@ -337,6 +442,7 @@ export function computeCpuMonitorSummary(history: CpuMonitorSnapshotV2[], emaTot
 
   return {
     ticks,
+    cadencePhases: summarizeCpuCadencePhases(history),
     avgTotalUsed: sumTotalUsed / ticks,
     maxTotalUsed,
     minBucket,
@@ -351,6 +457,56 @@ export function computeCpuMonitorSummary(history: CpuMonitorSnapshotV2[], emaTot
 
 // ─── Sample persistence ───────────────────────────────────────────────────────
 
+/**
+ * 由滚动统计导出与 computeCpuMonitorSummary 等价的 summary。
+ * 窗口化 max/min 做一次 O(H) 数值遍历；均值类字段全部来自增量累加。
+ */
+function buildRollingCpuMonitorSummary(
+  history: CpuMonitorSnapshotV2[],
+  rolling: CpuMonitorRollingState,
+  emaTotalUsed: number,
+): CpuMonitorSummaryV2 | null {
+  if (rolling.ticks <= 0 || history.length === 0) {
+    return null;
+  }
+
+  let maxTotalUsed = -Infinity;
+  let minBucket = Infinity;
+  let maxBucket = -Infinity;
+  for (const entry of history) {
+    const total = safeFinite(entry.totalUsed, 0);
+    const bucket = safeFinite(entry.bucket, 0);
+    if (total > maxTotalUsed) maxTotalUsed = total;
+    if (bucket < minBucket) minBucket = bucket;
+    if (bucket > maxBucket) maxBucket = bucket;
+  }
+
+  const ticks = rolling.ticks;
+  const avgPhases: Record<string, number> = {};
+  for (const [phase, sum] of Object.entries(rolling.phaseSums)) {
+    // 键生命周期由样本计数维护；窗口内合法的零值仍需出现在 summary 中。
+    avgPhases[phase] = sum / ticks;
+  }
+  const avgFixedActionCounts: Record<string, number> = {};
+  for (const [action, sum] of Object.entries(rolling.fixedActionSums)) {
+    avgFixedActionCounts[action] = sum / ticks;
+  }
+
+  return {
+    ticks,
+    cadencePhases: summarizeCpuCadencePhases(history),
+    avgTotalUsed: rolling.sumTotalUsed / ticks,
+    maxTotalUsed,
+    minBucket,
+    maxBucket,
+    avgBucket: rolling.sumBucket / ticks,
+    avgUntracked: rolling.sumUntracked / ticks,
+    avgPhases,
+    avgFixedActionCounts,
+    emaTotalUsed: safeFinite(emaTotalUsed, 0),
+  };
+}
+
 export function persistCpuMonitorSample(
   snapshot: CpuMonitorSnapshotV2,
   config: CpuMonitorConfig,
@@ -363,12 +519,16 @@ export function persistCpuMonitorSample(
   snapshot.emaTotalUsed = store.emaTotalUsed;
 
   store.history.push(snapshot);
+  applySnapshotToRollingSummary(store.rolling, snapshot, 1);
   while (store.history.length > config.historyLimit) {
-    store.history.shift();
+    const evicted = store.history.shift();
+    if (evicted) {
+      applySnapshotToRollingSummary(store.rolling, evicted, -1);
+    }
   }
 
   const analytics = getMemoryService().ensureAnalytics();
-  const summary = computeCpuMonitorSummary(store.history, store.emaTotalUsed);
+  const summary = buildRollingCpuMonitorSummary(store.history, store.rolling, store.emaTotalUsed);
 
   analytics.cpuMonitor = {
     version: 2,

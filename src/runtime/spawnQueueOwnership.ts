@@ -1,3 +1,5 @@
+import { readSpawnQueue, replaceSpawnQueue } from "@/runtime/spawnRequests";
+import { selectLeastLoadedSpawn as selectSpawnByLoad } from "@/runtime/spawnHelpers";
 import { isSpawnActive } from "@/runtime/tickContext";
 
 export interface SpawnQueueOwnershipOptions {
@@ -59,13 +61,7 @@ function selectLeastLoadedSpawn(
   spawns: StructureSpawn[],
   plannedLoads: ReadonlyMap<StructureSpawn, number>,
 ): StructureSpawn {
-  return [...spawns].sort((left, right) => {
-    const loadDiff = (plannedLoads.get(left) ?? 0) - (plannedLoads.get(right) ?? 0);
-    if (loadDiff !== 0) {
-      return loadDiff;
-    }
-    return left.name.localeCompare(right.name);
-  })[0];
+  return selectSpawnByLoad(spawns, spawn => plannedLoads.get(spawn) ?? 0)!;
 }
 
 function rebuildQueues(
@@ -128,7 +124,7 @@ function rebuildQueues(
       }
       return left.configName.localeCompare(right.configName);
     });
-    spawn.memory.spawnList = tokens.map((token) => token.configName);
+    replaceSpawnQueue(spawn, tokens.map((token) => token.configName));
   }
 }
 
@@ -141,7 +137,8 @@ export function reconcileSpawnQueueOwnership(
   spawns: StructureSpawn[],
   options: SpawnQueueOwnershipOptions,
 ): void {
-  if (spawns.length === 0) {
+  // 仅检查本次调用的实时队列，空房无需排序、创建快照或计算迁移。
+  if (spawns.every(spawn => readSpawnQueue(spawn).length === 0)) {
     return;
   }
 
@@ -153,7 +150,7 @@ export function reconcileSpawnQueueOwnership(
   // used by every owner decision below.
   for (const spawn of sortedSpawns) {
     const seen = new Set<string>();
-    spawn.memory.spawnList = (spawn.memory.spawnList ?? []).filter((configName) => {
+    replaceSpawnQueue(spawn, (spawn.memory.spawnList ?? []).filter((configName) => {
       if (
         !options.knownConfigNames.has(configName) ||
         options.spawningConfigNames.has(configName) ||
@@ -163,7 +160,7 @@ export function reconcileSpawnQueueOwnership(
       }
       seen.add(configName);
       return true;
-    });
+    }));
   }
 
   const normalizedSnapshot = getQueueSnapshot(sortedSpawns);

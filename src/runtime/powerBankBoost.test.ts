@@ -1,6 +1,8 @@
+import { ensureCreepAssignmentState } from "@/runtime/creepAssignmentState";
 import {
   prepareBoosts,
   releaseBoostLabs,
+  findBestDonorRoom,
 } from "@/runtime/powerBankBoost";
 import {
   getActivePowerBankBoostLabIds,
@@ -12,7 +14,7 @@ import {
   ensureResourceTransferTaskStore,
 } from "@/runtime/logistics/resourceTransferTasks";
 import { createMockStore, MockPos } from "@mock/powerBank";
-import { clearCarrierTaskBoardForTest, listCarrierTasksByRoom } from "@/runtime/carrierTaskBoard";
+import { clearCarrierTaskBoardForTest, listCarrierTasksByRoom, replaceCarrierTasksForProducerRoom } from "@/runtime/carrierTaskBoard";
 
 type RuntimeGlobal = typeof global & {
   __runtimeServices?: unknown;
@@ -61,14 +63,14 @@ function createRoomWithInfrastructure(options: {
   const storage = {
     id: `${roomName}-storage` as Id<StructureStorage>,
     structureType: STRUCTURE_STORAGE,
-    store: createMockStore(storageResources),
+    store: createMockStore(storageResources, 1_000_000),
     pos: new MockPos(25, 25, roomName) as unknown as RoomPosition,
   } as unknown as StructureStorage;
 
   const terminal = {
     id: `${roomName}-terminal` as Id<StructureTerminal>,
     structureType: STRUCTURE_TERMINAL,
-    store: createMockStore(terminalResources),
+    store: createMockStore(terminalResources, 300_000),
     pos: new MockPos(26, 26, roomName) as unknown as RoomPosition,
     cooldown: options.terminalCooldown ?? 0,
   } as unknown as StructureTerminal;
@@ -152,6 +154,118 @@ describe("powerBankBoost", () => {
   });
 
   describe("prepareBoosts", () => {
+
+    it("持续攻城接手已装目标矿的实验室，不把同一种矿反复搬到空实验室",()=>{
+      setActiveSynthesisPlan(SOURCE_ROOM);
+      const r=RESOURCE_CATALYZED_UTRIUM_ACID;
+      const empty=createLabWithCompound("empty",SOURCE_ROOM,null,0,2000);
+      const filled=createLabWithCompound("full",SOURCE_ROOM,r,750,2000);
+      Game.rooms[SOURCE_ROOM]=createRoomWithInfrastructure({name:SOURCE_ROOM,labs:[empty,filled]});
+      (Game.getObjectById as jest.Mock).mockImplementation((id:string)=>[empty,filled].find(l=>l.id===id)??null);
+      const result=prepareBoosts("home-defense",SOURCE_ROOM,0,new Map([[r,750]]),{requireLabEnergy:true,preferLoadedLabs:true});
+      expect(result.status).toBe("ready");
+      expect(result.labs).toEqual([filled.id]);
+    });
+
+    it("HUB低于20k不制造虚假供货，改选具有真实可动库存的房间", () => {
+      const resource = RESOURCE_CATALYZED_GHODIUM_ALKALIDE;
+      const hub = createRoomWithInfrastructure({ name: "W5N5", terminalResources: { [resource]: 12_000 } });
+      const donor = createRoomWithInfrastructure({ name: DONOR_ROOM, storageResources: { [resource]: 6_000 } });
+      Game.rooms = { [hub.name]: hub, [donor.name]: donor };
+      Memory.cfg!.hub = { enabled: true, hubRoomName: hub.name };
+      expect(findBestDonorRoom(resource, 900, [SOURCE_ROOM])).toBe(donor.name);
+      createAutomaticResourceTransferTask(donor.name, SOURCE_ROOM, resource, 1_000, "powerBankBoost:reserved");
+      expect(findBestDonorRoom(resource, 900, [SOURCE_ROOM])).toBeNull();
+    });
+
+    it("库存刚好够时，已取货在途不会导致准备失败", () => {
+      const compound = RESOURCE_CATALYZED_UTRIUM_ACID;
+      const lab = createLabWithCompound("in-flight-lab", SOURCE_ROOM, null, 0, 2000);
+      const room = createRoomWithInfrastructure({ name: SOURCE_ROOM, labs: [lab], storageResources: { [compound]: 900 } });
+      Game.rooms[SOURCE_ROOM] = room;
+      expect(prepareBoosts("in-flight", SOURCE_ROOM, 0, new Map([[compound, 900]])).status).toBe("preparing");
+      Game.time++;
+      room.storage!.store = createMockStore({ [compound]: 400 });
+      const creep = { name: "boost-carrier", store: createMockStore({ [compound]: 500 }) } as Creep;
+      Game.creeps = { [creep.name]: creep };
+      Object.assign(ensureCreepAssignmentState(creep.name), { synthesisCarrierPendingToId: lab.id, synthesisCarrierPendingResource: compound });
+      expect(prepareBoosts("in-flight", SOURCE_ROOM, 0, new Map([[compound, 900]])).status).toBe("preparing");
+      const supply = listCarrierTasksByRoom(SOURCE_ROOM).flatMap(task => task.steps).filter(step => step.resource === compound);
+      expect(supply.reduce((sum, step) => sum + step.amount, 0)).toBe(400);
+    });
+    it("Storage 和 Terminal 的合计库存足够时无需外房供体", () => {
+      const compound = RESOURCE_CATALYZED_UTRIUM_ACID;
+      Game.rooms[SOURCE_ROOM] = createRoomWithInfrastructure({ name: SOURCE_ROOM,
+        labs: [createLabWithCompound("split-lab", SOURCE_ROOM, null, 0, 2000)],
+        storageResources: { [compound]: 500 }, terminalResources: { [compound]: 400 } });
+      expect(prepareBoosts("split-stock", SOURCE_ROOM, 0, new Map([[compound, 900]])).status).toBe("preparing");
+      expect(Object.values(ensureResourceTransferTaskStore())).toHaveLength(0);
+    });
+    it("重复失败不清空合成任务也不重置合成阶段", () => {
+      const compound = RESOURCE_CATALYZED_UTRIUM_ACID;
+      const lab = createLabWithCompound("empty-boost-lab", SOURCE_ROOM, null, 0, 2000);
+      Game.rooms[SOURCE_ROOM] = createRoomWithInfrastructure({ name: SOURCE_ROOM, labs: [lab] });
+      setActiveSynthesisPlan(SOURCE_ROOM);
+      replaceCarrierTasksForProducerRoom("synthesisControl", SOURCE_ROOM, [{
+        id: "synthesis-still-running", type: "lab_cleanup", priority: 200,
+        steps: [{ id: "keep", resource: RESOURCE_UTRIUM, fromId: lab.id, fromKind: "lab",
+          toId: `${SOURCE_ROOM}-storage`, toKind: "storage", amount: 60 }],
+      }]);
+      for (let i = 0; i < 3; i++) {
+        expect(prepareBoosts("failed-owner", SOURCE_ROOM, 0, new Map([[compound, 60]])).status).toBe("failed");
+        expect(isSynthesisPaused(SOURCE_ROOM)).toBe(false);
+        expect(Memory.runtime?.synthesisControl?.rooms[SOURCE_ROOM].activeProduct).toBe(RESOURCE_UTRIUM_HYDRIDE);
+        expect(listCarrierTasksByRoom(SOURCE_ROOM).map(task => task.id)).toContain("synthesis-still-running");
+        Game.time++;
+      }
+    });
+
+    it("防御专用 lab 不可被出征 Boost 占用", () => {
+      const compound = RESOURCE_CATALYZED_UTRIUM_ACID;
+      const lab = createLabWithCompound("defense-only", SOURCE_ROOM, compound, 60, 2000);
+      Game.rooms[SOURCE_ROOM] = createRoomWithInfrastructure({ name: SOURCE_ROOM, labs: [lab] });
+      Memory.cfg!.homeDefense = { rooms: { [SOURCE_ROOM]: { boostLabId: lab.id } } };
+      expect(prepareBoosts("war-owner", SOURCE_ROOM, 0, new Map([[compound, 60]]))).toMatchObject({ status: "failed", reason: "insufficient_labs" });
+      expect(listCarrierTasksByRoom(SOURCE_ROOM)).toHaveLength(0);
+    });
+
+    it("withdraws old synthesis work as soon as boost preparation pauses production", () => {
+      const compound = RESOURCE_CATALYZED_UTRIUM_ACID;
+      const lab = createLabWithCompound("boost-lab", SOURCE_ROOM, compound, 60, 2000);
+      Game.rooms[SOURCE_ROOM] = createRoomWithInfrastructure({ name: SOURCE_ROOM, labs: [lab] });
+      (Game.getObjectById as jest.Mock).mockImplementation((id) => id === lab.id ? lab : null);
+      setActiveSynthesisPlan(SOURCE_ROOM);
+      replaceCarrierTasksForProducerRoom("synthesisControl", SOURCE_ROOM, [{
+        id: "old-synthesis-cleanup", type: "lab_cleanup", priority: 200,
+        steps: [{ id: "old-step", resource: compound, fromId: lab.id, fromKind: "lab",
+          toId: `${SOURCE_ROOM}-storage`, toKind: "storage", amount: 60 }],
+      }]);
+
+      expect(prepareBoosts("pb-owner", SOURCE_ROOM, 0, new Map([[compound, 60]])).status).toBe("ready");
+      expect(listCarrierTasksByRoom(SOURCE_ROOM).filter((task) => task.producer === "synthesisControl")).toEqual([]);
+      expect(isSynthesisPaused(SOURCE_ROOM)).toBe(true);
+    });
+
+    it("removes newly conflicting synthesis steps while retaining cleanup of unreserved labs", () => {
+      const compound = RESOURCE_CATALYZED_UTRIUM_ACID;
+      const lab = createLabWithCompound("boost-lab", SOURCE_ROOM, compound, 60, 2000);
+      Game.rooms[SOURCE_ROOM] = createRoomWithInfrastructure({ name: SOURCE_ROOM, labs: [lab] });
+      (Game.getObjectById as jest.Mock).mockImplementation((id) => id === lab.id ? lab : null);
+      setActiveSynthesisPlan(SOURCE_ROOM);
+      const required = new Map<ResourceConstant, number>([[compound, 60]]);
+      prepareBoosts("pb-owner", SOURCE_ROOM, 0, required);
+      const ordinaryStep = { id: "ordinary-step", resource: RESOURCE_HYDROXIDE,
+        fromId: "ordinary-lab", fromKind: "lab" as const,
+        toId: `${SOURCE_ROOM}-storage`, toKind: "storage" as const, amount: 50 };
+      replaceCarrierTasksForProducerRoom("synthesisControl", SOURCE_ROOM, [{
+        id: "paused-cleanup", type: "lab_cleanup", priority: 190,
+        steps: [{ id: "conflicting-step", resource: compound, fromId: lab.id, fromKind: "lab",
+          toId: `${SOURCE_ROOM}-storage`, toKind: "storage", amount: 60 }, ordinaryStep],
+      }]);
+
+      expect(prepareBoosts("pb-owner", SOURCE_ROOM, 0, required).status).toBe("ready");
+      expect(listCarrierTasksByRoom(SOURCE_ROOM).find((task) => task.id === "paused-cleanup")?.steps).toEqual([ordinaryStep]);
+    });
 
     describe("with local stock sufficient", () => {
 

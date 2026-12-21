@@ -1,3 +1,4 @@
+import { AUTHORITY_EXECUTOR_SHARD, AUTHORITY_ROOMS } from "@/config/deployment";
 import { DIRECT_ENGINE_ASSUMPTIONS } from "@/runtime/marketSaleDirectEngineAssumptions";
 
 /**
@@ -10,7 +11,7 @@ import { DIRECT_ENGINE_ASSUMPTIONS } from "@/runtime/marketSaleDirectEngineAssum
 export const MARKET_DIRECT_CONTINUOUS_CAPABILITY =
   "market-direct-continuous" as const;
 export const MARKET_DIRECT_CONTINUOUS_SCHEMA = 2 as const;
-export const MARKET_DIRECT_CONTINUOUS_EXECUTOR_SHARD = "shard1" as const;
+export const MARKET_DIRECT_CONTINUOUS_EXECUTOR_SHARD = AUTHORITY_EXECUTOR_SHARD;
 export const MARKET_DIRECT_CONTINUOUS_PERMIT_GENESIS =
   "market-direct-continuous:v2:permit-genesis" as const;
 export const MARKET_DIRECT_CONTINUOUS_HASH_REVISION =
@@ -30,6 +31,52 @@ type CanonicalValue =
 const canonicalStableFrozenSerializationCache = new WeakMap<object, string>();
 const canonicalStableFrozenHashCache = new WeakMap<object, string>();
 
+// Memory 每 tick 重新解析，不能按可变对象身份复用授权摘要。完整规范字符串
+// 相等才复用 hash，仍先执行全部规范化/非法值检查。容量按 UTF-16 code unit
+// 和条目数双限额；只保存堆中计算结果，不缓存安全判断或写入 Memory。
+const CANONICAL_HASH_TEXT_MIN_LENGTH = 2048;
+const CANONICAL_HASH_TEXT_MAX_LENGTH = 1_048_576;
+const CANONICAL_HASH_TEXT_TOTAL_LIMIT = 2_097_152;
+const CANONICAL_HASH_TEXT_ENTRY_LIMIT = 8;
+const canonicalHashTexts = new Map<string, string>();
+let canonicalHashTextSize = 0;
+
+// 原始字符串是不可变值，可以按完整内容复用 JSON 转义，避免每次重解析
+// permit/anchor 后对重复字段名和证据字符串重新 stringify。FIFO 双限额
+// 不保存对象引用，也不会略过后续对象形状或非法值校验。
+const canonicalStringCache = new Map<string, string>();
+let canonicalStringCacheSize = 0;
+
+function canonicalStringSerialize(value: string): string {
+  const cached = canonicalStringCache.get(value);
+  if (cached !== undefined) return cached;
+  const serialized = JSON.stringify(value);
+  if (value.length <= 4096) {
+    while (canonicalStringCache.size >= 2048 || canonicalStringCacheSize + value.length + serialized.length > 262144) {
+      const oldest = canonicalStringCache.keys().next().value;
+      if (oldest === undefined) break;
+      canonicalStringCacheSize -= oldest.length + canonicalStringCache.get(oldest)!.length;
+      canonicalStringCache.delete(oldest);
+    }
+    canonicalStringCache.set(value, serialized);
+    canonicalStringCacheSize += value.length + serialized.length;
+  }
+  return serialized;
+}
+
+function rememberCanonicalHashText(text: string, hash: string): void {
+  if (text.length < CANONICAL_HASH_TEXT_MIN_LENGTH || text.length > CANONICAL_HASH_TEXT_MAX_LENGTH) return;
+  while (canonicalHashTexts.size >= CANONICAL_HASH_TEXT_ENTRY_LIMIT ||
+    canonicalHashTextSize + text.length > CANONICAL_HASH_TEXT_TOTAL_LIMIT) {
+    const oldest = canonicalHashTexts.keys().next().value;
+    if (oldest === undefined) break;
+    canonicalHashTexts.delete(oldest);
+    canonicalHashTextSize -= oldest.length;
+  }
+  canonicalHashTexts.set(text, hash);
+  canonicalHashTextSize += text.length;
+}
+
 function canonicalChildSerializationIsImmutable(value: unknown): boolean {
   return (
     value === null ||
@@ -43,9 +90,8 @@ function canonicalStableSerialize(
   active: unknown[] = [],
 ): string {
   if (value === null) return "null";
-  if (typeof value === "string" || typeof value === "boolean") {
-    return JSON.stringify(value);
-  }
+  if (typeof value === "string") return canonicalStringSerialize(value);
+  if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
       throw new TypeError("canonical value contains a non-finite number");
@@ -87,7 +133,7 @@ function canonicalStableSerialize(
         if (record[key] === undefined) {
           throw new TypeError("canonical value contains undefined");
         }
-        return `${JSON.stringify(key)}:${canonicalStableSerialize(
+        return `${canonicalStringSerialize(key)}:${canonicalStableSerialize(
           record[key],
           active,
         )}`;
@@ -117,6 +163,23 @@ function avalanche32(value: number): number {
   return result >>> 0;
 }
 
+interface CanonicalHashPrefix {
+  readonly text: string;
+  readonly words: readonly [number, number, number, number];
+}
+
+const CANONICAL_HASH_PREFIX_MIN_LENGTH = 2048;
+const CANONICAL_HASH_PREFIX_MAX_LENGTH = 65_536;
+const CANONICAL_HASH_PREFIX_LIMIT = 8;
+const canonicalHashPrefixes: CanonicalHashPrefix[] = [];
+
+function rememberCanonicalHashPrefix(prefix: CanonicalHashPrefix): void {
+  canonicalHashPrefixes.unshift(prefix);
+  if (canonicalHashPrefixes.length > CANONICAL_HASH_PREFIX_LIMIT) {
+    canonicalHashPrefixes.pop();
+  }
+}
+
 /**
  * 稳定、排序键、无 Node 依赖的 v1 canonical hash。
  *
@@ -130,11 +193,57 @@ export function canonicalStableHashV1(value: unknown): string {
     if (cached !== undefined) return cached;
   }
   const canonical = canonicalStableSerialize(value);
+  const textHash = canonicalHashTexts.get(canonical);
+  if (textHash !== undefined) {
+    canonicalHashTexts.delete(canonical);
+    canonicalHashTexts.set(canonical, textHash);
+    if (value !== null && typeof value === "object" && canonicalStableFrozenSerializationCache.has(value)) {
+      canonicalStableFrozenHashCache.set(value, textHash);
+    }
+    return textHash;
+  }
   let first = 0x811c9dc5;
   let second = 0x9e3779b9;
   let third = 0x85ebca6b;
   let fourth = 0xc2b2ae35;
-  for (let index = 0; index < canonical.length; index += 1) {
+  let start = 0;
+  // 当前数据仍先完整规范化；这里只复用已逐字匹配的字符串前缀所对应的
+  // 四个未 avalanche 的累积器。不是对象身份/自报 digest 的权限缓存。
+  // updatedAt 等尾部变化时，后续字符照原 v1 算法继续混合，输出逐位不变。
+  const prefixLength = Math.min(
+    CANONICAL_HASH_PREFIX_MAX_LENGTH,
+    Math.floor((canonical.length - 256) / 256) * 256,
+  );
+  if (prefixLength >= CANONICAL_HASH_PREFIX_MIN_LENGTH) {
+    for (let entryIndex = 0; entryIndex < canonicalHashPrefixes.length; entryIndex += 1) {
+      const prefix = canonicalHashPrefixes[entryIndex];
+      if (canonical.startsWith(prefix.text)) {
+        [first, second, third, fourth] = prefix.words;
+        start = prefix.text.length;
+        canonicalHashPrefixes.splice(entryIndex, 1);
+        canonicalHashPrefixes.unshift(prefix);
+        break;
+      }
+    }
+  }
+  const prefixEnd =
+    prefixLength >= CANONICAL_HASH_PREFIX_MIN_LENGTH
+      ? Math.max(start, prefixLength)
+      : start;
+  for (let index = start; index < prefixEnd; index += 1) {
+    const code = canonical.charCodeAt(index);
+    first = Math.imul(first ^ code, 0x01000193);
+    second = Math.imul(second ^ code, 0x85ebca6b);
+    third = Math.imul(third ^ code, 0xc2b2ae35);
+    fourth = Math.imul(fourth ^ code, 0x27d4eb2f);
+  }
+  if (prefixEnd > start) {
+    rememberCanonicalHashPrefix({
+      text: canonical.slice(0, prefixEnd),
+      words: [first, second, third, fourth],
+    });
+  }
+  for (let index = prefixEnd; index < canonical.length; index += 1) {
     const code = canonical.charCodeAt(index);
     first = Math.imul(first ^ code, 0x01000193);
     second = Math.imul(second ^ code, 0x85ebca6b);
@@ -146,6 +255,7 @@ export function canonicalStableHashV1(value: unknown): string {
     .map((word) => word.toString(16).padStart(8, "0"))
     .join("");
   const hash = `csh1:${words}`;
+  rememberCanonicalHashText(canonical, hash);
   if (
     value !== null &&
     typeof value === "object" &&
@@ -227,7 +337,7 @@ const RAW_MARKET_DIRECT_CONTINUOUS_ENTRIES =
     {
       entryId: "base-x-e6n59-v1",
       resourceType: "X" as ResourceConstant,
-      allowedRoomNames: ["E6N59"],
+      allowedRoomNames: [AUTHORITY_ROOMS.legacyXSeller],
       requireNativeMineral: false,
       hardFloor: 600,
       economicFloor: 600,
@@ -248,7 +358,7 @@ const RAW_MARKET_DIRECT_CONTINUOUS_ENTRIES =
     {
       entryId: "base-h-e3n59-v1",
       resourceType: "H" as ResourceConstant,
-      allowedRoomNames: ["E3N59"],
+      allowedRoomNames: [AUTHORITY_ROOMS.hydrogenSource],
       requireNativeMineral: true,
       hardFloor: 428,
       economicFloor: 451,
@@ -269,7 +379,7 @@ const RAW_MARKET_DIRECT_CONTINUOUS_ENTRIES =
     {
       entryId: "base-z-e7n57-v1",
       resourceType: "Z" as ResourceConstant,
-      allowedRoomNames: ["E7N57"],
+      allowedRoomNames: [AUTHORITY_ROOMS.zSeller],
       requireNativeMineral: true,
       hardFloor: 43,
       economicFloor: 45,
@@ -397,9 +507,9 @@ export const LEGACY_REVIEWED_X_CANARY_OUTCOME_IDENTITY = deepFreeze({
   evidenceKey:
     "6a65f8e1656d080013d32210:6a65e025656d080013ccad03",
   evidenceSource: "automatic",
-  canaryRoomName: "E6N59",
+  canaryRoomName: AUTHORITY_ROOMS.legacyXSeller,
   resource: "X",
-  orderRoomName: "E21S49",
+  orderRoomName: AUTHORITY_ROOMS.legacyXBuyer,
   observedOrderPrice: 694.963,
   observedOrderPriceMilli: 694_963,
   submittedDealAmount: 1_000,
@@ -407,8 +517,8 @@ export const LEGACY_REVIEWED_X_CANARY_OUTCOME_IDENTITY = deepFreeze({
   actualOrderType: "buy",
   actualOrderPrice: 694.963,
   actualResource: "X",
-  actualFrom: "E6N59",
-  actualTo: "E21S49",
+  actualFrom: AUTHORITY_ROOMS.legacyXSeller,
+  actualTo: AUTHORITY_ROOMS.legacyXBuyer,
   actualAmount: 1_000,
   actualTransactionEnergy: 394,
   actualNetCreditsMilli: 682_331_360,

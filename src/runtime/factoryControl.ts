@@ -1,3 +1,9 @@
+import { runIsolatedRoutineRoomOperation } from "@/runtime/runtimeIsolation";
+import { createTaskLifecycle } from "@/runtime/taskLifecycle";
+import { isDue } from "@/runtime/cadence";
+import { resolveMarketCreditReserve } from "@/runtime/marketActionArbiter";
+import { resolveRoomEnergyPolicyForRoom } from "@/runtime/roomEnergyPolicy";
+import { isRoomInReserveMode } from "@/runtime/roomReserve";
 /**
  * Factory target queue planning, carrier logistics, production state machine,
  * and guarded purchase of missing regional raw resources.
@@ -8,7 +14,9 @@
  * product selling is owned by the market-sale automation domain.
  */
 
+import { getProductionSupplyStock, getTerminalAmountOutsideMarketSaleExposure } from "@/runtime/marketSaleExposure";
 import { normalizeBoolean, normalizeNumber } from "@/runtime/configNormalize";
+import { HUB_FACTORY_OWNER, planHubFactory } from "@/runtime/hubFactoryPlanner";
 import { getReservedProductionAmountExcludingHolder } from "@/runtime/resourceReservation";
 import {
   replaceCarrierTasksForProducerRoom,
@@ -68,6 +76,8 @@ interface RoomPlanConfig {
   resourceFloors: Partial<Record<ResourceConstant, number>>;
   productionCaps: Partial<Record<ResourceConstant, number>>;
   sleepTicks: number;
+  managedBy?: "hubFactoryPlanner";
+  drainOnly?: boolean;
 }
 
 interface FactoryControlConfig {
@@ -94,6 +104,10 @@ interface RoomRuntimeState {
   lastError?: string;
   lastTransitionAt: number;
   loadingSinceTick?: number;
+  loadingRetry?: { product: ResourceConstant; at: number };
+  lastProducedAt?: number;
+  lastProducedResource?: ResourceConstant;
+  producedAmount?: number;
 }
 
 interface FactoryControlRuntime {
@@ -105,6 +119,7 @@ interface FactoryControlRuntime {
     tick: number;
     purpose: "buy";
     credits?: number;
+    date?: string;
   }>;
 }
 
@@ -245,7 +260,7 @@ function normalizeMarketConfig(raw: unknown): MarketConfig {
       maxBuyPrice: {},
       buyMaxBatch: 5000,
       dailyBudget: 0,
-      creditReserve: 10000,
+      creditReserve: resolveMarketCreditReserve(),
       buyResources: [],
     };
   }
@@ -266,7 +281,7 @@ function normalizeMarketConfig(raw: unknown): MarketConfig {
     maxBuyPrice: normalizeSellPriceMap(m.maxBuyPrice),
     buyMaxBatch: normalizeNumber(m.buyMaxBatch, 5000, 1, 300000),
     dailyBudget: normalizeNumber(m.dailyBudget, 0, 0, 1e9),
-    creditReserve: normalizeNumber(m.creditReserve, 10000, 0, 1e9),
+    creditReserve: normalizeNumber(m.creditReserve, resolveMarketCreditReserve(), 0, 1e9),
     buyResources: normalizeResourceList(m.buyResources),
   };
 }
@@ -299,6 +314,8 @@ function parseConfig(): FactoryControlConfig {
         resourceFloors: normalizeResourceMap(rc.resourceFloors),
         productionCaps: normalizeResourceMap(rc.productionCaps),
         sleepTicks: normalizeNumber(rc.sleepTicks, 0, 0, 10000),
+        managedBy: rc.managedBy === HUB_FACTORY_OWNER ? HUB_FACTORY_OWNER : undefined,
+        drainOnly: rc.drainOnly === true,
       };
     }
   }
@@ -358,9 +375,16 @@ function computeSurplus(
   floor: number,
   holderId: string,
 ): number {
-  const stock = getRoomStock(room, resource);
+  const stock = getProductionSupplyStock(room, resource, findFactoryInRoom(room));
   const reserved = getReservedProductionAmountExcludingHolder(room.name, resource, holderId);
-  return Math.max(0, stock - floor - reserved);
+  const surplus = Math.max(0, stock - floor - reserved);
+  if (resource !== RESOURCE_ENERGY) return surplus;
+  const policy = resolveRoomEnergyPolicyForRoom(room.name);
+  const available = (isRoomInReserveMode(room.name) ? 0 :
+    Math.max(0, (room.storage?.store.getUsedCapacity(RESOURCE_ENERGY) ?? 0) - policy.energyFloor) +
+    Math.max(0, (room.terminal ? getTerminalAmountOutsideMarketSaleExposure(room.terminal, RESOURCE_ENERGY, room.name) : 0) - policy.terminalEnergyReserve)) +
+    (findFactoryInRoom(room)?.store.getUsedCapacity(RESOURCE_ENERGY) ?? 0);
+  return Math.min(surplus, Math.max(0, available - reserved));
 }
 
 // ---------------------------------------------------------------------------
@@ -408,6 +432,12 @@ function isProducible(resource: ResourceConstant): boolean {
 function getRequiredFactoryLevel(resource: ResourceConstant): number {
   const recipe = getCommodityRecipe(resource);
   return recipe?.level ?? 0;
+}
+
+/** 无等级配方不受等级影响；有等级配方必须与工厂及当前生效能力一致。 */
+function canProduceFactoryLevel(factory: StructureFactory, level: number): boolean {
+  return level === 0 || (factory.level === level && (factory.effects ?? []).some(effect =>
+    effect.effect === PWR_OPERATE_FACTORY && "level" in effect && effect.level === level && effect.ticksRemaining > 0));
 }
 
 /**
@@ -469,9 +499,8 @@ function decomposeTarget(
     const floor = resourceFloors[comp] ?? 0;
     const surplus = computeSurplus(room, comp, floor, holderId);
 
-    // Calculate total needed for the target amount
-    const batchesNeeded = Math.ceil(targetAmount / recipe.amount);
-    const totalNeeded = amountNeeded * batchesNeeded;
+    // 总目标决定是否继续；每次只要求下一批原料，允许逐批推进。
+    const totalNeeded = amountNeeded;
 
     if (surplus < totalNeeded) {
       const deficit = totalNeeded - surplus;
@@ -554,6 +583,24 @@ function resolveProductionCaps(
   return config.productionCaps;
 }
 
+/** 自动能力只维持已定级工厂，不替用户做永久定级决定。 */
+export function needsFactoryOperatePower(room: Room, factory: StructureFactory, level: number): boolean {
+  const config = parseConfig();
+  const roomCfg = config.rooms[room.name];
+  if (!config.enabled || roomCfg?.enabled === false || roomCfg?.drainOnly || !factory.level || factory.level !== level) return false;
+  const caps = resolveProductionCaps(config, room.name);
+  const targets = resolveTargetQueue(config, room.name);
+  const active = Memory.runtime?.factoryControl?.rooms?.[room.name]?.activeTarget;
+  const pending = targets.filter(target => {
+    const stock = getRoomStock(room, target.resource);
+    const cap = caps[target.resource] ?? target.cap;
+    return !(target.targetAmount > 0 && stock >= target.targetAmount) && !(cap > 0 && stock >= cap);
+  });
+  return pending.some(target => getRequiredFactoryLevel(target.resource) === level) ||
+    pending.length > 0 && !!active && getRequiredFactoryLevel(active) === level &&
+    !((caps[active] ?? 0) > 0 && getRoomStock(room, active) >= caps[active]!);
+}
+
 // ---------------------------------------------------------------------------
 // Runtime state helpers
 // ---------------------------------------------------------------------------
@@ -609,7 +656,7 @@ export function addFactoryTask(
     return "ERR_INVALID_AMOUNT";
   }
 
-  const amount = Math.floor(options.amount);
+  const amount = Math.ceil(options.amount / BATTERY_DECOMPRESS_BATCH_BATTERY) * BATTERY_DECOMPRESS_BATCH_BATTERY;
   const taskId = makeFactoryTaskId(roomName, type, amount);
   const store = ensureFactoryTaskStore();
   const existing = store[taskId];
@@ -651,7 +698,7 @@ export function cancelFactoryTask(taskId: string): CancelFactoryTaskResult | str
   }
 
   const previousStatus = task.status;
-  task.status = "cancelled";
+  taskLifecycle.transition(task, "cancelled");
   task.updatedAt = Game.time;
   task.completedAt = Game.time;
   replaceCarrierTasksForProducerRoom(FACTORY_CARRIER_TASK_PRODUCER, task.roomName, []);
@@ -668,12 +715,20 @@ function getRoomState(runtime: FactoryControlRuntime, roomName: string): RoomRun
   return runtime.rooms[roomName];
 }
 
+function getFactorySupplyAmount(room: Room, source: StructureTerminal | StructureStorage, resource: ResourceConstant): number {
+  const amount = source.structureType === STRUCTURE_TERMINAL ? getTerminalAmountOutsideMarketSaleExposure(source as StructureTerminal, resource, room.name) : source.store.getUsedCapacity(resource);
+  if (resource !== RESOURCE_ENERGY) return amount;
+  if (isRoomInReserveMode(room.name)) return 0;
+  const policy = resolveRoomEnergyPolicyForRoom(room.name);
+  return Math.max(0, amount - (source.structureType === STRUCTURE_TERMINAL ? policy.terminalEnergyReserve : policy.energyFloor));
+}
+
 function resolveSupplySourceStructure(
   room: Room,
   resource: ResourceConstant,
 ): StructureTerminal | StructureStorage | null {
-  const terminalAmount = room.terminal?.store.getUsedCapacity(resource) ?? 0;
-  const storageAmount = room.storage?.store.getUsedCapacity(resource) ?? 0;
+  const terminalAmount = room.terminal ? getFactorySupplyAmount(room, room.terminal, resource) : 0;
+  const storageAmount = room.storage ? getFactorySupplyAmount(room, room.storage, resource) : 0;
   if (terminalAmount <= 0 && storageAmount <= 0) return null;
   if (terminalAmount >= storageAmount && room.terminal && terminalAmount > 0) {
     return room.terminal;
@@ -702,7 +757,7 @@ function generateFactorySupplyDrafts(
     const source = resolveSupplySourceStructure(room, comp);
     if (!source) continue;
 
-    const sourceAmount = source.store.getUsedCapacity(comp) ?? 0;
+    const sourceAmount = getFactorySupplyAmount(room, source, comp);
     if (sourceAmount <= 0) continue;
 
     const fromKind = source.structureType === STRUCTURE_TERMINAL ? "terminal" : "storage";
@@ -731,7 +786,8 @@ function resolveFactoryUnloadTarget(
   if (room.terminal && room.terminal.store.getFreeCapacity(product) > 0) {
     return room.terminal;
   }
-  const isLowRisk = product === RESOURCE_ENERGY || product === RESOURCE_BATTERY;
+  const isLowRisk = product === RESOURCE_ENERGY || product === RESOURCE_BATTERY ||
+    Memory.cfg?.factoryControl?.rooms?.[room.name]?.managedBy === HUB_FACTORY_OWNER;
   if (isLowRisk && room.storage && room.storage.store.getFreeCapacity(product) > 0) {
     return room.storage;
   }
@@ -779,7 +835,8 @@ function generateBatteryDecompressSupplyDraft(
   const source = resolveSupplySourceStructure(room, RESOURCE_BATTERY);
   if (!source) return null;
 
-  const sourceAmount = source.store.getUsedCapacity(RESOURCE_BATTERY) ?? 0;
+  const sourceAmount = source.structureType === STRUCTURE_TERMINAL
+    ? getTerminalAmountOutsideMarketSaleExposure(source, RESOURCE_BATTERY, room.name) : source.store.getUsedCapacity(RESOURCE_BATTERY) ?? 0;
   if (sourceAmount <= 0) return null;
 
   const fromKind = source.structureType === STRUCTURE_TERMINAL ? "terminal" : "storage";
@@ -842,18 +899,18 @@ function executeBatteryDecompressTask(
     task.producedEnergyAmount = Math.max(task.producedEnergyAmount, energyInFactory);
     const unloadDraft = generateBatteryDecompressUnloadDraft(room, factory, task);
     if (unloadDraft) {
-      task.status = "unloading";
+      taskLifecycle.transition(task, "unloading");
       state.stage = "unloading";
       replaceCarrierTasksForProducerRoom(FACTORY_CARRIER_TASK_PRODUCER, task.roomName, [unloadDraft]);
     } else {
-      task.status = "unloading";
+      taskLifecycle.transition(task, "unloading");
       state.stage = "blocked";
       state.sleepReason = "unload_target_full";
       state.lastError = "unload_target_full";
       replaceCarrierTasksForProducerRoom(FACTORY_CARRIER_TASK_PRODUCER, task.roomName, []);
     }
-  } else if (task.remainingBatteryAmount <= 0) {
-    task.status = "done";
+  } else if (task.remainingBatteryAmount < BATTERY_DECOMPRESS_BATCH_BATTERY) {
+    taskLifecycle.transition(task, "done");
     task.updatedAt = Game.time;
     task.completedAt = Game.time;
     state.stage = "idle";
@@ -862,11 +919,11 @@ function executeBatteryDecompressTask(
   } else {
     const batteryInFactory = factory.store.getUsedCapacity(RESOURCE_BATTERY) ?? 0;
     if (batteryInFactory >= BATTERY_DECOMPRESS_BATCH_BATTERY) {
-      task.status = "producing";
+      taskLifecycle.transition(task, "producing");
       state.stage = "producing";
       if (factory.cooldown <= 0) {
         const factoryFree = factory.store.getFreeCapacity() ?? 0;
-        if (factoryFree < BATTERY_DECOMPRESS_BATCH_ENERGY) {
+        if (factoryFree + BATTERY_DECOMPRESS_BATCH_BATTERY < BATTERY_DECOMPRESS_BATCH_ENERGY) {
           state.stage = "blocked";
           state.sleepReason = "factory_output_full";
           state.lastError = "factory_full";
@@ -877,11 +934,11 @@ function executeBatteryDecompressTask(
             task.remainingBatteryAmount = Math.max(0, task.remainingBatteryAmount - BATTERY_DECOMPRESS_BATCH_BATTERY);
             task.lastError = undefined;
           } else if (result === ERR_NOT_ENOUGH_RESOURCES) {
-            task.status = "loading";
+            taskLifecycle.transition(task, "loading");
             state.stage = "loading";
             task.lastError = `produce_${result}`;
           } else {
-            task.status = "failed";
+            taskLifecycle.transition(task, "failed");
             task.lastError = `produce_${result}`;
             task.completedAt = Game.time;
           }
@@ -890,15 +947,20 @@ function executeBatteryDecompressTask(
       replaceCarrierTasksForProducerRoom(FACTORY_CARRIER_TASK_PRODUCER, task.roomName, []);
     } else {
       const supplyDraft = generateBatteryDecompressSupplyDraft(room, factory, task);
-      task.status = "loading";
+      taskLifecycle.transition(task, "loading");
       state.stage = "loading";
-      if (!state.loadingSinceTick) {
+      if (state.loadingSinceTick === undefined) {
         state.loadingSinceTick = Game.time;
       }
       if (!supplyDraft) {
         task.lastError = "no_battery_source";
       }
-      replaceCarrierTasksForProducerRoom(FACTORY_CARRIER_TASK_PRODUCER, task.roomName, supplyDraft ? [supplyDraft] : []);
+      if (Game.time - state.loadingSinceTick >= 500) {
+        taskLifecycle.transition(task, "failed"); task.completedAt = Game.time;
+        task.lastError = supplyDraft ? "battery_delivery_timeout" : "no_battery_source";
+        state.stage = "idle"; state.activeTarget = undefined;
+      }
+      replaceCarrierTasksForProducerRoom(FACTORY_CARRIER_TASK_PRODUCER, task.roomName, task.status !== "failed" && supplyDraft ? [supplyDraft] : []);
     }
   }
 
@@ -924,6 +986,13 @@ function executeProductionCycle(
     state.stage = "blocked";
     state.sleepReason = "no_recipe";
     state.lastError = "no_recipe";
+    replaceCarrierTasksForProducerRoom(FACTORY_CARRIER_TASK_PRODUCER, roomName, []);
+    return;
+  }
+
+  if (product !== RESOURCE_ENERGY && recipe.components[RESOURCE_ENERGY] && isRoomInReserveMode(room.name)) {
+    state.stage = "blocked";
+    state.sleepReason = "room_energy_reserve";
     replaceCarrierTasksForProducerRoom(FACTORY_CARRIER_TASK_PRODUCER, roomName, []);
     return;
   }
@@ -959,20 +1028,23 @@ function executeProductionCycle(
       state.stage = "producing";
     } else {
       const factoryFree = factory.store.getFreeCapacity() ?? 0;
-      const hasOutputCapacity = factoryFree >= recipe.amount;
+      const consumed = Object.values(recipe.components).reduce((sum, amount) => sum + (amount ?? 0), 0);
+      const hasOutputCapacity = factoryFree + consumed >= recipe.amount;
       const unloadTarget = resolveFactoryUnloadTarget(room, product);
 
       if (hasOutputCapacity && unloadTarget) {
         state.stage = "producing";
         const result = factory.produce(product as CommodityConstant);
+        if (result === OK) {
+          state.lastProducedAt = Game.time;
+          state.lastProducedResource = product;
+          state.producedAmount = (state.producedAmount ?? 0) + recipe.amount;
+          state.lastError = undefined;
+        }
         if (result !== OK) {
           state.lastError = `produce_${result}`;
           if (result === ERR_NOT_ENOUGH_RESOURCES) {
             state.stage = "loading";
-            if (!state.loadingSinceTick) {
-              state.loadingSinceTick = Game.time;
-            }
-            drafts = generateFactorySupplyDrafts(room, factory, recipe, roomName);
           } else {
             state.stage = "blocked";
             state.sleepReason = `produce_error_${result}`;
@@ -993,10 +1065,19 @@ function executeProductionCycle(
     }
   } else {
     state.stage = "loading";
-    if (!state.loadingSinceTick) {
-      state.loadingSinceTick = Game.time;
+  }
+
+  if (state.stage === "loading") {
+    state.loadingSinceTick ??= Game.time;
+    if (Game.time - state.loadingSinceTick >= 500) {
+      state.stage = "blocked";
+      state.lastError = "factory_delivery_timeout";
+      state.sleepReason = state.lastError;
+      state.loadingRetry = { product, at: Game.time + config.sleepSettings.cooldownOnError };
+      state.loadingSinceTick = undefined;
+    } else {
+      drafts = generateFactorySupplyDrafts(room, factory, recipe, roomName);
     }
-    drafts = generateFactorySupplyDrafts(room, factory, recipe, roomName);
   }
 
   if (state.stage !== previousStage) {
@@ -1040,7 +1121,9 @@ function claimOrder(
   if (!runtime.claimedOrders) {
     runtime.claimedOrders = [];
   }
-  runtime.claimedOrders.push({ orderId, roomName, tick: currentTick, purpose: "buy", credits });
+  const date = new Date().toISOString().slice(0, 10);
+  runtime.claimedOrders = runtime.claimedOrders.filter(c => c.date === date || c.date === undefined && c.tick <= currentTick && currentTick - c.tick < 30_000);
+  runtime.claimedOrders.push({ orderId, roomName, tick: currentTick, purpose: "buy", credits, date });
 }
 
 function findSafeSellOrder(
@@ -1066,11 +1149,12 @@ function findSafeSellOrder(
   const orders = Game.market.getAllOrders({ type: ORDER_SELL, resourceType: resource });
   let best: SafeOrderSelection | null = null;
 
-  const spentThisTick = (runtime.claimedOrders ?? [])
-    .filter(c => c.tick === currentTick && c.purpose === "buy" && c.credits)
+  const today = new Date().toISOString().slice(0, 10);
+  const spentToday = (runtime.claimedOrders ?? [])
+    .filter(c => (c.date === today || c.date === undefined && c.tick <= currentTick && currentTick - c.tick < 30_000) && c.purpose === "buy" && c.credits)
     .reduce((sum, c) => sum + (c.credits ?? 0), 0);
 
-  const budgetRemaining = Math.max(0, marketCfg.dailyBudget - spentThisTick);
+  const budgetRemaining = Math.max(0, marketCfg.dailyBudget - spentToday);
 
   const creditAfterReserve = Math.max(0, availableCredits - marketCfg.creditReserve);
   const effectiveCreditLimit = Math.min(creditAfterReserve, budgetRemaining);
@@ -1170,7 +1254,7 @@ function attemptRegionalRawPurchase(
       res,
       amount,
       terminalEnergy,
-      config.terminalEnergyReserve,
+      Math.max(config.terminalEnergyReserve, resolveRoomEnergyPolicyForRoom(room.name).terminalEnergyReserve),
       terminalFreeCapacity,
       roomName,
       marketCfg,
@@ -1179,7 +1263,7 @@ function attemptRegionalRawPurchase(
       availableCredits,
     );
 
-    if (!selection) {
+    if (!selection || !selection.order.roomName) {
       if (!state.lastError) {
         state.lastError = "purchase_no_safe_order";
       }
@@ -1238,6 +1322,7 @@ function attemptRegionalRawPurchase(
         orderType: ORDER_SELL,
         resourceType: res,
         orderRoomName: selection.order.roomName,
+        price: selection.order.price, creditReserve: marketCfg.creditReserve,
       },
     );
     if (code !== OK) {
@@ -1255,21 +1340,37 @@ function attemptRegionalRawPurchase(
 // ---------------------------------------------------------------------------
 
 export function runFactoryControl(): void {
+  if (isDue("factory.terminalGc", 100)) {
+    const tasks = Memory.data?.factoryTasks;
+    for (const [id, task] of Object.entries(tasks ?? {})) {
+      if (["done", "cancelled", "failed"].includes(task.status) && Game.time - (task.completedAt ?? task.updatedAt) > 5000) delete tasks![id];
+    }
+  }
+  planHubFactory();
   const config = parseConfig();
-  if (!config.enabled) return;
+  if (!config.enabled) {
+    for (const roomName of Object.keys(Memory.runtime?.factoryControl?.rooms ?? {})) {
+      replaceCarrierTasksForProducerRoom(FACTORY_CARRIER_TASK_PRODUCER, roomName, []);
+    }
+    return;
+  }
 
   const runtime = ensureRuntimeState();
   runtime.updatedAt = Game.time;
 
   for (const room of Object.values(Game.rooms)) {
-    if (!isEligibleRoom(room)) continue;
+    runIsolatedRoutineRoomOperation("runFactoryControl", room.name, () => {
+    if (!isEligibleRoom(room)) return 0 as const;
 
     const roomName = room.name;
     const roomCfg = config.rooms[roomName];
-    if (roomCfg && !roomCfg.enabled) continue;
+    if (roomCfg && !roomCfg.enabled) {
+      replaceCarrierTasksForProducerRoom(FACTORY_CARRIER_TASK_PRODUCER, roomName, []);
+      return 0 as const;
+    }
 
     const factory = findFactoryInRoom(room);
-    if (!factory) continue;
+    if (!factory) return 0 as const;
 
     const state = getRoomState(runtime, roomName);
     const holderId = factory.id as string;
@@ -1278,26 +1379,54 @@ export function runFactoryControl(): void {
     const factoryTask = getActiveFactoryTaskForRoom(roomName);
     if (factoryTask) {
       executeBatteryDecompressTask(room, factory, state, factoryTask, config);
-      continue;
+      return 0 as const;
     }
 
-    const targetQueue = resolveTargetQueue(config, roomName);
+    // 已产出的成品先卸出；总库存达到目标不能让最后一批留在工厂。
+    // HUB 切换目标时同时清理不再需要的输入，避免残料堵满工厂。
+    const queued = resolveTargetQueue(config, roomName);
+    // 旧 blocked 状态可能已把原料搬进不受支持的工厂；跳过配方时释放无用输入。
+    const releaseGatedInputs = queued.some(target => !canProduceFactoryLevel(factory, getRequiredFactoryLevel(target.resource)));
+    const unloadInventory = (productionTarget?: ResourceConstant): boolean => {
+      const nextRecipe = productionTarget ? getCommodityRecipe(productionTarget) : null;
+      const cleanup = Object.keys(factory.store).find(name => {
+        const resource = name as ResourceConstant;
+        if ((factory.store.getUsedCapacity(resource) ?? 0) <= 0) return false;
+        if (roomCfg?.drainOnly) return true;
+        if (resource === previousActiveTarget && !nextRecipe?.components[resource]) return true;
+        return (roomCfg?.managedBy === HUB_FACTORY_OWNER || releaseGatedInputs) && !(nextRecipe?.components[resource]);
+      }) as ResourceConstant | undefined;
+      if (cleanup) {
+        const draft = generateFactoryUnloadDraft(room, factory, cleanup, roomName);
+        state.stage = draft ? "unloading" : "blocked";
+        state.sleepReason = draft ? undefined : "unload_target_full";
+        state.lastError = draft ? undefined : "unload_target_full";
+        state.sleepUntilTick = undefined;
+        replaceCarrierTasksForProducerRoom(FACTORY_CARRIER_TASK_PRODUCER, roomName, draft ? [draft] : []);
+        state.activeTarget = previousActiveTarget;
+        return true;
+      }
+      return false;
+    };
+
+    const targetQueue = roomCfg?.drainOnly ? [] : queued;
     const resourceFloors = resolveResourceFloors(config, roomName);
     const productionCaps = resolveProductionCaps(config, roomName);
 
     if (targetQueue.length === 0) {
+      if (unloadInventory()) return 0 as const;
       state.stage = "sleeping";
       state.sleepReason = "empty_target_queue";
       state.activeTarget = undefined;
       state.missing = undefined;
       state.lastTransitionAt = Game.time;
       replaceCarrierTasksForProducerRoom(FACTORY_CARRIER_TASK_PRODUCER, roomName, []);
-      continue;
+      return 0 as const;
     }
 
     // Check if currently sleeping
     if (state.sleepUntilTick && state.sleepUntilTick > Game.time) {
-      continue;
+      return 0 as const;
     }
 
     // Clear sleep if expired
@@ -1309,14 +1438,15 @@ export function runFactoryControl(): void {
     let highestLevelGated: { resource: ResourceConstant; requiredLevel: number } | null = null;
 
     // Evaluate each target in queue order
-    let planned = false;
+    let plan: DecompositionResult | undefined;
+    if (state.loadingRetry && state.loadingRetry.at <= Game.time) delete state.loadingRetry;
     for (const target of targetQueue) {
       const resource = target.resource;
       const targetAmount = target.targetAmount || 0;
       const cap = target.cap || 0;
 
       const requiredLevel = getRequiredFactoryLevel(resource);
-      if (requiredLevel > (factory.level ?? 0)) {
+      if (!canProduceFactoryLevel(factory, requiredLevel)) {
         if (!highestLevelGated || requiredLevel > highestLevelGated.requiredLevel) {
           highestLevelGated = { resource, requiredLevel };
         }
@@ -1337,7 +1467,19 @@ export function runFactoryControl(): void {
 
       // Decompose to find what we actually need to produce
       const effectiveTarget = targetAmount > 0 ? targetAmount - currentStock : (effectiveCap > 0 ? effectiveCap - currentStock : 1);
-      const decomposition = decomposeTarget(
+      const recipe = getCommodityRecipe(resource);
+      // 自动 HUB 只做当前批次，缺压缩矿时直接等待内部调拨，避免压缩/解压成环。
+      const decomposition: DecompositionResult = roomCfg?.managedBy === HUB_FACTORY_OWNER && recipe
+        ? {
+            productionTarget: resource,
+            requiredLevel,
+            missing: Object.fromEntries(Object.entries(recipe.components).flatMap(([name, amount]) => {
+              const component = name as ResourceConstant;
+              const missing = (amount ?? 0) - computeSurplus(room, component, resourceFloors[component] ?? 0, holderId);
+              return missing > 0 ? [[component, missing]] : [];
+            })),
+          }
+        : decomposeTarget(
         resource,
         Math.max(1, effectiveTarget),
         room,
@@ -1345,29 +1487,32 @@ export function runFactoryControl(): void {
         holderId,
       );
 
-      if (decomposition.requiredLevel > (factory.level ?? 0)) {
+      if (state.loadingRetry?.product === decomposition.productionTarget) continue;
+      if (!canProduceFactoryLevel(factory, decomposition.requiredLevel)) {
         if (!highestLevelGated || decomposition.requiredLevel > highestLevelGated.requiredLevel) {
           highestLevelGated = { resource, requiredLevel: decomposition.requiredLevel };
         }
         continue;
       }
 
-      // Set active target
-      if (decomposition.productionTarget === resource) {
-        state.activeTarget = resource;
-      } else {
-        state.activeTarget = decomposition.productionTarget;
+      if (Object.keys(decomposition.missing).length === 0) {
+        plan = decomposition;
+        break;
       }
+      plan ??= decomposition;
+    }
 
-      if (state.activeTarget !== previousActiveTarget) {
+    if (plan) {
+      state.activeTarget = plan.productionTarget;
+      if (state.activeTarget !== previousActiveTarget || state.stage !== "loading") {
         state.loadingSinceTick = undefined;
       }
 
-      state.missing = Object.keys(decomposition.missing).length > 0
-        ? decomposition.missing
+      state.missing = Object.keys(plan.missing).length > 0
+        ? plan.missing
         : undefined;
 
-      if (Object.keys(decomposition.missing).length > 0) {
+      if (state.missing) {
         state.stage = "blocked";
         state.sleepReason = "missing_base_inputs";
         state.sleepUntilTick = Game.time + config.sleepSettings.cooldownOnMissing;
@@ -1377,11 +1522,11 @@ export function runFactoryControl(): void {
       }
 
       state.lastTransitionAt = Game.time;
-      planned = true;
-      break;
     }
 
-    if (!planned) {
+    if (unloadInventory(plan?.productionTarget)) return 0 as const;
+
+    if (!plan) {
       state.activeTarget = undefined;
       state.missing = undefined;
       state.lastTransitionAt = Game.time;
@@ -1390,26 +1535,33 @@ export function runFactoryControl(): void {
         state.stage = "sleeping";
         state.sleepReason = `factory_level_${highestLevelGated.requiredLevel}_required`;
         state.sleepUntilTick = Game.time + config.sleepSettings.maxSleepTicks;
+      } else if (state.loadingRetry) {
+        state.stage = "blocked";
+        state.sleepReason = "factory_delivery_timeout";
+        state.sleepUntilTick = state.loadingRetry.at;
       } else {
         state.stage = "sleeping";
         state.sleepReason = "all_targets_skipped";
         state.sleepUntilTick = Game.time + config.sleepSettings.maxSleepTicks;
       }
       replaceCarrierTasksForProducerRoom(FACTORY_CARRIER_TASK_PRODUCER, roomName, []);
-      continue;
+      return 0 as const;
     }
 
     if (state.stage === "blocked" && state.missing) {
-      attemptRegionalRawPurchase(room, state, config, runtime, roomName);
+      if (roomCfg?.managedBy !== HUB_FACTORY_OWNER) attemptRegionalRawPurchase(room, state, config, runtime, roomName);
     }
 
     if (state.stage === "blocked") {
       replaceCarrierTasksForProducerRoom(FACTORY_CARRIER_TASK_PRODUCER, roomName, []);
-      continue;
+      return 0 as const;
     }
 
     executeProductionCycle(room, factory, state, config, roomName);
 
+  
+      return 0 as const;
+    });
   }
 }
 
@@ -1437,3 +1589,6 @@ export {
   type FactoryControlRuntime,
   type MarketConfig,
 };
+
+const TASK_STATUSES = ["pending","loading","producing","unloading","done","cancelled","failed"] as const;
+const taskLifecycle = createTaskLifecycle<FactoryTaskStatus, FactoryTask>("factory", { pending: TASK_STATUSES, loading: TASK_STATUSES, producing: TASK_STATUSES, unloading: TASK_STATUSES, done: ["done"], cancelled: ["cancelled"], failed: ["failed"] }, task => task.id);

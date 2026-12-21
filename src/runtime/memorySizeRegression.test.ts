@@ -1,3 +1,5 @@
+import { registerTaskMemoryOwners } from "@/runtime/registerTaskMemoryOwners";
+import { cadenceOffset } from "@/runtime/cadence";
 import { runMemoryCleanup } from "@/runtime/memoryCleanup";
 import { buildMemoryAuditSnapshot } from "@/runtime/memoryAudit";
 
@@ -23,8 +25,8 @@ function createOwnedRoom(name: string): Room {
 
 describe("memory size regression", () => {
   beforeEach(() => {
-    resetRuntimeServices();
-    Game.time = 17;
+    resetRuntimeServices(); registerTaskMemoryOwners();
+    Game.time = 17 + cadenceOffset("memory.cleanup", 17);
     Game.creeps = {};
     Game.spawns = {};
     Memory.creeps = {};

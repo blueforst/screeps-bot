@@ -2,19 +2,22 @@ import type { RoleFactory } from "@/types/system";
 import { pickupEnergyFromPreferredTarget } from "@/roles/energyTargets";
 import { moveToRemoteWorkTarget, moveToTarget } from "@/roles/shared";
 import { measureCreepIntent } from "@/runtime/cpuPhaseProfiler";
-import { assignWorkerTask, completeWorkerTaskIfDone, getWorkerTaskTarget, isWorkerTaskSafeForCreep, releaseWorkerTask } from "@/runtime/workerTaskPool";
+import { assignWorkerTask, completeWorkerTaskIfDone, deferUnreachableWorkerTask, getWorkerTaskTarget, isWorkerTaskSafeForCreep, releaseWorkerTask } from "@/runtime/workerTaskPool";
 import { releasePickupReservation } from "@/runtime/energyPickupReservation";
 
 export const workerRole: RoleFactory = () => ({
   source: (creep): boolean => {
+    const controller = creep.room.controller;
+    // 同帧从工作切到取能时，withdraw 的到账量要到下一帧才能读到。
+    if (controller?.my && creep.store.getUsedCapacity(RESOURCE_ENERGY) > 0 && creep.pos.getRangeTo(controller.pos) <= 3) {
+      releasePickupReservation(creep);
+      return true;
+    }
     const result = pickupEnergyFromPreferredTarget(creep, { swampCost: 8 });
-    const shouldSwitchToTarget = result.picked || creep.store.getFreeCapacity(RESOURCE_ENERGY) === 0;
+    const shouldSwitchToTarget = result.picked || creep.store.getFreeCapacity(RESOURCE_ENERGY) === 0
+      || !result.outOfRange && creep.store.getUsedCapacity(RESOURCE_ENERGY) > 0;
     if (shouldSwitchToTarget) {
       releasePickupReservation(creep);
-    }
-
-    if (!result.picked && !result.outOfRange) {
-      return shouldSwitchToTarget;
     }
 
     return shouldSwitchToTarget;
@@ -38,7 +41,11 @@ export const workerRole: RoleFactory = () => ({
 
     if (task.type === "build") {
       const buildCode = measureCreepIntent(() => creep.build(target as ConstructionSite));
-      moveToRemoteWorkTarget(creep, target);
+      const buildMoveCode = moveToRemoteWorkTarget(creep, target);
+      if (buildCode === ERR_NOT_IN_RANGE && buildMoveCode === ERR_NO_PATH) {
+        deferUnreachableWorkerTask(creep, task);
+        return false;
+      }
 
       if (buildCode === ERR_INVALID_TARGET || completeWorkerTaskIfDone(task)) {
         releaseWorkerTask(creep);

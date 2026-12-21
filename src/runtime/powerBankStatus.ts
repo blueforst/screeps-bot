@@ -47,6 +47,10 @@ function toTaskSnapshot(task: PowerBankHarvestTask): PowerBankStatusTaskSnapshot
     sourceRoom: task.sourceRoom,
     targetRoom: task.targetRoom,
     stageAge: Math.max(0, Game.time - (task.stageEnteredAt ?? task.discoveredTick)),
+    pathDistance: task.pathDistance ?? null,
+    combatTravelTicks: task.combatTravelTicks ?? null,
+    haulerOutboundTravelTicks: task.haulerOutboundTravelTicks ?? null,
+    haulerReturnTravelTicks: task.haulerReturnTravelTicks ?? null,
     expiresIn: task.bankExpiresAt === undefined ? null : task.bankExpiresAt - Game.time,
     lastProgressAge: Math.max(0, Game.time - (task.lastProgressAt ?? task.discoveredTick)),
     blocker: task.blocker ?? null,
@@ -93,6 +97,10 @@ function toTaskSnapshot(task: PowerBankHarvestTask): PowerBankStatusTaskSnapshot
     deliveredPower: task.deliveredPower ?? 0,
     lostPower: task.lostPower ?? 0,
     outcome: task.outcome ?? null,
+    sourceEvaluation: task.lastSourceEvaluation
+      ? { ...task.lastSourceEvaluation, reasons: [...task.lastSourceEvaluation.reasons],
+        age: Math.max(0, Game.time - task.lastSourceEvaluation.at) }
+      : null,
   };
 }
 

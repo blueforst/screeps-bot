@@ -1,5 +1,8 @@
 import { remoteWorkerRole } from "@/roles/remoteWorker";
 import { clearMovementState, moveToTarget, moveToTargetRoom } from "@/roles/shared";
+import { moveOffExit } from "@/movement/traffic";
+
+jest.mock("@/movement/traffic", () => ({ moveOffExit: jest.fn(() => OK) }));
 
 jest.mock("@/roles/shared", () => ({
   clearMovementState: jest.fn(),
@@ -144,6 +147,22 @@ function makeCreep(opts: {
 
 describe("remoteWorkerRole - source phase", () => {
 
+  it.each([[0, 25], [49, 25], [25, 0], [25, 49]])("无资源或工作时从出口 (%i,%i) 退入房内", (x, y) => {
+    const room = makeRoom(TARGET_ROOM);
+    for (const energy of [0, 100]) {
+      const creep = makeCreep({ room, energy, pos: makePos(x, y, TARGET_ROOM) });
+      const role = remoteWorkerRole(TARGET_ROOM);
+      if (energy === 0) role.source!(creep);
+      else role.target(creep);
+      expect(moveOffExit).toHaveBeenLastCalledWith(creep);
+      expect(moveToTargetRoom).not.toHaveBeenCalled();
+    }
+    expect(moveOffExit).toHaveBeenCalledTimes(2);
+    (moveOffExit as jest.Mock).mockClear();
+    remoteWorkerRole(TARGET_ROOM).target(makeCreep({ room, energy: 100 }));
+    expect(moveOffExit).not.toHaveBeenCalled();
+  });
+
   it("clears stale movement state when no remote energy is available", () => {
     const remoteRoom = makeRoom(TARGET_ROOM);
     Game.rooms[TARGET_ROOM] = remoteRoom;
@@ -206,4 +225,56 @@ describe("remoteWorkerRole - repairs damaged source container", () => {
     expect(creep.repair).not.toHaveBeenCalledWith(otherContainer);
     expect(creep.memory._remoteWorkerRepairTargetId).toBe(selectedContainer.id);
   });
+});
+
+
+it("worker 抢修计划内道路、建造己方工地，再修己方容器，并忽略计划外道路", () => {
+  const pos = makePos(25, 25, TARGET_ROOM);
+  const road = { id: "road", structureType: STRUCTURE_ROAD, pos: makePos(12, 12, TARGET_ROOM), hits: 500, hitsMax: 5000 };
+  const foreignRoad = { id: "foreign-road", structureType: STRUCTURE_ROAD, pos: makePos(33, 9, TARGET_ROOM), hits: 100, hitsMax: 5000 };
+  const container = { id: "container", structureType: STRUCTURE_CONTAINER, pos, hits: 200000, hitsMax: 250000 };
+  const site = { structureType: STRUCTURE_ROAD, pos, my: true };
+  const foreignSite = { ...site, my: false };
+  const sites = [foreignSite, site];
+  Memory.data!.remoteMining![TARGET_ROOM].roadPlan = {
+    positions: [{ x: 12, y: 12, roomName: TARGET_ROOM }],
+    generatedAt: 50,
+  };
+  Memory.data!.remoteMining![TARGET_ROOM].containerPositions = {
+    "src-1": { x: 25, y: 25, roomName: TARGET_ROOM },
+  };
+  const room = makeRoom(TARGET_ROOM, { structures: [container, foreignRoad, road], constructionSites: sites });
+  const creep = makeCreep({ room, energy: 600, pos });
+  creep.memory._remoteWorkerRepairTargetId = foreignRoad.id as Id<Structure>;
+  const role = remoteWorkerRole(TARGET_ROOM);
+
+  role.target(creep);
+  expect(moveToTarget).toHaveBeenCalledWith(creep, road, 3);
+  expect(creep.memory._remoteWorkerRepairTargetId).toBe(road.id);
+  Object.assign(creep, { pos: road.pos });
+  Game.time++;
+  role.target(creep);
+  expect(creep.repair).toHaveBeenCalledWith(road);
+
+  road.hits = road.hitsMax;
+  Object.assign(creep, { pos });
+  Game.time++;
+  role.target(creep);
+  expect(creep.build).toHaveBeenCalledWith(site);
+
+  sites.pop();
+  Game.time++;
+  role.target(creep);
+  expect(creep.repair).toHaveBeenLastCalledWith(container);
+  expect(creep.repair).not.toHaveBeenCalledWith(foreignRoad);
+  expect(creep.build).toHaveBeenCalledTimes(1);
+});
+
+it("目标房没有建修任务时留在房内，避免空闲跨边界往返", () => {
+  const room = makeRoom(TARGET_ROOM); Game.rooms[TARGET_ROOM] = room;
+  const creep = makeCreep({ room, energy: 100 });
+  Game.getObjectById = jest.fn(() => null) as Game["getObjectById"];
+  expect(remoteWorkerRole(TARGET_ROOM).target(creep)).toBe(false);
+  expect(moveToTargetRoom).not.toHaveBeenCalled();
+  expect(clearMovementState).toHaveBeenCalledWith(creep);
 });

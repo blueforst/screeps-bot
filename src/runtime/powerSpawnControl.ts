@@ -1,3 +1,4 @@
+import { runIsolatedRoutineRoomOperation } from "@/runtime/runtimeIsolation";
 import {
   listCarrierTasksByRoom,
   pruneCarrierTasksForProducer,
@@ -10,6 +11,8 @@ import {
 import { createCarrierTaskStep } from "@/runtime/carrierTaskHelpers";
 import { getTerminalAmountOutsideMarketSaleExposure } from "@/runtime/marketSaleExposure";
 import { isRoomInReserveMode } from "@/runtime/roomReserve";
+import { resolveRoomEnergyPolicyForRoom } from "@/runtime/roomEnergyPolicy";
+import { runPowerDistribution } from "@/runtime/powerDistribution";
 
 export const POWER_SPAWN_CARRIER_TASK_PRODUCER = "powerSpawnControl";
 export const POWER_SPAWN_SUPPLY_PRIORITY = 150;
@@ -20,7 +23,8 @@ type SupplySource = StructureStorage | StructureTerminal;
 
 function getOwnedPowerSpawn(room: Room): StructurePowerSpawn | null {
   return room.find(FIND_MY_STRUCTURES).find(
-    (structure): structure is StructurePowerSpawn => structure.structureType === STRUCTURE_POWER_SPAWN,
+    (structure): structure is StructurePowerSpawn => structure.structureType === STRUCTURE_POWER_SPAWN
+      && (typeof structure.isActive !== "function" || structure.isActive()),
   ) || null;
 }
 
@@ -44,7 +48,10 @@ function findSupplySource(
     if (!source) {
       continue;
     }
-    const amount = getSourceAmount(source, resource, room.name);
+    const policy = resolveRoomEnergyPolicyForRoom(room.name);
+    const reserve = resource === RESOURCE_ENERGY
+      ? (source.structureType === STRUCTURE_STORAGE ? policy.energyFloor : policy.terminalEnergyReserve) : 0;
+    const amount = Math.max(0, getSourceAmount(source, resource, room.name) - reserve);
     if (amount <= 0) {
       continue;
     }
@@ -72,7 +79,7 @@ function shouldPublishResourceStep(
   if (capacity <= 0) {
     return false;
   }
-  const used = powerSpawn.store.getUsedCapacity(resource);
+  const used = (powerSpawn.store.getUsedCapacity(resource) ?? 0);
   const hadStep = !!existingTask?.steps.some((step) => step.resource === resource);
   if (hadStep) {
     return used < Math.ceil(capacity * POWER_SPAWN_HIGH_WATER_RATIO);
@@ -87,7 +94,7 @@ function createSupplyStep(
   preference: "storage" | "terminal",
 ): CarrierTaskStep | null {
   const capacity = powerSpawn.store.getCapacity(resource) || 0;
-  const missing = capacity - powerSpawn.store.getUsedCapacity(resource);
+  const missing = capacity - (powerSpawn.store.getUsedCapacity(resource) ?? 0);
   if (missing <= 0) {
     return null;
   }
@@ -159,17 +166,22 @@ export function isPowerSpawnProcessingEnabledForRoom(roomName: string): boolean 
 
 export function runPowerSpawnControl(): void {
   const validRoomNames = new Set<string>();
+  const processors = new Map<string, StructurePowerSpawn>();
   const rooms = Object.values(Game.rooms).sort((left, right) => left.name.localeCompare(right.name));
+  const healthyRooms: Room[] = [], unavailableRooms: string[] = [];
   for (const room of rooms) {
-    if (!isPowerSpawnProcessingEnabledForRoom(room.name)) {
-      continue;
-    }
-    const powerSpawn = getOwnedPowerSpawn(room);
-    if (!powerSpawn) {
-      continue;
-    }
-    validRoomNames.add(room.name);
-    runRoomPowerSpawnControl(room, powerSpawn);
+    const completed = runIsolatedRoutineRoomOperation("powerSpawnControl", room.name, () => {
+      if (!isPowerSpawnProcessingEnabledForRoom(room.name)) return true;
+      const powerSpawn = getOwnedPowerSpawn(room);
+      if (!powerSpawn) return true;
+      validRoomNames.add(room.name);
+      processors.set(room.name, powerSpawn);
+      runRoomPowerSpawnControl(room, powerSpawn);
+      return true;
+    });
+    if (!completed) { validRoomNames.add(room.name); processors.delete(room.name); unavailableRooms.push(room.name); }
+    else healthyRooms.push(room);
   }
   pruneCarrierTasksForProducer(POWER_SPAWN_CARRIER_TASK_PRODUCER, validRoomNames);
+  runPowerDistribution(healthyRooms, processors, { unavailableRooms });
 }

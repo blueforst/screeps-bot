@@ -1,3 +1,4 @@
+import type { RuntimeEventState } from "@/runtime/runtimeEvents";
 import type {
   HubCommittedProtectionSnapshot,
   HubProtectionAttempt,
@@ -10,10 +11,64 @@ import type {
   SynthesisRoomCapability,
 } from "@/runtime/hubPlanner";
 import type { MarketTerminalEnergyReadinessObservation } from "@/runtime/resourceControl";
+import type { DefenseFaultSummary } from "@/runtime/runtimeIsolation";
+import type { ProcessSchedulerMemory } from "@/runtime/processScheduler";
+import type { CpuTickCheckpoint, CpuTickHealthSummary } from "@/runtime/cpuTickHealth";
+import type { PowerDistributionRuntime } from "@/runtime/powerDistribution";
 
 declare global {
   interface ScreepsMemoryRuntime {
+    events?: RuntimeEventState;
+    /** 防御故障单写摘要：最多八条，TTL 1000 tick，独立于 profiler。 */
+    defenseFaults?: DefenseFaultSummary;
+    processScheduler?: ProcessSchedulerMemory;
+    cpuTickHealth?: { checkpoint: CpuTickCheckpoint; summary: CpuTickHealthSummary };
+    /** powerDistribution 单写，最多 32 房诊断与 8 个局部故障房。 */
+    powerDistribution?: PowerDistributionRuntime;
+    colonizationSupport?: Record<string, {
+      miningHandoffs?: Record<string, { creepName: string; readySince: number }>;
+      routeRooms?: string[];
+      sourceRoom: string;
+      runId: string;
+      status: "waiting_claim" | "supporting" | "complete" | "paused";
+      updatedAt: number;
+      completedAt?: number;
+    }>;
+    /** 独立于短期战争记录，终态回收后仍保留接管凭证。 */
+    warGarrisons?: Record<string, {
+      sourceRoom: string;
+      viaRoom?: string;
+      enemyUsername: string;
+      warSourceRoom: string;
+      warCreatedAt: number;
+      reinforceFromHome?: boolean;
+      reliefCreatedAt?: number;
+      lastSeenAt?: number;
+      clearSince?: number;
+      activatedAt?: number;
+      blocker?: string;
+    }>;
+    warRebuildWatch?: Record<string, {
+      clearedRooms: string[];
+      armedAt?: number;
+      sharedSquadOwner?: string;
+      targets: Record<string, {
+        nextObservationAt?: number;
+        pendingObservationAt?: number;
+        lastSeenAt?: number;
+        lastTriggeredAt?: number;
+        lastTriggeredEvidenceIds?: string[];
+        triggerCount?: number;
+        blocker?: string;
+      }>;
+    }>;
     lastDeployTag?: string;
+    /** 部署身份（阶段 B）：bundle 首个 tick 写入，仅 build 改变时更新。 */
+    lastDeployCommit?: string;
+    lastDeployTree?: string;
+    lastDeployBundleHash?: string;
+    lastDeployBranch?: string;
+    lastDeployAt?: number;
     energyPickup?: {
       terminalBootstrapRecovery?: Record<
         string,
@@ -78,6 +133,7 @@ declare global {
           threatScore: number;
         }>;
         towerFocusFrontId?: string;
+        towerBurstTarget?: { tick: number; id: string };
         defenderAssignments?: Record<string, string>;
         defenderRoles?: Record<string, "primary" | "secondary">;
       }
@@ -202,13 +258,13 @@ declare global {
             pendingOutgoing: number;
             blockedIncoming: Partial<
               Record<
-                "receiver_capacity" | "source_depleted" | "insufficient_terminal_resource_or_fee",
+                "receiver_capacity" | "source_depleted" | "source_protected" | "insufficient_terminal_resource_or_fee",
                 number
               >
             >;
             blockedOutgoing: Partial<
               Record<
-                "receiver_capacity" | "source_depleted" | "insufficient_terminal_resource_or_fee",
+                "receiver_capacity" | "source_depleted" | "source_protected" | "insufficient_terminal_resource_or_fee",
                 number
               >
             >;
@@ -224,7 +280,7 @@ declare global {
         automaticPending: number;
         blockedByReason: Partial<
           Record<
-            "receiver_capacity" | "source_depleted" | "insufficient_terminal_resource_or_fee",
+            "receiver_capacity" | "source_depleted" | "source_protected" | "insufficient_terminal_resource_or_fee",
             number
           >
         >;
@@ -446,6 +502,15 @@ declare global {
     };
     factoryControl?: {
       updatedAt?: number;
+      hubPlan?: {
+        hubRoomName: string;
+        updatedAt: number;
+        signature: string;
+        status: "disabled" | "manual" | "unavailable" | "idle" | "acquiring" | "ready";
+        targets: Array<{ resource: ResourceConstant; targetAmount: number; cap: number }>;
+        missing: Partial<Record<ResourceConstant, number>>;
+        lastActions: string[];
+      };
       rooms: Record<
         string,
         {
@@ -457,6 +522,10 @@ declare global {
           lastError?: string;
           lastTransitionAt: number;
           loadingSinceTick?: number;
+          loadingRetry?: { product: ResourceConstant; at: number };
+          lastProducedAt?: number;
+          lastProducedResource?: ResourceConstant;
+          producedAmount?: number;
         }
       >;
       claimedOrders?: Array<{
@@ -464,6 +533,8 @@ declare global {
         roomName: string;
         tick: number;
         purpose: "sell" | "buy";
+        credits?: number;
+        date?: string;
       }>;
     };
     synthesisControl?: {
@@ -589,14 +660,32 @@ declare global {
       updatedAt: number;
       lastObservedRooms: string[];
       coveredRooms: string[];
+      /** 普通高速房搜索的每房下次扫描时刻，默认间隔 500 tick。 */
+      patrolNextScanAt?: Record<string, number>;
+      /** 已发现 Bank 的有界复看请求：房间 -> 首次请求 tick。 */
+      requestedRooms?: Record<string, number>;
+      combatRequestedRooms?: Record<string, number>;
+      depositRequestedRooms?: Record<string, number>;
+      remoteRequestedRooms?: Record<string, number>;
+      priorityKindCursor?: number;
+      singleObserverKindCursor?: number;
     };
     remoteMining?: {
       lastScanAt?: number;
     };
     /** Power bank scout transit danger rooms: roomName -> expiresAt tick. */
     transitDangerRooms?: Record<string, number>;
+    /** INVADER 回收的实际危险房；失去视野保留，fresh 清场证据提前解除。 */
+    invaderSalvageDangerRooms?: Record<string, number>;
     /** Power bank scout hostile-owned or hostile-reserved transit rooms. */
     powerBankPermanentDangerRooms?: Record<string, true>;
+    /** 原生视野确认的敌方所有权；失去视野保留，再次确认无主/己方后删除。 */
+    powerBankOwnedRoomIntel?: Record<string, { owner: string; lastSeenAt: number }>;
+    /**
+     * 高速房 -> 最近来源房索引的紧凑备份：sig 为来源集合/RCL/长期避让的哈希；
+     * rooms 值为 `builtAt|room:ticks:rcl,...`，只存已完成条目。
+     */
+    powerBankSourceIndex?: { sig: string; rooms: Record<string, string> };
   }
 }
 

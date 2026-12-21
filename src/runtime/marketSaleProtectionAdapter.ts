@@ -1,3 +1,5 @@
+import { getTickContextService } from "@/runtime/runtimeServices";
+import { isHubOnlyReserveCompound } from "@/config/hub";
 import {
   listCarrierDispatchEntriesByRoom,
   type CarrierTask,
@@ -27,8 +29,8 @@ import type { MarketSaleAutomationConfig } from "@/runtime/marketSaleConfig";
 import { getProductReagents } from "@/runtime/reactionMap";
 import {
   resolveRoomConfig,
-} from "@/runtime/resourceControl";
-import { POWER_BANK_BOOST_REQUIREMENTS } from "@/runtime/powerBankConstants";
+} from "@/runtime/resourceControlRoomConfig";
+import { POWER_BANK_BOOST_REQUIREMENTS, isPowerBankSearchRoom } from "@/runtime/powerBankConstants";
 import {
   readFreshCommittedHubProtectionSnapshot,
 } from "@/runtime/hubProtectionSnapshot";
@@ -72,6 +74,14 @@ const WAR_T3_BOOSTS: readonly ResourceConstant[] = [
   RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE,
   RESOURCE_CATALYZED_GHODIUM_ALKALIDE,
   RESOURCE_CATALYZED_UTRIUM_ACID,
+  RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE,
+];
+
+const WAR_SIEGE_BOOSTS: readonly ResourceConstant[] = [
+  RESOURCE_CATALYZED_ZYNTHIUM_ALKALIDE,
+  RESOURCE_CATALYZED_GHODIUM_ALKALIDE,
+  RESOURCE_CATALYZED_KEANIUM_ALKALIDE,
+  RESOURCE_CATALYZED_ZYNTHIUM_ACID,
   RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE,
 ];
 
@@ -558,7 +568,7 @@ function collectCarrierCommitments(
     }
   }
 
-  for (const creep of Object.values(Game.creeps)) {
+  for (const creep of getTickContextService().getAllCreeps()) {
     const state = getCreepAssignmentState(creep.name);
     const resource = state?.synthesisCarrierPendingResource;
     if (!resource) continue;
@@ -630,11 +640,12 @@ function appendFactoryComponents(
   resource: ResourceConstant,
   amount: number,
   path: readonly string[] = [],
+  singleBatch = false,
 ): boolean {
   const recipe = getCommodityRecipe(resource);
   if (!recipe) return false;
   if (path.includes(resource) || path.length > 20) return false;
-  const batches = Math.ceil(amount / recipe.amount);
+  const batches = singleBatch ? 1 : Math.ceil(amount / recipe.amount);
   let complete = true;
   for (const [componentName, perBatch] of Object.entries(recipe.components)) {
     const component = componentName as ResourceConstant;
@@ -648,7 +659,7 @@ function appendFactoryComponents(
       status: "active",
       bucket: "consumptiveDemand",
     });
-    if (getCommodityRecipe(component)) {
+    if (!singleBatch && getCommodityRecipe(component)) {
       complete =
         appendFactoryComponents(
           facts,
@@ -712,6 +723,7 @@ function collectFactory(candidates: readonly MarketProtectionCandidate[]): {
         if (!factory) continue;
 
         const queue = resolveTargetQueue(config, roomName);
+        const singleBatch = config.rooms[roomName]?.managedBy === "hubFactoryPlanner";
         for (const target of queue) {
           const recipe = getCommodityRecipe(target.resource);
           const targetAmount =
@@ -750,6 +762,8 @@ function collectFactory(candidates: readonly MarketProtectionCandidate[]): {
                 target.resource,
                 target.resource,
                 targetGap,
+                [],
+                singleBatch,
               ) && componentsComplete;
           }
         }
@@ -778,6 +792,8 @@ function collectFactory(candidates: readonly MarketProtectionCandidate[]): {
                 activeTarget,
                 activeTarget,
                 activeRecipe.amount,
+                [],
+                singleBatch,
               ) && componentsComplete;
           }
         }
@@ -1173,7 +1189,7 @@ function collectHub(
     facts.push({
       roomName: cfg.hubRoomName,
       resource,
-      amount: reserve,
+      amount: isHubOnlyReserveCompound(resource) ? snapshot.marker.hubOnlyReservePerCompound! : reserve,
       stableKey: `hub:target:${cfg.hubRoomName}:${resource}`,
       status: "active",
       bucket: "absoluteTarget",
@@ -1391,6 +1407,17 @@ function appendPowerBankHarvestDemand(
       continue;
     }
     if (TERMINAL_POWER_BANK_STATUSES.has(task.status)) continue;
+    // Observer 的 discovered 目录尚未准入，也没有来源房间或原矿承诺。
+    // PB 准入先验证成品 Boost 的本地/在途/供给房库存，随后原子写入
+    // sourceRoom+tier 并进入 preparing_boosts；下次市场规划即保护该任务。
+    // 已分配的 Boost lab 仍由 collectBoost 独立保护。只放行规范的空来源
+    // 发现记录，半填状态和损坏任务继续阻止出售。
+    if (
+      task.status === "discovered" &&
+      typeof task.id === "string" && task.id.length > 0 &&
+      typeof task.targetRoom === "string" && isPowerBankSearchRoom(task.targetRoom) &&
+      task.sourceRoom === "" && task.tier === undefined
+    ) continue;
     if (
       typeof task.id !== "string" ||
       task.id.length === 0 ||
@@ -1398,9 +1425,7 @@ function appendPowerBankHarvestDemand(
       !Number.isSafeInteger(task.tier) ||
       (task.tier as number) <= 0
     ) {
-      // A discovered task is resolved by powerBankHarvest after market-sale
-      // in the main loop. Until its source/tier is known, block rather than
-      // expose a one-tick unprotected production window.
+      // 已准入任务必须具有完整来源和 tier，不能用发现目录规则绕过保护。
       complete = false;
       continue;
     }
@@ -1534,7 +1559,7 @@ function collectWar(): SourceCollection {
       continue;
     }
     if (task.status === "done" || task.status === "failed") continue;
-    if (task.squad !== "t3Duo" && task.boostTier !== "t3") continue;
+    if (task.squad !== "siege" && task.squad !== "t3Duo" && task.boostTier !== "t3") continue;
     const activeGeneration = asRecord(task.activeGeneration);
     const boostTaskId =
       typeof activeGeneration?.boostTaskId === "string" &&
@@ -1547,7 +1572,7 @@ function collectWar(): SourceCollection {
       complete = false;
       continue;
     }
-    for (const resource of WAR_T3_BOOSTS) {
+    for (const resource of task.squad === "siege" ? WAR_SIEGE_BOOSTS : WAR_T3_BOOSTS) {
       complete =
         appendBoostWarReactionDemand(
           facts,
@@ -1820,13 +1845,61 @@ function toSources(
   };
 }
 
+// ── 同 tick 结果 memo（提交 D）─────────────────────────────────────────────
+// planning tick 的外层收集与 V3 full-read 的 fresh 收集使用完全相同的输入
+// （同 tick 的 config / managedOrders / canonical options 均为同一引用），
+// 而 toSources 的全部来源都是 Game/Memory 的纯读取——同 tick 内输出确定
+// 性相同。第二次调用直接复用只读 ledger，消除整段重复扫描。
+// 失效：Game.time 变化、任一输入引用变化；global reset 后自然重建。
+// 单槽缓存：重复读总是紧邻发生，无需多槽。
+interface ProtectionLedgerTickMemo {
+  tick: number;
+  config: MarketSaleAutomationConfig;
+  managedOrders: LiveManagedOrderCollection | undefined;
+  options: CollectLiveMarketSaleProtectionOptions;
+  ledger: MarketSaleProtectionLedger;
+}
+
+let protectionLedgerTickMemo: ProtectionLedgerTickMemo | undefined;
+
+export function clearProtectionLedgerTickMemoForTest(): void {
+  protectionLedgerTickMemo = undefined;
+  protectionLedgerMemoHits = 0;
+}
+
+export function getProtectionLedgerMemoHitsForTest(): number {
+  return protectionLedgerMemoHits;
+}
+
+let protectionLedgerMemoHits = 0;
+
+function recordProtectionLedgerMemoHit(): void {
+  protectionLedgerMemoHits += 1;
+  const globalWithCounter = global as typeof global & {
+    __marketPerformanceCounters?: Record<string, number>;
+  };
+  const counters = (globalWithCounter.__marketPerformanceCounters ??= {});
+  counters.duplicateProtectionReadsAvoided = (counters.duplicateProtectionReadsAvoided || 0) + 1;
+}
+
 export function collectLiveMarketSaleProtectionLedger(
   config: MarketSaleAutomationConfig,
   managedOrders?: LiveManagedOrderCollection,
   options: CollectLiveMarketSaleProtectionOptions = {},
 ): MarketSaleProtectionLedger {
+  const memo = protectionLedgerTickMemo;
+  if (
+    memo &&
+    memo.tick === Game.time &&
+    memo.config === config &&
+    memo.managedOrders === managedOrders &&
+    memo.options === options
+  ) {
+    recordProtectionLedgerMemoHit();
+    return memo.ledger;
+  }
   const candidates = resolveCandidates(config, options);
-  return buildMarketSaleProtectionLedger({
+  const ledger = buildMarketSaleProtectionLedger({
     currentTick: Game.time,
     revision: Game.time,
     observedAt: Game.time,
@@ -1834,4 +1907,12 @@ export function collectLiveMarketSaleProtectionLedger(
     candidates,
     sources: toSources(config, candidates, managedOrders, options),
   });
+  protectionLedgerTickMemo = {
+    tick: Game.time,
+    config,
+    managedOrders,
+    options,
+    ledger,
+  };
+  return ledger;
 }

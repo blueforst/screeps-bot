@@ -1,5 +1,7 @@
+import { retireCreep } from "@/runtime/retirement";
 import type { RoleFactory } from "@/types/system";
 import { isExitTile } from "@/movement/common";
+import { moveOffExit } from "@/movement/traffic";
 import { getCurrentScoutRoute, moveToTargetRoom } from "@/roles/shared";
 
 function shouldKeepScoutAliveForRemoteObservation(targetRoom: string): boolean {
@@ -40,17 +42,25 @@ export const scoutRole: RoleFactory = (targetRoom?: string, encodedRouteRooms?: 
       return false;
     }
 
-    recordVisitedRoom(creep);
+    const remote = Memory.data?.remoteMining?.[targetRoom];
+    if (remote?.status === "abandoned" &&
+        creep.memory.configName === `${remote.sourceRoom}:remoteMine:${targetRoom}:scout`) {
+      retireCreep(creep, { owner: "scout", mode: "suicide" });
+      return false;
+    }
 
-    if (creep.room.name === targetRoom && !isExitTile(creep.pos)) {
-      if (!shouldKeepScoutAliveForRemoteObservation(targetRoom)) {
-        creep.suicide();
+    recordVisitedRoom(creep);
+    if (creep.room.name === targetRoom) {
+      // 跨房移动在目标房直接返回 OK。必须主动走进房间，否则下帧会被出口送回去。
+      if (isExitTile(creep.pos)) moveOffExit(creep);
+      else if (!shouldKeepScoutAliveForRemoteObservation(targetRoom)) {
+        retireCreep(creep, { owner: "scout", mode: "suicide" });
       }
       return false;
     }
 
     const activeRoute = getCurrentScoutRoute(targetRoom, encodedRouteRooms);
-    moveToTargetRoom(creep, targetRoom, activeRoute, { plainCost: 2, swampCost: 10, reusePath: 5, travelRange: 3 });
+    moveToTargetRoom(creep, targetRoom, activeRoute, { plainCost: 2, swampCost: 10, reusePath: 5, profile: "travel" });
 
     return false;
   },

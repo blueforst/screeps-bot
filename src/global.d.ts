@@ -1,8 +1,9 @@
 import type { CreepApi, RoleName } from "@/types/system";
+import type { DepositHarvesterMemory } from "@/runtime/depositHarvest";
 import type { HubProgressSnapshot } from "@/runtime/hubProgress";
 import type { CpuMonitorHeapSnapshot } from "@/runtime/cpuMonitor";
 import type { AddFactoryTaskResult, CancelFactoryTaskResult, FactoryTask } from "@/runtime/factoryControl";
-import type { StartWarOptions, StartWarPatrolOptions, StartWarPatrolResult, StartWarResult, StopWarOptions, StopWarResult, WarStatusSnapshot } from "@/runtime/warControl";
+import type { WarSquad, StartWarOptions, StartWarPatrolOptions, StartWarPatrolResult, StartWarResult, StopWarOptions, StopWarResult, WarStatusSnapshot } from "@/runtime/warControl";
 import type { RemoteDefenseStatusSnapshot } from "@/runtime/console/remoteDefenseCommands";
 import type { MarketDirectContinuousPermitRequest } from "@/runtime/marketDirectContinuousAutomation";
 import type { OperatorDirectPendingEvidence } from "@/runtime/marketSaleDirectPending";
@@ -48,8 +49,35 @@ declare global {
   const __BUILD_GIT_HASH__: string;
   const __BUILD_TIME__: string;
   const __BUILD_TAG__: string;
+  const __BUILD_COMMIT__: string;
+  const __BUILD_TREE__: string;
+  const __BUILD_BRANCH__: string;
+  const __BUILD_DIRTY__: string;
+  const __BUILD_DEPLOY_BRANCH__: string;
 
   var creepApi: CreepApi;
+  var armTreasuryT2FirstLive: typeof import("@/runtime/treasuryT2FirstLiveControl").armTreasuryT2FirstLive;
+  var heartbeatTreasuryT2FirstLive: typeof import("@/runtime/treasuryT2FirstLiveControl").heartbeatTreasuryT2FirstLive;
+  var closeTreasuryT2FirstLive: typeof import("@/runtime/treasuryT2FirstLiveControl").closeTreasuryT2FirstLive;
+  var treasuryT2FirstLiveStatus: typeof import("@/runtime/treasuryT2FirstLiveControl").treasuryT2FirstLiveStatus;
+  var armTreasuryT3FirstLive: typeof import("@/runtime/treasuryT3FirstLiveControl").armTreasuryT3FirstLive;
+  var prepareTreasuryT3FirstLive: typeof import("@/runtime/treasuryT3FirstLiveControl").prepareTreasuryT3FirstLive;
+  var heartbeatTreasuryT3FirstLive: typeof import("@/runtime/treasuryT3FirstLiveControl").heartbeatTreasuryT3FirstLive;
+  var closeTreasuryT3FirstLive: typeof import("@/runtime/treasuryT3FirstLiveControl").closeTreasuryT3FirstLive;
+  var treasuryT3FirstLiveStatus: typeof import("@/runtime/treasuryT3FirstLiveControl").treasuryT3FirstLiveStatus;
+  var enableTreasuryContinuousOH: typeof import("@/runtime/treasuryContinuousOHControl").enableTreasuryContinuousOH;
+  var enableTreasuryContinuousOHFromDemand: typeof import("@/runtime/treasuryContinuousOHControl").enableTreasuryContinuousOHFromDemand;
+  var stopTreasuryContinuousOH: typeof import("@/runtime/treasuryContinuousOHControl").stopTreasuryContinuousOH;
+  var treasuryContinuousOHStatus: typeof import("@/runtime/treasuryContinuousOHControl").treasuryContinuousOHStatus;
+  var acceptTreasuryContinuousOHPilot: typeof import("@/runtime/treasuryContinuousOHControl").acceptTreasuryContinuousOHPilot;
+  var armTreasuryT1FirstLive:
+    typeof import("@/runtime/treasuryT1FirstLiveControl").armTreasuryT1FirstLive;
+  var heartbeatTreasuryT1FirstLive:
+    typeof import("@/runtime/treasuryT1FirstLiveControl").heartbeatTreasuryT1FirstLive;
+  var closeTreasuryT1FirstLive:
+    typeof import("@/runtime/treasuryT1FirstLiveControl").closeTreasuryT1FirstLive;
+  var treasuryT1FirstLiveStatus:
+    typeof import("@/runtime/treasuryT1FirstLiveControl").treasuryT1FirstLiveStatus;
   var __screepsMounted: boolean | undefined;
   var RP: (
     room: string | Room,
@@ -165,6 +193,18 @@ declare global {
   var marketBaseResourceStatus:
     | (() => unknown)
     | undefined;
+  var startMarketBaseResourceEgressTrialR2:
+    | typeof import("@/runtime/marketSaleAutomation").startMarketBaseResourceEgressTrialR2
+    | undefined;
+  var stopMarketBaseResourceEgressTrialR2:
+    | typeof import("@/runtime/marketSaleAutomation").stopMarketBaseResourceEgressTrialR2
+    | undefined;
+  var heartbeatMarketBaseResourceEgressTrialR2:
+    | typeof import("@/runtime/marketSaleAutomation").heartbeatMarketBaseResourceEgressTrialR2
+    | undefined;
+  var marketBaseResourceEgressTrialR2Status:
+    | typeof import("@/runtime/marketSaleAutomation").marketBaseResourceEgressTrialR2Status
+    | undefined;
   var spawnMaxCarrier:
     typeof import("@/runtime/console/operationsCommands").spawnMaxCarrierCommand;
   var spawnMaxCarrierRaw:
@@ -192,7 +232,8 @@ declare global {
     | string;
   var stopWar: (targetRoom: string, suicide?: boolean) => string;
   var stopWarRaw: (targetRoom: string, options?: StopWarOptions) => StopWarResult | string;
-  var startWar: (targetRoom: string, sourceRoom: string, squad?: "standard" | "t3Duo", routeRooms?: string[] | string, oneShot?: boolean) => string;
+  var startWarRebuildWatch: (sourceRoom: string, targetRooms: string[], enemyUsername: string, intervalTicks?: number, sharedSquad?: boolean) => string;
+  var startWar: (targetRoom: string, sourceRoom: string, squad?: WarSquad, routeRooms?: string[] | string, oneShot?: boolean) => string;
   var startWarRaw: (targetRoom: string, sourceRoom: string, options?: StartWarOptions) => StartWarResult | string;
   var startWarPatrol: (sourceRoom: string, targetRooms: string[] | string, intervalTicks?: number) => string;
   var startWarPatrolRaw: (sourceRoom: string, targetRooms: string[] | string, options?: StartWarPatrolOptions) => StartWarPatrolResult | string;
@@ -303,6 +344,7 @@ declare global {
     summary:
       | {
           ticks: number;
+          cadencePhases?: Record<string, { samples: number; avgUsed: number; maxUsed: number }>;
           avgTotalUsed: number;
           maxTotalUsed: number;
           minBucket: number;
@@ -391,6 +433,9 @@ declare global {
   var remoteDefenseStatusRaw: (targetRoom: string) => RemoteDefenseStatusSnapshot | string;
   var powerBankStatus: () => string;
   var powerBankStatusRaw: () => PowerBankStatusSnapshot;
+  var depositStatus: typeof import("@/runtime/depositStatus").depositStatusCommand;
+  var outboundStatusRaw: typeof import("@/runtime/console/outboundStatus").outboundStatusRaw;
+  var depositStatusRaw: typeof import("@/runtime/depositStatus").depositStatusRaw;
 
   type PowerBankHarvestStatus =
     | "discovered"
@@ -447,6 +492,15 @@ declare global {
     lastRepathAt?: number;
   }
 
+  interface PowerBankSourceEvaluationSummary {
+    at: number;
+    mode: "index" | "all";
+    chosen: string | null;
+    reasons: string[];
+    /** reasons 超出上限被截断的条数。 */
+    truncated?: number;
+  }
+
   interface PowerBankHarvestTask {
     id: string;
     status: PowerBankHarvestStatus;
@@ -460,6 +514,12 @@ declare global {
     freeTiles: number;
     discoveredTick: number;
     lastSeenTick: number;
+    /** 最近实际消耗新测路预算的 tick；只用于公平调度，不代表路径已准入。 */
+    admissionLastMeasuredAt?: number;
+    /** 选源阶段各来源首次非预算 pending 的等待窗口；选定来源后删除。 */
+    sourcePendingHolds?: Record<string, { since: number; retryAt: number }>;
+    /** 最近一次选源评估摘要（有界）：模式、选中来源与各来源被跳过的原因。 */
+    lastSourceEvaluation?: PowerBankSourceEvaluationSummary;
     attackerId?: string;
     healerId?: string;
     haulerIds: string[];
@@ -467,8 +527,16 @@ declare global {
     compoundTransferTaskIds: string[];
     /** Body tier (RCL number) selected by viability assessment. */
     tier?: PowerBankHarvestTier;
-    /** Linear distance from source room to target room. */
+    /** 安全 routeRooms 的房间跳数；保留旧任务语义，不存 tile 距离。 */
     routeDistance?: number;
+    /** 空载 Hauler 完整路径的 tile 步数。 */
+    pathDistance?: number;
+    /** 攻击手/治疗手按地形、道路与身体负重计算的单程时间上界。 */
+    combatTravelTicks?: number;
+    /** 空载 Hauler 到 PB 邻格的单程时间。 */
+    haulerOutboundTravelTicks?: number;
+    /** 满载返回来源房名义接收结构的时间，不用于备用接收房。 */
+    haulerReturnTravelTicks?: number;
     /** Number of haulers needed to collect the dropped power. */
     haulerCount?: number;
     /** Viability failure reason(s), set when status becomes failed. */
@@ -495,6 +563,10 @@ declare global {
     lastBankHits?: number;
     /** Last tick at which bank hits decreased. */
     lastBankProgressAt?: number;
+    /** 首次确认现役攻击者贴近且Bank血量下降的tick。 */
+    attackStartedTick?: number;
+    combatRecoveryHits?: number;
+    combatRecoveryProgressAt?: number;
     /** Most recent tick on which the target room or bank was visible. */
     lastVisibleAt?: number;
     /** Stable machine-readable reason why the task cannot currently advance. */
@@ -558,6 +630,10 @@ declare global {
     status: PowerBankHarvestStatus;
     sourceRoom: string;
     targetRoom: string;
+    pathDistance: number | null;
+    combatTravelTicks: number | null;
+    haulerOutboundTravelTicks: number | null;
+    haulerReturnTravelTicks: number | null;
     stageAge: number;
     expiresIn: number | null;
     lastProgressAge: number;
@@ -587,6 +663,8 @@ declare global {
     deliveredPower: number;
     lostPower: number;
     outcome: PowerBankHarvestOutcome | null;
+    /** 最近一次选源评估：age 为距今 tick，reasons 为 `${room}:${reason}`。 */
+    sourceEvaluation: (PowerBankSourceEvaluationSummary & { age: number }) | null;
   }
 
   interface PowerBankStatusSnapshot {
@@ -613,6 +691,7 @@ declare global {
   interface PowerBankHaulerMemory {
     taskId: string;
     powerBankDeliveryRoom?: string;
+    powerBankPendingTransfer?: { tick: number; before: number; amount: number; taskId: string };
     capacityBlockedSince?: number;
   }
 
@@ -623,7 +702,8 @@ declare global {
     analytics?: ScreepsMemoryAnalytics;
   }
 
-  interface CreepMemory {
+  interface CreepMemory extends DepositHarvesterMemory {
+    _retireSuicideOwner?: import("@/runtime/retirement").RetirementOwner;
     role?: RoleName;
     roleArgs?: string[];
     configName?: string;
@@ -637,11 +717,12 @@ declare global {
     colonizationLastHadHostileCreepAttack?: boolean;
     colonizationDeathHandled?: boolean;
     scoutVisitedRooms?: string[];
-    _patrol?: { patrolIndex?: number };
+    _patrol?: { patrolIndex?: number; patrolDirection?: 1 | -1; originRoomName?: string };
     _lastHits?: number;
     _rmcWait?: { ticks: number };
     _rmcSelectedSource?: string;
-    _remoteWorkerRepairTargetId?: Id<StructureContainer>;
+    _rmcUnload?: { targetRoom: string; tick: number; energy: number };
+    _remoteWorkerRepairTargetId?: Id<Structure>;
     _warBreachTargetId?: Id<StructureRampart | StructureWall>;
     _warBreachResumeUntil?: number;
     _warCounterstrike?: {
@@ -658,10 +739,22 @@ declare global {
       healerSwap?: boolean;
     };
     _warCounterstrikeSuppressedTargetIds?: Id<Creep>[];
+    _warBlockedExit?: { room: string; x: number; y: number; until: number };
+    _warCrossing?: { from: string; to: string; x: number; y: number };
     _warMoveIntentAt?: number;
     _warPartnerConfigName?: string;
     _warDetached?: boolean;
+    _siegeSlot?: number;
+    _siegeReliefSlot?: number;
+    _optionalBoostSkipped?: string;
     _warQueued?: boolean;
+    /** 已退出共享清剿的多余成员撤回此源房回收。 */
+    _warRetireToRoom?: string;
+    /** 已终止任务的空载成员通过共用交通返回此房回收。 */
+    _recycleToRoom?: string;
+    remoteCarrierRejectedTargets?: Record<string, number>;
+    _colonizationRetiring?: string;
+    _warTowerDrain?: import("@/roles/towerDrainPair").TowerDrainPairState;
     _move?: {
       dest?: {
         x: number;
@@ -675,6 +768,14 @@ declare global {
   }
 
   interface PowerCreepMemory {
+    lifecycle?: {
+      tick: number;
+      action: "spawn" | "renew";
+      result: ScreepsReturnCode;
+      ttl?: number;
+      moveResult?: ScreepsReturnCode;
+      pos?: { x: number; y: number; roomName: string };
+    };
     homeRoom?: string;
     tasks?: PowerCreepTask[];
     regenSourceIds?: string[];
@@ -686,10 +787,17 @@ declare global {
   interface RoomMemory {
     workerConstructionTier?: 0 | 1 | 2 | 3;
     coreRampartHits?: Record<string, number>;
+    coreDefenseSnapshot?: {
+      tick: number;
+      rampartDecay: Record<string, number>;
+      structureHits: Record<string, { hits: number; x: number; y: number }>;
+      nukes: Array<{ x: number; y: number; landsAt: number }>;
+    };
   }
 
   interface SpawnMemory {
-    spawnList?: string[];
+    spawnList?: readonly string[];
+    _lastSpawnReject?: { tick: number; configName: string; reason: "missing_config" | "body_capacity" | import("@/runtime/outboundMissionPolicy").OutboundBlocker };
     _lastSpawnFail?: {
       tick: number;
       spawnName: string;

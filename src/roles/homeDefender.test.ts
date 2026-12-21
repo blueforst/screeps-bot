@@ -1,5 +1,5 @@
 import { homeDefenderRole } from "@/roles/homeDefender";
-import { getAssignedDefenseFront, getDefenderRole, getTowerFocusFront } from "@/runtime/defenseCoordination";
+import { getAssignedDefenseFront, getDefenderRole, getTowerFocusFront, getTowerBurstTarget } from "@/runtime/defenseCoordination";
 import { getPlayerHostiles } from "@/runtime/defenseMode";
 import { getSafeZone } from "@/runtime/safeZone";
 import { createSafeZoneCostCallback, getBoundaryRamparts } from "@/runtime/safeZoneHelpers";
@@ -17,6 +17,7 @@ jest.mock("@/runtime/defenseCoordination", () => ({
   getAssignedDefenseFront: jest.fn(),
   getDefenderRole: jest.fn(),
   getTowerFocusFront: jest.fn(),
+  getTowerBurstTarget: jest.fn(),
 }));
 
 jest.mock("@/runtime/defenseMode", () => ({
@@ -89,6 +90,20 @@ describe("homeDefenderRole", () => {
     (createSafeZoneCostCallback as jest.Mock).mockReturnValue(jest.fn());
     (getDefenderRole as jest.Mock).mockReturnValue("primary");
     (getTowerFocusFront as jest.Mock).mockReturnValue(null);
+    (getTowerBurstTarget as jest.Mock).mockReturnValue(undefined);
+  });
+
+  it("守在 rampart 的防御者优先攻击塔的当 tick 协同目标", () => {
+    const focus = createHostile("tower-focus", 11, 10), other = createHostile("other", 10, 11);
+    const rampart = createRampart(10, 10);
+    const defender = { name: "defender", memory: { role: "homeDefender" }, pos: new MockPos(10, 10, "W1N1"), attack: jest.fn(() => OK) } as unknown as Creep;
+    const room = createRoom([defender]);
+    Object.defineProperty(defender, "room", { value: room });
+    room.find = jest.fn((type: FindConstant) => type === FIND_MY_STRUCTURES ? [rampart] : []) as Room["find"];
+    (getPlayerHostiles as jest.Mock).mockReturnValue([other, focus]);
+    (getTowerBurstTarget as jest.Mock).mockReturnValue(focus.id);
+    homeDefenderRole(room.name, "0").target(defender);
+    expect(defender.attack).toHaveBeenCalledWith(focus);
   });
 
   it("attacks an adjacent hostile when the assigned boundary target retreats out of range", () => {
@@ -151,4 +166,38 @@ describe("homeDefenderRole", () => {
 
     expect(defender.moveTo).not.toHaveBeenCalled();
   });
+});
+
+it("专用 lab 每 tick 只强化一名防御者，敌人进核心区时优先战斗", () => {
+  jest.clearAllMocks(); Game.time += 1;
+  const room = createRoom([]);
+  const makeDefender = (name: string) => ({ name, room, memory: { role: "homeDefender" },
+    body: [{ type: ATTACK, hits: 100 }], pos: new MockPos(10, 11, room.name), attack: jest.fn(() => OK) } as unknown as Creep);
+  const first = makeDefender("first"), second = makeDefender("second");
+  const lab = { my: true, room, store: { getUsedCapacity: () => 300 }, boostCreep: jest.fn(() => OK) } as unknown as StructureLab;
+  Memory.cfg = { homeDefense: { rooms: { W1N1: { boostLabId: "lab" } } } };
+  Game.getObjectById = jest.fn(() => lab) as unknown as Game["getObjectById"];
+  (getSafeZone as jest.Mock).mockReturnValue(new Set([10 * 50 + 10]));
+  (getPlayerHostiles as jest.Mock).mockReturnValue([]);
+  (getAssignedDefenseFront as jest.Mock).mockReturnValue(null);
+  (getTowerFocusFront as jest.Mock).mockReturnValue(null);
+  homeDefenderRole(room.name).target(first); homeDefenderRole(room.name).target(second);
+  expect(lab.boostCreep).toHaveBeenCalledTimes(1);
+  Game.time += 1;
+  const hostile = createHostile("inside", 10, 10);
+  (getPlayerHostiles as jest.Mock).mockReturnValue([hostile]);
+  homeDefenderRole(room.name).target(second);
+  expect(lab.boostCreep).toHaveBeenCalledTimes(1);
+  expect(second.attack).toHaveBeenCalledWith(hostile);
+  // 强化路径无解时继续在边界交战，不能被实验室永久拴住。
+  Game.time += 1;
+  const outside = createHostile("outside", 11, 11);
+  (getPlayerHostiles as jest.Mock).mockReturnValue([outside]);
+  (getBoundaryRamparts as jest.Mock).mockReturnValue([createRampart(10, 11)]);
+  (lab.boostCreep as jest.Mock).mockReturnValue(ERR_NOT_IN_RANGE);
+  const { moveToTarget } = jest.requireMock("@/roles/shared");
+  moveToTarget.mockReturnValue(ERR_NO_PATH);
+  homeDefenderRole(room.name).target(second);
+  expect(second.attack).toHaveBeenCalledWith(outside);
+  moveToTarget.mockReturnValue(OK);
 });

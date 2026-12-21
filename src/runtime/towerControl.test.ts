@@ -1,4 +1,5 @@
-import { runTowerControl } from "@/runtime/towerControl";
+import { resetRuntimeIsolationForTest } from "@/runtime/runtimeIsolation";
+import { canTowersHandleHostiles, runTowerControl } from "@/runtime/towerControl";
 
 type RuntimeGlobal = typeof global & {
   __runtimeServices?: unknown;
@@ -134,9 +135,61 @@ function createRoom(
 describe("runTowerControl", () => {
   beforeEach(() => {
     resetRuntimeServices();
+    resetRuntimeIsolationForTest();
     jest.clearAllMocks();
     Game.time = 1;
     Memory.runtime = {};
+    Memory.cfg = { cpuProfiler: { enabled: false } };
+  });
+
+  it.each(["attack", "heal", "repair", "range"] as const)("同房首塔 %s 抛错后其余塔继续，并独立于 profiler 记录摘要", (fault) => {
+    const roomName = "W3N3";
+    const broken = createTower(roomName, "broken", 25, 25), healthy = createTower(roomName, "healthy", 26, 25);
+    const target = { id: "rampart", structureType: STRUCTURE_RAMPART, hits: 1000, hitsMax: 10000,
+      pos: new MockPos(24, 25, roomName) } as unknown as StructureRampart;
+    const wounded = { hits: 80, hitsMax: 100, pos: new MockPos(24, 25, roomName) } as unknown as Creep;
+    const action = fault === "range" ? "attack" : fault;
+    if (fault === "range") broken.pos.getRangeTo = jest.fn(() => { throw new Error("bad range"); });
+    else (broken[action] as jest.Mock).mockImplementation(() => { throw new Error(`bad ${fault}`); });
+    const room = createRoom(roomName, {
+      towers: [broken, healthy],
+      hostiles: fault === "repair" ? [] : [createHostile(roomName, "enemy", 24, 24)],
+      myCreeps: fault === "heal" ? [wounded] : [],
+      structures: fault === "repair" ? [broken, healthy, target] : [broken, healthy],
+    });
+    if (fault === "repair") {
+      const find = room.find.bind(room);
+      room.find = jest.fn(type => type === FIND_MY_STRUCTURES ? [broken, healthy, target] : find(type)) as Room["find"];
+    }
+    Game.rooms = { [roomName]: room };
+    const log = jest.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      runTowerControl(); Game.time++; resetRuntimeServices(); runTowerControl();
+      expect(healthy[action]).toHaveBeenCalledTimes(2);
+      if (fault === "range") expect(broken.attack).not.toHaveBeenCalled();
+      else expect(broken[action]).toHaveBeenCalledTimes(2);
+      expect(Memory.runtime?.defenseFaults?.faults).toEqual([expect.objectContaining({
+        scope: `towerControl:${roomName}:broken`, failures: 2, suppressed: 1,
+      })]);
+      expect(log).toHaveBeenCalledTimes(1);
+    } finally { log.mockRestore(); }
+  });
+
+  it("首房塔异常后其余房间继续攻击，下 tick 仍重试首房", () => {
+    const brokenTower = createTower("W1N1", "broken", 25, 25);
+    const healthyTower = createTower("W2N2", "healthy", 25, 25);
+    (brokenTower.attack as jest.Mock).mockImplementation(() => { throw new Error("tower fault"); });
+    Game.rooms = {
+      W1N1: createRoom("W1N1", { towers: [brokenTower], hostiles: [createHostile("W1N1", "enemy1", 24, 24)] }),
+      W2N2: createRoom("W2N2", { towers: [healthyTower], hostiles: [createHostile("W2N2", "enemy2", 24, 24)] }),
+    };
+    const log = jest.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      runTowerControl(); Game.time++; resetRuntimeServices(); runTowerControl();
+      expect(brokenTower.attack).toHaveBeenCalledTimes(2);
+      expect(healthyTower.attack).toHaveBeenCalledTimes(2);
+      expect(log).toHaveBeenCalledTimes(1);
+    } finally { log.mockRestore(); }
   });
 
   it("keeps towers focused on the same target during periodic probe ticks when focus damage is still positive", () => {
@@ -168,6 +221,21 @@ describe("runTowerControl", () => {
     expect(towerB.attack).not.toHaveBeenCalledWith(otherTarget);
   });
 
+  it("不足一次攻击的近塔不贡献伤害，恰有十点能量时可以参战", () => {
+    const name = "W1N2";
+    const enemy = createHostile(name, "healer", 30, 30, { body: createBody(HEAL, 20) });
+    const far = createTower(name, "far", 10, 10);
+    const near = createTower(name, "near", 30, 29, TOWER_ENERGY_COST - 1);
+    const room = createRoom(name, { towers: [far, near], hostiles: [enemy] });
+    Game.rooms = { [name]: room };
+    expect(canTowersHandleHostiles(room, [enemy])).toBe(false);
+    runTowerControl();
+    expect(far.attack).not.toHaveBeenCalled();
+    expect(near.attack).not.toHaveBeenCalled();
+    jest.mocked(near.store.getUsedCapacity).mockReturnValue(TOWER_ENERGY_COST);
+    expect(canTowersHandleHostiles(room, [enemy])).toBe(true);
+  });
+
   it("does not waste tower energy when every hostile is immune to tower damage", () => {
     const roomName = "W1N2";
     const healerA = createHostile(roomName, "hostile-a", 30, 30, {
@@ -192,4 +260,33 @@ describe("runTowerControl", () => {
     expect(towerA.attack).not.toHaveBeenCalled();
     expect(towerB.attack).not.toHaveBeenCalled();
   });
+});
+
+
+it("战斗中只用一座塔治疗，其余塔继续攻击", () => {
+  const name = "W1N3";
+  const towers = [createTower(name, "a", 10, 10), createTower(name, "b", 11, 10), createTower(name, "c", 12, 10)];
+  const hostile = createHostile(name, "enemy", 13, 10);
+  const ally = { pos: new MockPos(10, 11, name), hits: 99, hitsMax: 100 } as unknown as Creep;
+  const room = createRoom(name, { towers, hostiles: [hostile], myCreeps: [ally] });
+  Game.rooms[name] = room;
+  runTowerControl();
+  expect(towers.filter(t => (t.heal as jest.Mock).mock.calls.length)).toHaveLength(1);
+  expect(towers.filter(t => (t.attack as jest.Mock).mock.calls.length)).toHaveLength(2);
+});
+
+
+it("敌方治疗超过塔伤害时仍修应急 rampart", () => {
+  const name = "W1N4";
+  const tower = createTower(name, "tower", 10, 10);
+  const hostile = createHostile(name, "healer", 30, 30, { body: createBody(HEAL, 50), hits: 5000 });
+  const rampart = { id: "rampart", structureType: STRUCTURE_RAMPART, my: true,
+    pos: new MockPos(11, 10, name), hits: 1000, hitsMax: 100000 } as unknown as StructureRampart;
+  const room = createRoom(name, { towers: [tower], hostiles: [hostile], structures: [tower, rampart] });
+  const nativeFind = room.find;
+  room.find = jest.fn((kind: FindConstant) => kind === FIND_MY_STRUCTURES ? [tower, rampart] : nativeFind(kind)) as Room["find"];
+  Game.rooms[name] = room;
+  runTowerControl();
+  expect(tower.attack).not.toHaveBeenCalled();
+  expect(tower.repair).toHaveBeenCalledWith(rampart);
 });

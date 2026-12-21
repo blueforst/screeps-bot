@@ -1,5 +1,5 @@
 import { createMockStore } from "@mock/powerBank";
-import { buyBoostIfNeeded, DEFENSE_BOOST_COMPOUND } from "@/runtime/boostControl";
+import { buyBoostIfNeeded, syncBoostLabTask, DEFENSE_BOOST_COMPOUND } from "@/runtime/boostControl";
 import {
   clearMarketActionArbiterForTest,
   executeTerminalAction,
@@ -16,7 +16,7 @@ function createRoom(): Room {
     terminal: {
       cooldown: 0,
       store: createMockStore({
-        [RESOURCE_ENERGY]: 25000,
+        [RESOURCE_ENERGY]: 30000,
         [DEFENSE_BOOST_COMPOUND]: 0,
       }, 300000),
     } as StructureTerminal,
@@ -50,10 +50,24 @@ describe("boost control market gateway", () => {
       maxBoostDealEnergyCostRatio: 1,
     };
     (Game as any).market = {
+      credits: 1_000_000,
       getAllOrders: jest.fn(() => [createBoostOrder()]),
       calcTransactionCost: jest.fn(() => 100),
       deal: jest.fn(() => OK),
     };
+  });
+
+  it.each([3_000, 6_000])("供体只有%d boost 时按5000保护线选源，不能用保护库存虚报 incoming", stock => {
+    const receiver = createRoom();
+    const donor = { name: "W3N3", controller: { my: true, level: 8 }, find: () => [],
+      storage: { id: "donor-storage", store: createMockStore({ [DEFENSE_BOOST_COMPOUND]: stock }, 1_000_000) },
+      terminal: { id: "donor-terminal", cooldown: 0, structureType: STRUCTURE_TERMINAL,
+        store: createMockStore({ [RESOURCE_ENERGY]: 30_000 }, 300_000) } } as unknown as Room;
+    donor.terminal!.room = donor; Game.rooms[donor.name] = donor;
+    buyBoostIfNeeded(receiver);
+    const tasks = Object.values(Memory.data?.resourceControl?.tasks ?? {});
+    if (stock === 3_000) { expect(tasks).toHaveLength(0); expect(Game.market.deal).toHaveBeenCalled(); }
+    else { expect(tasks).toHaveLength(1); expect(tasks[0]).toMatchObject({ fromRoomName: donor.name, amount: 1_000 }); expect(Game.market.deal).not.toHaveBeenCalled(); }
   });
 
   it("通过 arbiter 购买并记录 terminal claim", () => {
@@ -100,4 +114,19 @@ describe("boost control market gateway", () => {
     expect(Game.market.deal).not.toHaveBeenCalled();
     expect(getTerminalActionClaim("W1N1")?.actor).toBe("resourceControl");
   });
+});
+
+
+it("防御 boost lab 同时补矿物和 boost 能量", () => {
+  const { clearCarrierTaskBoardForTest, listCarrierTasksByRoom } = require("@/runtime/carrierTaskBoard");
+  clearCarrierTaskBoardForTest();
+  Memory.cfg = { homeDefense: { rooms: { W1N1: { boostLabId: "lab" } } } };
+  const room = createRoom(); Object.assign(room, { energyCapacityAvailable: 1300 });
+  Object.assign(room.storage!, { id: "storage", store: createMockStore({ energy: 10000, [DEFENSE_BOOST_COMPOUND]: 1000 }) });
+  const lab = { id: "lab", room, store: createMockStore({}, 3000) } as StructureLab;
+  Game.getObjectById = jest.fn(() => lab) as unknown as Game["getObjectById"];
+  syncBoostLabTask(room);
+  const steps = listCarrierTasksByRoom(room.name).flatMap((task: any) => task.steps);
+  expect(steps).toContainEqual(expect.objectContaining({ resource: RESOURCE_ENERGY, toId: "lab", amount: 200 }));
+  expect(steps).toContainEqual(expect.objectContaining({ resource: DEFENSE_BOOST_COMPOUND, toId: "lab", amount: 300 }));
 });

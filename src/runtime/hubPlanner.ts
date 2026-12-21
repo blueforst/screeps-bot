@@ -1,3 +1,6 @@
+import { collectResourceControlSnapshots, getResourceControlDonorAvailable, getResourceControlResourceFloor } from "@/runtime/resourceControlReadModel";
+import { isDue } from "@/runtime/cadence";
+import { getActivePowerBankBoostLabIds } from "@/runtime/powerBankBoostMemory";
 /**
  * Hub planner config schema, defaults, runtime state, and chain planning.
  *
@@ -13,6 +16,7 @@
  */
 
 import {
+  cancelAutomaticResourceTransferTaskForReplan,
   countsResourceTransferTaskTowardDemand,
   createAutomaticResourceTransferTask,
   createResourceTransferTaskAmountIndex,
@@ -37,6 +41,9 @@ import {
   HUB_STORAGE_PAUSE_FREE_CAPACITY,
   HUB_SURPLUS_THRESHOLD,
   HUB_TARGET_COMPOUNDS,
+  HUB_T3_SUPPLY_FLOOR,
+  getHubOnlyReserve,
+  isHubOnlyReserveCompound,
 } from "@/config/hub";
 import { getTickContextService } from "@/runtime/runtimeServices";
 import { collectCarrierCargoInventory } from "@/runtime/hubProgress";
@@ -51,13 +58,14 @@ import {
   type HubRuntimeProtectionExtension,
 } from "@/runtime/hubProtectionSnapshot";
 
-export function getDefaultHubConfig(): NonNullable<Memory["cfg"]>["hub"] {
+export function getDefaultHubConfig(): NonNullable<NonNullable<Memory["cfg"]>["hub"]> {
   return {
     enabled: false,
     hubRoomName: "",
     planInterval: HUB_PLAN_INTERVAL,
     reservePerRoom: HUB_RESERVE_PER_ROOM,
     hubReservePerCompound: HUB_RESERVE_PER_COMPOUND,
+    hubOnlyReservePerCompound: getHubOnlyReserve(undefined),
     targetCompounds: [...HUB_TARGET_COMPOUNDS],
     storagePauseFreeCapacity: HUB_STORAGE_PAUSE_FREE_CAPACITY,
     surplusThreshold: HUB_SURPLUS_THRESHOLD,
@@ -66,7 +74,7 @@ export function getDefaultHubConfig(): NonNullable<Memory["cfg"]>["hub"] {
   };
 }
 
-export function getDefaultHubRuntime(): NonNullable<Memory["runtime"]>["hub"] {
+export function getDefaultHubRuntime(): NonNullable<NonNullable<Memory["runtime"]>["hub"]> {
   return {
     status: "idle",
     updatedAt: 0,
@@ -85,23 +93,18 @@ const OLD_DEFAULT_TARGET_COMPOUNDS = new Set<ResourceConstant>([
   RESOURCE_CATALYZED_UTRIUM_ALKALIDE, // XUHO2
   RESOURCE_CATALYZED_LEMERGIUM_ALKALIDE, // XLHO2
 ]);
+const PRE_OH_DEFAULT_TARGET_COMPOUNDS = new Set(
+  HUB_TARGET_COMPOUNDS.filter(resource => !isHubOnlyReserveCompound(resource)),
+);
 
-export function normalizeHubConfig(cfg: NonNullable<Memory["cfg"]>["hub"]): NonNullable<Memory["cfg"]>["hub"] {
+export function normalizeHubConfig(cfg: NonNullable<NonNullable<Memory["cfg"]>["hub"]>): NonNullable<NonNullable<Memory["cfg"]>["hub"]> {
   let migrated = { ...cfg };
 
   const compounds = cfg?.targetCompounds;
-  if (compounds && compounds.length === OLD_DEFAULT_TARGET_COMPOUNDS.size) {
-    const compoundSet = new Set(compounds);
-    let matchesOldDefault = true;
-    for (const c of OLD_DEFAULT_TARGET_COMPOUNDS) {
-      if (!compoundSet.has(c)) {
-        matchesOldDefault = false;
-        break;
-      }
-    }
-    if (matchesOldDefault) {
-      migrated = { ...migrated, targetCompounds: [...HUB_TARGET_COMPOUNDS] };
-    }
+  const oldDefaultLists = [OLD_DEFAULT_TARGET_COMPOUNDS, PRE_OH_DEFAULT_TARGET_COMPOUNDS];
+  if (compounds && oldDefaultLists.some(defaults => compounds.length === defaults.size &&
+      compounds.every(compound => defaults.has(compound)) && new Set(compounds).size === defaults.size)) {
+    migrated = { ...migrated, targetCompounds: [...HUB_TARGET_COMPOUNDS] };
   }
 
   if ((migrated.reservePerRoom ?? 0) < HUB_RESERVE_PER_ROOM) {
@@ -154,6 +157,8 @@ export interface AllocationLedgerEntry {
   totalAmount: number;
   /** How much each room has committed or holds. */
   roomCommitments: Record<string, number>;
+  /** 只允许跨房发出的现货；incoming 与本房保护库存不能转承诺。 */
+  exportableByRoom?: Record<string, number>;
 }
 
 /** A decision to send resources directly between rooms via terminal. */
@@ -297,6 +302,7 @@ export function planHubChains(
   targetReserve: number,
   targetCompounds: ResourceConstant[] = T3_TARGETS,
   additionalDemands: Partial<Record<ResourceConstant, number>> = {},
+  hubOnlyTargetReserve: number = targetReserve,
 ): { steps: ChainStep[]; blocked: boolean; missingResources: ResourceConstant[] } {
   // 1. Merge hub inventory + healthy incoming into available pool
   const available: Record<string, number> = {};
@@ -314,8 +320,10 @@ export function planHubChains(
   const needed: Record<string, number> = {};
   for (const t3 of targetCompounds) {
     const have = available[t3] || 0;
-    if (have < targetReserve) {
-      needed[t3] = targetReserve;
+    const reserve = isHubOnlyReserveCompound(t3) ? hubOnlyTargetReserve : targetReserve;
+    // OH 也是后续反应的原料：将库存目标与下游消耗相加后统一扣减库存。
+    if (isHubOnlyReserveCompound(t3) || have < reserve || (additionalDemands[t3] ?? 0) > 0) {
+      needed[t3] = reserve;
     }
   }
 
@@ -487,7 +495,7 @@ function getLocalReserveForSynthesis(
   reservePerRoom: number,
   targetCompounds: ResourceConstant[],
 ): number {
-  if (targetCompounds.includes(resource as ResourceConstant)) {
+  if (targetCompounds.includes(resource as ResourceConstant) && !isHubOnlyReserveCompound(resource as ResourceConstant)) {
     return reservePerRoom;
   }
 
@@ -527,7 +535,7 @@ function isReagentInChain(product: string, resource: string): boolean {
     if (visited.has(current)) continue;
     visited.add(current);
 
-    const reagents = getProductReagentMap()[current];
+    const reagents = getProductReagentMap()[current as ResourceConstant];
     if (!reagents) continue;
 
     if (reagents[0] === resource || reagents[1] === resource) return true;
@@ -538,8 +546,9 @@ function isReagentInChain(product: string, resource: string): boolean {
 }
 
 export function planHubImports(
-  cfg: NonNullable<Memory["cfg"]>["hub"],
+  cfg: NonNullable<NonNullable<Memory["cfg"]>["hub"]>,
   transferAmounts: ResourceTransferTaskAmountIndex = createResourceTransferTaskAmountIndex(),
+  hubInventory?: Record<string, number>,
 ): string[] {
   if (!cfg?.hubRoomName) return [];
 
@@ -547,12 +556,27 @@ export function planHubImports(
   if (!hubRoom?.storage) return [];
 
   const hubFreeCapacity = hubRoom.storage.store.getFreeCapacity();
-  if (hubFreeCapacity < (cfg.storagePauseFreeCapacity ?? HUB_STORAGE_PAUSE_FREE_CAPACITY)) return [];
+  if (hubFreeCapacity < Math.max(cfg.storagePauseFreeCapacity ?? HUB_STORAGE_PAUSE_FREE_CAPACITY,
+    normalizeCapacityHeadroomPolicy(Memory.cfg?.resourceControl?.capacityBalancing).storageReliefTargetFreeCapacity)) return [];
 
   const actions: string[] = [];
   const reservePerRoom = cfg.reservePerRoom ?? HUB_RESERVE_PER_ROOM;
   const surplusThreshold = cfg.surplusThreshold ?? HUB_SURPLUS_THRESHOLD;
   const targetCompounds = cfg.targetCompounds?.length ? cfg.targetCompounds : HUB_TARGET_COMPOUNDS;
+
+  const hubOnlyShortages = new Map<ResourceConstant, number>();
+  for (const compound of targetCompounds.filter(isHubOnlyReserveCompound)) {
+    const stored = hubInventory?.[compound] ?? (
+      (hubRoom.storage.store[compound] || 0) + (hubRoom.terminal?.store[compound] || 0) +
+      (hubRoom.find(FIND_MY_STRUCTURES, { filter: structure =>
+        structure.structureType === STRUCTURE_LAB || structure.structureType === STRUCTURE_FACTORY ||
+        structure.structureType === STRUCTURE_POWER_SPAWN
+      }) as AnyStoreStructure[]).reduce((sum, structure) => sum + (structure.store?.[compound] || 0), 0) +
+      (collectCarrierCargoInventory(hubRoom.name)[compound] || 0)
+    );
+    hubOnlyShortages.set(compound, Math.max(0,
+      getHubOnlyReserve(cfg) - stored - transferAmounts.getIncoming(hubRoom.name, compound)));
+  }
 
   const existingKeys = new Set<string>();
   const taskStore = ensureResourceTransferTaskStore();
@@ -597,7 +621,9 @@ export function planHubImports(
         if (amount <= BASE_MINERAL_SAFETY_FLOOR) continue;
         const directCommitment = getDirectSupplyCommitment(satellite.name, mineral, transferAmounts);
         const localReserve = getLocalReserveForSynthesis(satellite.name, mineral, reservePerRoom, targetCompounds);
-        const sendAmount = amount - BASE_MINERAL_SAFETY_FLOOR - directCommitment - localReserve;
+        const snapshot = collectResourceControlSnapshots([mineral], [satellite])[0];
+        const sendAmount = Math.min(amount - BASE_MINERAL_SAFETY_FLOOR - localReserve,
+          snapshot ? getResourceControlDonorAvailable(snapshot, mineral) : 0) - directCommitment;
         if (sendAmount < MIN_HUB_IMPORT_AMOUNT) continue;
         const reason = `hub:import:${mineral}`;
         const key = `${satellite.name}:${mineral}:${reason}`;
@@ -609,6 +635,7 @@ export function planHubImports(
       }
 
       for (const compound of INTERMEDIATE_COMPOUNDS) {
+        if (hubOnlyShortages.has(compound)) continue;
         const amount = satResources[compound] || 0;
         if (amount <= 0) continue;
         const directCommitment = getDirectSupplyCommitment(satellite.name, compound, transferAmounts);
@@ -626,18 +653,21 @@ export function planHubImports(
     }
 
     for (const t3 of targetCompounds) {
+      const hubOnly = isHubOnlyReserveCompound(t3);
       const amount = satResources[t3] || 0;
-      if (amount <= surplusThreshold) continue;
+      if (hubOnly ? amount < MIN_HUB_IMPORT_AMOUNT : amount <= surplusThreshold) continue;
       const directCommitment = getDirectSupplyCommitment(satellite.name, t3, transferAmounts);
       const localReserve = getLocalReserveForSynthesis(satellite.name, t3, reservePerRoom, targetCompounds);
-      const sendAmount = amount - directCommitment - localReserve;
-      if (sendAmount <= 0) continue;
+      const sendAmount = Math.min(amount - directCommitment - localReserve,
+        hubOnly ? hubOnlyShortages.get(t3) || 0 : Infinity);
+      if (hubOnly ? sendAmount < MIN_HUB_IMPORT_AMOUNT : sendAmount <= 0) continue;
       const reason = `hub:reclaim:${t3}`;
       const key = `${satellite.name}:${t3}:${reason}`;
       if (existingKeys.has(key)) continue;
       const result = createAutomaticResourceTransferTask(satellite.name, cfg.hubRoomName, t3, sendAmount, reason);
       if (typeof result === "object" && result.ok) {
         actions.push(`reclaim:${satellite.name}:${t3}=${sendAmount}`);
+        if (hubOnly) hubOnlyShortages.set(t3, (hubOnlyShortages.get(t3) || 0) - sendAmount);
       }
     }
   }
@@ -645,14 +675,15 @@ export function planHubImports(
   return actions;
 }
 
-export function planHubDistribution(cfg: NonNullable<Memory["cfg"]>["hub"]): string[] {
+export function planHubDistribution(cfg: NonNullable<NonNullable<Memory["cfg"]>["hub"]>): string[] {
   if (!cfg?.hubRoomName) return [];
 
   const hubRoom = Game.rooms[cfg.hubRoomName];
   if (!hubRoom?.storage || !hubRoom?.terminal) return [];
 
   const reservePerRoom = cfg.reservePerRoom ?? HUB_RESERVE_PER_ROOM;
-  const targetCompounds = cfg.targetCompounds?.length ? cfg.targetCompounds : HUB_TARGET_COMPOUNDS;
+  const targetCompounds = (cfg.targetCompounds?.length ? cfg.targetCompounds : HUB_TARGET_COMPOUNDS)
+    .filter(compound => !isHubOnlyReserveCompound(compound));
   const capacityPolicy = normalizeCapacityHeadroomPolicy(
     Memory.cfg?.resourceControl?.capacityBalancing,
   );
@@ -727,10 +758,10 @@ export function planHubDistribution(cfg: NonNullable<Memory["cfg"]>["hub"]): str
 
   }
 
-  const hubReservePerCompound = cfg.hubReservePerCompound ?? HUB_RESERVE_PER_COMPOUND;
+  const hubSupplyFloor = Math.min(cfg.hubReservePerCompound ?? HUB_RESERVE_PER_COMPOUND, HUB_T3_SUPPLY_FLOOR);
   const hubRemaining: Record<string, number> = {};
   for (const t3 of targetCompounds) {
-    hubRemaining[t3] = Math.max(0, (hubT3Available[t3] || 0) - (hubPendingOutgoing[t3] || 0) - hubReservePerCompound);
+    hubRemaining[t3] = Math.max(0, (hubT3Available[t3] || 0) - (hubPendingOutgoing[t3] || 0) - hubSupplyFloor);
   }
 
   const satellites = myRooms.filter(
@@ -871,11 +902,11 @@ export function clearHubSynthesisReactions(hubRoomName: string): void {
   clearOwnedSynthesisReaction(hubRoomName, hubRoomName);
 }
 
-function computeTotalSatelliteDeficit(
-  cfg: NonNullable<Memory["cfg"]>["hub"],
+function computeSatelliteDeficits(
+  cfg: NonNullable<NonNullable<Memory["cfg"]>["hub"]>,
   targetCompounds: ResourceConstant[],
   transferAmounts: ResourceTransferTaskAmountIndex,
-): number {
+): Partial<Record<ResourceConstant, number>> {
   const reservePerRoom = cfg.reservePerRoom ?? HUB_RESERVE_PER_ROOM;
   const myRooms = getTickContextService().getMyRooms();
   const satellites = myRooms.filter(
@@ -886,9 +917,10 @@ function computeTotalSatelliteDeficit(
       room.terminal,
   );
 
-  let totalDeficit = 0;
+  const deficits: Partial<Record<ResourceConstant, number>> = {};
   for (const satellite of satellites) {
     for (const t3 of targetCompounds) {
+      if (isHubOnlyReserveCompound(t3)) continue;
       const satStorage = satellite.storage!.store as unknown as Record<string, number>;
       const satTerminal = satellite.terminal!.store as unknown as Record<string, number>;
       const current = (satStorage[t3] || 0) + (satTerminal[t3] || 0);
@@ -903,10 +935,10 @@ function computeTotalSatelliteDeficit(
 
       const effectiveTotal = current + pendingIncoming;
       const deficit = Math.max(0, reservePerRoom - effectiveTotal);
-      totalDeficit += deficit;
+      if (deficit > 0) deficits[t3] = (deficits[t3] ?? 0) + deficit;
     }
   }
-  return totalDeficit;
+  return deficits;
 }
 
 /**
@@ -923,14 +955,10 @@ export function getEligibleSynthesisRooms(): SynthesisRoomCapability[] {
   for (const room of myRooms) {
     if (!room.storage || !room.terminal) continue;
 
-    const labCount = countLabs(room);
+    const reserved = getActivePowerBankBoostLabIds(room.name);
+    const labCount = room.find(FIND_MY_STRUCTURES, { filter: structure => structure.structureType === STRUCTURE_LAB })
+      .filter(lab => !reserved.has(lab.id)).length;
     if (labCount < 3) continue;
-
-    // boostLabExclusive: a single boost lab is fine; only exclude when ALL labs are boost-reserved
-    const boostLabId = Memory.cfg?.homeDefense?.rooms?.[room.name]?.boostLabId;
-    const boostLabExclusive = labCount >= 1 && boostLabId != null && labCount <= 1;
-
-    if (boostLabExclusive) continue;
 
     const mineralInventory: Partial<Record<ResourceConstant, number>> = {};
 
@@ -1020,22 +1048,18 @@ export function planDistributedSynthesis(
   hubReservePerCompound: number,
   reservePerRoom: number,
   hubInventory: Record<string, number>,
-  /**
-   * Effective T3 production target to plan toward. Defaults to
-   * `hubReservePerCompound` for backward compatibility. When the hub planner
-   * computes `chainTarget = hubReservePerCompound + satelliteDeficit`, that
-   * value must be passed here so distributed synthesis covers satellite export
-   * demand instead of stopping at the bare hub reserve.
-   */
   effectiveTargetReserve?: number,
   transferAmounts: ResourceTransferTaskAmountIndex = createResourceTransferTaskAmountIndex(),
   additionalDemands: Partial<Record<ResourceConstant, number>> = {},
+  hubOnlyTargetReserve: number = hubReservePerCompound,
 ): DistributedSynthesisPlan {
   const targetReserve = effectiveTargetReserve ?? hubReservePerCompound;
   const rooms = getEligibleSynthesisRooms().filter(room =>
     isSynthesisRoomAvailableToHubPlanner(room.roomName, hubRoomName)
   );
   const allResources = [...BASE_MINERALS, ...INTERMEDIATE_COMPOUNDS, ...T3_TARGETS];
+
+  const supplySnapshots = new Map(collectResourceControlSnapshots().map(snapshot => [snapshot.roomName, snapshot]));
 
   // 1. Build per-room effective inventories (with pending transfers and reserves)
   const roomEffective: Record<string, Record<string, number>> = {};
@@ -1065,10 +1089,13 @@ export function planDistributedSynthesis(
       const amt = roomEffective[room.roomName][res] || 0;
       if (amt <= 0) continue;
       if (!ledger[res]) {
-        ledger[res] = { resource: res as ResourceConstant, totalAmount: 0, roomCommitments: {} };
+        ledger[res] = { resource: res as ResourceConstant, totalAmount: 0, roomCommitments: {}, exportableByRoom: {} };
       }
       ledger[res].totalAmount += amt;
       ledger[res].roomCommitments[room.roomName] = amt;
+      const snapshot = supplySnapshots.get(room.roomName);
+      ledger[res].exportableByRoom![room.roomName] = snapshot ? Math.max(0,
+        getResourceControlDonorAvailable(snapshot, res as ResourceConstant) - transferAmounts.getOutgoing(room.roomName, res as ResourceConstant)) : 0;
     }
   }
 
@@ -1078,8 +1105,10 @@ export function planDistributedSynthesis(
   const chainInventory: Record<string, number> = {};
   for (const res of allResources) {
     const resource = res as ResourceConstant;
-    chainInventory[res] = T3_TARGETS.includes(resource)
-      ? hubInventory[res] || 0
+    const hubOnlyTarget = isHubOnlyReserveCompound(resource) && targetCompounds.includes(resource);
+    chainInventory[res] = T3_TARGETS.includes(resource) || hubOnlyTarget
+      ? (hubInventory[res] || 0) + (hubOnlyTarget
+        ? transferAmounts.getIncoming(hubRoomName, resource) - transferAmounts.getOutgoing(hubRoomName, resource) : 0)
       : ledger[res]?.totalAmount ?? 0;
   }
   const chainResult = planHubChains(
@@ -1088,6 +1117,7 @@ export function planDistributedSynthesis(
     targetReserve,
     targetCompounds,
     additionalDemands,
+    hubOnlyTargetReserve,
   );
 
   // 5. Assign steps to rooms using logistics-cost-aware scoring, decrementing ledger atomically
@@ -1231,17 +1261,19 @@ export function planDistributedSynthesis(
   // 6. Preserve targets with feasible-but-unassigned work (for example when
   // chain steps outnumber rooms), plus targets whose global base inputs remain
   // short. One successful assignment must not make the rest look covered.
+  const reserveForTarget = (target: ResourceConstant) =>
+    (isHubOnlyReserveCompound(target) ? hubOnlyTargetReserve : targetReserve) + (additionalDemands[target] ?? 0);
   const blockedTargetSet = new Set<ResourceConstant>();
   for (let i = 0; i < taggedSteps.length; i++) {
     if (assignedIndices.has(i)) continue;
     for (const target of taggedSteps[i].possibleTargets) {
-      if ((hubInventory[target] || 0) < targetReserve) {
+      if ((hubInventory[target] || 0) < reserveForTarget(target)) {
         blockedTargetSet.add(target);
       }
     }
   }
   for (const target of targetCompounds) {
-    if ((hubInventory[target] || 0) >= targetReserve) continue;
+    if ((hubInventory[target] || 0) >= reserveForTarget(target)) continue;
     if (
       chainResult.missingResources.length === 0
         ? chainResult.blocked
@@ -1437,6 +1469,10 @@ function assignStepToRoom(
       ledger[reagentA]!.totalAmount -= needed;
       ledger[reagentB]!.roomCommitments[roomName] -= needed;
       ledger[reagentB]!.totalAmount -= needed;
+      for (const reagent of [reagentA, reagentB]) {
+        const exported = ledger[reagent]?.exportableByRoom;
+        if (exported) exported[roomName] = Math.max(0, (exported[roomName] ?? 0) - needed);
+      }
       return {
         assignment: { roomName, product: step.product, targetAmount: needed, isHubRoom: roomName === hubRoomName },
         routes: [],
@@ -1470,7 +1506,7 @@ function assignStepToRoom(
       if (depGraph.wouldCreateCycle(roomName, from)) continue;
 
       if (remA > 0) {
-        const avail = ledger[reagentA]?.roomCommitments[from] ?? 0;
+        const avail = Math.min(ledger[reagentA]?.roomCommitments[from] ?? 0, ledger[reagentA]?.exportableByRoom?.[from] ?? Infinity);
         if (avail > 0) {
           const send = Math.min(avail, remA);
           routes.push({ fromRoom: from, toRoom: roomName, resource: reagentA, amount: send, fee: 0, isHubReagentDemand: isHubTarget });
@@ -1480,7 +1516,7 @@ function assignStepToRoom(
         }
       }
       if (remB > 0) {
-        const avail = ledger[reagentB]?.roomCommitments[from] ?? 0;
+        const avail = Math.min(ledger[reagentB]?.roomCommitments[from] ?? 0, ledger[reagentB]?.exportableByRoom?.[from] ?? Infinity);
         if (avail > 0) {
           const send = Math.min(avail, remB);
           routes.push({ fromRoom: from, toRoom: roomName, resource: reagentB, amount: send, fee: 0, isHubReagentDemand: isHubTarget });
@@ -1495,6 +1531,8 @@ function assignStepToRoom(
       for (const c of changes) {
         ledger[c.res]!.roomCommitments[c.room] -= c.amt;
         ledger[c.res]!.totalAmount -= c.amt;
+        const exported = ledger[c.res]?.exportableByRoom;
+        if (exported) exported[c.room] = Math.max(0, (exported[c.room] ?? 0) - c.amt);
       }
       for (const dep of newDeps) {
         depGraph.add(roomName, dep);
@@ -1672,7 +1710,7 @@ function getHubPlannerOwnershipHighWater(hubRoomName?: string): number {
     const ownership = roomCfg.plannerOwnership;
     if (!isStructurallyValidHubPlannerOwnership(ownership)) continue;
     if (hubRoomName !== undefined && ownership.hubRoomName !== hubRoomName) continue;
-    highWater = Math.max(highWater, Math.floor(roomCfg.plannerOwnership.revision));
+    highWater = Math.max(highWater, Math.floor(ownership.revision));
   }
   return highWater;
 }
@@ -2079,10 +2117,7 @@ function cancelStaleSynthesisRouteTasks(
       if (!countsResourceTransferTaskTowardDemand(task)) continue;
       if (supportsActiveSynthesisRouteDemand(task, activeDemand)) continue;
 
-      task.status = "cancelled";
-      task.updatedAt = Game.time;
-      task.lastError = "cancelled_by_replan";
-      cancelled++;
+      if (cancelAutomaticResourceTransferTaskForReplan(task.id)) cancelled++;
     }
   }
   return cancelled;
@@ -2095,6 +2130,8 @@ export function resupplyBusySynthesisRooms(
   transferAmounts: ResourceTransferTaskAmountIndex = createResourceTransferTaskAmountIndex(),
 ): string[] {
   const actions: string[] = [];
+  const hubSnapshot = collectResourceControlSnapshots().find(snapshot => snapshot.roomName === hubRoomName);
+  const plannedOutgoing = new Map<ResourceConstant, number>();
 
   const myRooms = getTickContextService().getMyRooms();
   const synthesisRooms = Memory.runtime?.synthesisControl?.rooms;
@@ -2124,13 +2161,15 @@ export function resupplyBusySynthesisRooms(
 
       const hubHas = hubInventory[rc] || 0;
       const hubOutgoing = transferAmounts.getOutgoing(hubRoomName, rc);
-      const hubExportable = Math.max(0, hubHas - hubOutgoing - reservePerRoom);
+      const hubExportable = hubSnapshot ? Math.max(0, Math.min(hubHas - reservePerRoom,
+        getResourceControlDonorAvailable(hubSnapshot, rc)) - hubOutgoing - (plannedOutgoing.get(rc) ?? 0)) : 0;
       if (hubExportable <= 0) continue;
 
       const amount = Math.min(needed, hubExportable);
       const reason = `synthesis:resupply:${rc}`;
       const result = createAutomaticResourceTransferTask(hubRoomName, room.name, rc, amount, reason);
       if (typeof result === "object" && result.ok) {
+        plannedOutgoing.set(rc, (plannedOutgoing.get(rc) ?? 0) + amount);
         actions.push(`resupply:${room.name}:${rc}=${amount}`);
       }
     }
@@ -2159,6 +2198,7 @@ export function wireDistributedSynthesis(
   transferAmounts: ResourceTransferTaskAmountIndex = createResourceTransferTaskAmountIndex(),
   additionalDemands: Partial<Record<ResourceConstant, number>> = {},
   precomputedPlan?: DistributedSynthesisPlan,
+  hubOnlyTargetReserve: number = hubReservePerCompound,
 ): boolean {
   if (precomputedPlan) {
     const precomputedViolations = getAssignmentInvariantViolations(
@@ -2200,6 +2240,7 @@ export function wireDistributedSynthesis(
     effectiveTargetReserve,
     transferAmounts,
     additionalDemands,
+    hubOnlyTargetReserve,
   );
 
   // Prepare the effective plan entirely in local values. Busy-room continuity
@@ -2374,7 +2415,7 @@ export function wireDistributedSynthesis(
   return true;
 }
 
-type HubRuntimeState = NonNullable<Memory["runtime"]>["hub"];
+type HubRuntimeState = NonNullable<NonNullable<Memory["runtime"]>["hub"]>;
 
 type HubPlanningAttemptResult =
   | {
@@ -2459,7 +2500,7 @@ export function runHubPlanner(): void {
       ? [cfg.hubRoomName]
       : ownedHubRoomNames;
     const cleanupCadence = Math.max(1, cfg?.planInterval || HUB_PLAN_INTERVAL);
-    const cleanupDue = cleanupHubRoomNames.length > 0 && Game.time % cleanupCadence === 0;
+    const cleanupDue = cleanupHubRoomNames.length > 0 && isDue("hubPlanner.cleanup", cleanupCadence);
     if (configObservation.changed || cleanupDue) {
       const disabledAttempt = beginHubProtectionAttempt(
         protectionRuntime,
@@ -2495,7 +2536,7 @@ export function runHubPlanner(): void {
     return;
   }
 
-  const onCadence = Game.time % (cfg.planInterval || 50) === 0;
+  const onCadence = isDue("hubPlanner.plan", cfg.planInterval || 50);
   if (
     !configObservation.changed &&
     !onCadence &&
@@ -2516,7 +2557,7 @@ export function runHubPlanner(): void {
   let failureReason = "hub_planning_incomplete";
 
   try {
-    const result = runHubPlanningAttempt(cfg, rt, attempt.attemptRevision);
+    const result = runHubPlanningAttempt({ ...cfg, hubRoomName: cfg.hubRoomName }, rt, attempt.attemptRevision);
     if ("reason" in result) {
       failureStatus = "blocked";
       failureReason = result.reason;
@@ -2569,7 +2610,7 @@ export function runHubPlanner(): void {
 }
 
 function blockHubPlanningAttempt(
-  cfg: NonNullable<Memory["cfg"]>["hub"],
+  cfg: NonNullable<NonNullable<Memory["cfg"]>["hub"]> & { hubRoomName: string },
   rt: HubRuntimeState,
   attemptRevision: number,
   reason: string,
@@ -2588,7 +2629,7 @@ function blockHubPlanningAttempt(
 }
 
 function runHubPlanningAttempt(
-  cfg: NonNullable<Memory["cfg"]>["hub"],
+  cfg: NonNullable<NonNullable<Memory["cfg"]>["hub"]> & { hubRoomName: string },
   rt: HubRuntimeState,
   attemptRevision: number,
 ): HubPlanningAttemptResult {
@@ -2663,25 +2704,32 @@ function runHubPlanningAttempt(
   }
 
   const hubReservePerCompound = cfg.hubReservePerCompound ?? HUB_RESERVE_PER_COMPOUND;
+  const hubOnlyTargetReserve = getHubOnlyReserve(cfg);
   const targetCompounds = cfg.targetCompounds?.length ? cfg.targetCompounds : HUB_TARGET_COMPOUNDS;
-  const satelliteDeficit = computeTotalSatelliteDeficit(cfg, targetCompounds, transferAmountsBeforeImports);
-  const chainTarget = hubReservePerCompound + satelliteDeficit;
+  const additionalProductionDemands = computeSatelliteDeficits(cfg, targetCompounds, transferAmountsBeforeImports);
   const nukerGhodiumDemand = getNukerGhodiumProductionDemand();
-  const additionalProductionDemands: Partial<Record<ResourceConstant, number>> =
-    nukerGhodiumDemand > 0
-      ? { [RESOURCE_GHODIUM]: nukerGhodiumDemand }
-      : {};
+  const hubSupplySnapshot = collectResourceControlSnapshots([RESOURCE_GHODIUM], [room])[0];
+  const hubGhodiumFloor = hubSupplySnapshot ? getResourceControlResourceFloor(hubSupplySnapshot, RESOURCE_GHODIUM) : 0;
+  if (nukerGhodiumDemand > 0) {
+    additionalProductionDemands[RESOURCE_GHODIUM] = (additionalProductionDemands[RESOURCE_GHODIUM] ?? 0) +
+      nukerGhodiumDemand + hubGhodiumFloor;
+  }
+
+  planHubImports(cfg, transferAmountsBeforeImports, hubInventory);
+  const transferAmountsAfterImports = createResourceTransferTaskAmountIndex();
+  // 本帧新建的 OH 补库也算覆盖，避免 fallback 再生产一份相同的储备。
+  for (const compound of targetCompounds.filter(isHubOnlyReserveCompound)) {
+    incomingResources[compound] = transferAmountsAfterImports.getIncoming(cfg.hubRoomName, compound);
+  }
 
   const result = planHubChains(
     hubInventory,
     incomingResources,
-    chainTarget,
+    hubReservePerCompound,
     targetCompounds,
     additionalProductionDemands,
+    hubOnlyTargetReserve,
   );
-
-  planHubImports(cfg, transferAmountsBeforeImports);
-  const transferAmountsAfterImports = createResourceTransferTaskAmountIndex();
 
   const distributedPreview = result.blocked
     ? planDistributedSynthesis(
@@ -2690,9 +2738,10 @@ function runHubPlanningAttempt(
         hubReservePerCompound,
         cfg.reservePerRoom ?? HUB_RESERVE_PER_ROOM,
         hubInventory,
-        chainTarget,
+        hubReservePerCompound,
         transferAmountsAfterImports,
         additionalProductionDemands,
+        hubOnlyTargetReserve,
       )
     : null;
   const distributedAssignments = distributedPreview?.dispatchAssignments ?? [];
@@ -2747,10 +2796,11 @@ function runHubPlanningAttempt(
       hubInventory,
       result.steps,
       cfg.distributedStorage,
-      chainTarget,
+      hubReservePerCompound,
       transferAmountsAfterImports,
       additionalProductionDemands,
       distributedPreview ?? undefined,
+      hubOnlyTargetReserve,
     );
 
     if (!distributed) {
@@ -2781,4 +2831,52 @@ function runHubPlanningAttempt(
         ? "distributed"
         : "fallback",
   };
+}
+
+
+export function cleanupHubRuntimeMemory(ownedRooms: ReadonlySet<string>): number {
+  const rt = Memory.runtime?.hub;
+  if (!rt) return 0;
+
+  const cfg = Memory.cfg?.hub;
+  if (!cfg?.enabled || !cfg.hubRoomName) return 0;
+
+  const hubRoom = Game.rooms[cfg.hubRoomName];
+  const roomLost = !hubRoom || !hubRoom.controller?.my;
+
+  if (roomLost) {
+    rt.status = "blocked";
+    rt.activeProduct = "";
+    rt.updatedAt = Game.time;
+  }
+
+  if (rt.lastPlanActions && rt.lastPlanActions.length > 20) {
+    rt.lastPlanActions = rt.lastPlanActions.slice(-20);
+  }
+
+  if (rt.missingResources && rt.missingResources.length > 20) {
+    rt.missingResources = rt.missingResources.slice(0, 20);
+  }
+
+  const ds = rt.distributedSynthesis;
+  if (ds) {
+    if (ds.dispatchAssignments && ds.dispatchAssignments.length > 100) {
+      ds.dispatchAssignments = ds.dispatchAssignments.slice(-100);
+    }
+    if (ds.routeDecisions && ds.routeDecisions.length > 100) {
+      ds.routeDecisions = ds.routeDecisions.slice(-100);
+    }
+    if (ds.progressEdges && ds.progressEdges.length > 100) {
+      ds.progressEdges = ds.progressEdges.slice(-100);
+    }
+    if (ds.roomCapabilities) {
+      for (const roomName of Object.keys(ds.roomCapabilities)) {
+        if (!ownedRooms.has(roomName)) {
+          delete ds.roomCapabilities[roomName];
+        }
+      }
+    }
+  }
+
+  return roomLost ? 1 : 0;
 }

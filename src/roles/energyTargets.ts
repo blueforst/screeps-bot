@@ -1,4 +1,8 @@
+import { skipSpawnRefill } from "@/runtime/spawnEnergy";
+import { executeTreasuryFencedTerminalCargo } from "@/runtime/treasuryTerminalCargo";
 import {
+  getAvailablePickupEnergy,
+  getPickupReservationClaimAmount,
   getPickupTargetEnergyAmount,
   getReservedPickupTarget,
   releasePickupReservation,
@@ -8,6 +12,7 @@ import { measureCreepDecision, measureCreepIntent } from "@/runtime/cpuPhaseProf
 import { isReceiverLink } from "@/runtime/linkControl";
 import { getProtoStorageContainer, getProtoControllerLinkContainer } from "@/runtime/roomPlannerConstruction";
 import { getTickContextService } from "@/runtime/runtimeServices";
+import { parseRoomWorkforceConfigIdentity } from "@/runtime/roomWorkforceIdentity";
 import { isSpawnActive } from "@/runtime/tickContext";
 import { getPowerCreepRoomEnergyPolicy } from "@/runtime/powerCreepControl";
 import { isPowerSpawnProcessingEnabledForRoom } from "@/runtime/powerSpawnControl";
@@ -62,6 +67,7 @@ export function getEnergyStoreTarget(creep: Creep, options: EnergyStoreTargetOpt
     const targetRoom = Game.rooms[roomName] || (creep.room.name === roomName ? creep.room : null);
     const myStructures = roomContext?.getMyStructures() || [];
     const powerCreepPolicy = getPowerCreepRoomEnergyPolicy(roomName);
+    const suppressSpawn = skipSpawnRefill(targetRoom) || powerCreepPolicy.suppressSpawnSupply;
 
     let bestSpawnOrExtension: AnyStoreStructure | null = null;
     let bestTower: AnyStoreStructure | null = null;
@@ -78,7 +84,7 @@ export function getEnergyStoreTarget(creep: Creep, options: EnergyStoreTargetOpt
       }
 
       if (structure.structureType === STRUCTURE_SPAWN || structure.structureType === STRUCTURE_EXTENSION) {
-        if (structure.structureType === STRUCTURE_SPAWN && powerCreepPolicy.suppressSpawnSupply) {
+        if (structure.structureType === STRUCTURE_SPAWN && suppressSpawn) {
           continue;
         }
         if (structure.structureType === STRUCTURE_EXTENSION && powerCreepPolicy.suppressExtensionSupply) {
@@ -154,12 +160,12 @@ export function getEnergyStoreTarget(creep: Creep, options: EnergyStoreTargetOpt
       return bestLab;
     }
 
-    if (includeStorage && targetRoom?.storage && !excludeSet.has(targetRoom.storage.id) &&
+    if (includeStorage && targetRoom?.storage && targetRoom.storage.store.getFreeCapacity(RESOURCE_ENERGY) > 0 && !excludeSet.has(targetRoom.storage.id) &&
       (!shouldRestrictToSafeZone(creep) || isPositionAllowedForCreep(creep, targetRoom.storage.pos))) {
       return targetRoom.storage;
     }
 
-    if (includeTerminal && targetRoom?.terminal && !excludeSet.has(targetRoom.terminal.id) &&
+    if (includeTerminal && targetRoom?.terminal && targetRoom.terminal.store.getFreeCapacity(RESOURCE_ENERGY) > 0 && !excludeSet.has(targetRoom.terminal.id) &&
       (!shouldRestrictToSafeZone(creep) || isPositionAllowedForCreep(creep, targetRoom.terminal.pos))) {
       return targetRoom.terminal;
     }
@@ -221,24 +227,66 @@ function getPreferredEnergyPickupCandidates(creep: Creep): EnergyPickupTarget[] 
       }))
       .filter((entry) => entry.amount > 0);
 
-    const hasRichCandidate = scored.some((entry) => entry.amount >= threshold);
-    return scored
-      .filter((entry) => !hasRichCandidate || entry.amount >= threshold)
-      .sort((left, right) => left.distance - right.distance)
-      .map((entry) => entry.target);
+    scored.sort((left, right) => Number(right.amount >= threshold) - Number(left.amount >= threshold) || left.distance - right.distance);
+    const first = scored[0];
+    const controller = creep.room.controller;
+    if (first && creep.memory.role === "worker" && controller?.my &&
+        creep.pos.getRangeTo(controller.pos) <= 3) {
+      // 满链发送 800 后接收端通常只有 776。允许一轮传输损耗，避免工人
+      // 绕过相邻接收链反复回仓。保留相邻掉落物优先级，并扣除他人预约。
+      const free = creep.store.getFreeCapacity(RESOURCE_ENERGY);
+      if (first.distance > 1 || first.target.id === creep.room.storage?.id) {
+        const minimum = Math.max(1, free - Math.ceil(free * LINK_LOSS_RATIO));
+        const link = scored.findIndex(({ target, distance }) => distance <= 1 &&
+          "structureType" in target && target.structureType === STRUCTURE_LINK &&
+          getAvailablePickupEnergy(creep, target) >= minimum);
+        if (link > 0) scored.unshift(...scored.splice(link, 1));
+      }
+      if (scored[0].distance > 1) {
+        const buffer = getProtoControllerLinkContainer(creep.room);
+        const index = buffer ? scored.findIndex(entry => entry.target.id === buffer.id && entry.distance <= 1) : -1;
+        if (buffer && index >= 0) {
+          // 就地取货和切换工作约两帧；远处往返还需两倍的移动距离。按可领取量比较。
+          const local = getAvailablePickupEnergy(creep, buffer);
+          const load = Math.min(free, first.amount);
+          if (local * first.distance > load) scored.unshift(...scored.splice(index, 1));
+        }
+      }
+    }
+    return scored.map(entry => entry.target);
   });
 }
 
-export function getPreferredEnergyPickupTarget(creep: Creep): EnergyPickupTarget | null {
-  const candidates = getPreferredEnergyPickupCandidates(creep);
-  return candidates.length > 0 ? candidates[0] : null;
+function getWorkerWithdrawalLimit(creep: Creep, free: number): number {
+  const ttl = creep.ticksToLive;
+  if (creep.memory.role !== "worker" || typeof creep.memory.configName !== "string" || ttl === undefined ||
+      !Number.isSafeInteger(ttl) || ttl < 1 || ttl > free || !creep.room.controller?.my ||
+      creep.pos.getRangeTo(creep.room.controller.pos) > 3) return free;
+  const identity = parseRoomWorkforceConfigIdentity(creep.memory.configName);
+  if (identity?.role !== "worker" || identity.roomName !== creep.room.name) return free;
+  // 本帧提取的能量下帧才能使用。无工地时，升级和修理每个有效 WORK 每帧最多消耗 1 能量。
+  if (ttl === 1) return 0;
+  const work = creep.getActiveBodyparts(WORK);
+  if (work <= 0) return 0;
+  const limit = work * (ttl - 1);
+  if (limit >= free) return free;
+  const room = getTickContextService().getRoomContext(creep.room);
+  return room && room.getConstructionSites().length === 0 ? limit : free;
 }
 
 export function pickupEnergyFromPreferredTarget(
   creep: Creep,
   moveOptions: MoveToTargetOptions = {},
 ): PickupResult {
-  const desiredAmount = creep.store.getFreeCapacity(RESOURCE_ENERGY) ?? 0;
+  const free = creep.store.getFreeCapacity(RESOURCE_ENERGY) ?? 0;
+  const limit = getWorkerWithdrawalLimit(creep, free);
+  if (limit === 0 && free > 0) {
+    releasePickupReservation(creep);
+    return { picked: false, outOfRange: false };
+  }
+  // 掉落物不能指定拾取量，墓碑和废墟也保留原回收策略。只有建筑取能缩小预约。
+  const reserve = (target: EnergyPickupTarget) =>
+    reservePickupTarget(creep, target, "structureType" in target ? limit : free);
 
   let sourceTarget = getReservedPickupTarget(creep) as EnergyPickupTarget | null;
   if (sourceTarget && shouldRestrictToSafeZone(creep) && !isPositionAllowedForCreep(creep, sourceTarget.pos)) {
@@ -246,7 +294,7 @@ export function pickupEnergyFromPreferredTarget(
     sourceTarget = null;
   }
 
-  if (sourceTarget && !reservePickupTarget(creep, sourceTarget, desiredAmount)) {
+  if (sourceTarget && !reserve(sourceTarget)) {
     releasePickupReservation(creep, sourceTarget.id);
     sourceTarget = null;
   }
@@ -254,7 +302,7 @@ export function pickupEnergyFromPreferredTarget(
   if (!sourceTarget) {
     const candidates = getPreferredEnergyPickupCandidates(creep);
     for (const candidate of candidates) {
-      if (reservePickupTarget(creep, candidate, desiredAmount)) {
+      if (reserve(candidate)) {
         sourceTarget = candidate;
         break;
       }
@@ -284,7 +332,12 @@ export function pickupEnergyFromPreferredTarget(
     return { picked: pickupCode === OK, outOfRange: false };
   }
 
-  const withdrawCode = measureCreepIntent(() => creep.withdraw(sourceTarget, RESOURCE_ENERGY));
+  const amount = getPickupReservationClaimAmount(creep, sourceTarget.id);
+  const nativeAmount = Math.min(free, sourceTarget.store.getUsedCapacity(RESOURCE_ENERGY));
+  const withdrawCode = amount > 0
+    ? measureCreepIntent(() => executeTreasuryFencedTerminalCargo(sourceTarget, () => amount < nativeAmount
+      ? creep.withdraw(sourceTarget, RESOURCE_ENERGY, amount) : creep.withdraw(sourceTarget, RESOURCE_ENERGY)))
+    : ERR_NOT_ENOUGH_RESOURCES;
   if (withdrawCode === ERR_NOT_IN_RANGE) {
     moveToTarget(creep, sourceTarget, 1, moveOptions);
     return { picked: false, outOfRange: true };

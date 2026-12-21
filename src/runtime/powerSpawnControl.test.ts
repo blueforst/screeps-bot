@@ -6,6 +6,9 @@ import {
   POWER_SPAWN_HIGH_WATER_RATIO,
   runPowerSpawnControl,
 } from "@/runtime/powerSpawnControl";
+import * as powerDistribution from "@/runtime/powerDistribution";
+import { resetRuntimeServices } from "@mock/movement";
+import { resetRuntimeIsolationForTest } from "@/runtime/runtimeIsolation";
 
 type MutableStore = StoreDefinition & {
   set(resource: ResourceConstant, amount: number): void;
@@ -109,6 +112,17 @@ describe("powerSpawnControl", () => {
 
   beforeEach(() => {
     resetScenarioState();
+  });
+
+  it("补能不得穿透 storage 的 energyFloor", () => {
+    const { room, storage } = createScenario();
+    (storage.store as MutableStore).set(RESOURCE_ENERGY, 120_123);
+    runPowerSpawnControl();
+    expect(listCarrierTasksByRoom(room.name)[0].steps.find(step => step.resource === RESOURCE_ENERGY)?.amount).toBe(123);
+    (storage.store as MutableStore).set(RESOURCE_ENERGY, 120_000);
+    Game.time += 1;
+    runPowerSpawnControl();
+    expect(listCarrierTasksByRoom(room.name)[0].steps.some(step => step.resource === RESOURCE_ENERGY)).toBe(false);
   });
 
   it("覆盖所有合格房间的专用补给、自动加工和多房并行", () => {
@@ -219,5 +233,37 @@ describe("powerSpawnControl", () => {
     runPowerSpawnControl();
 
     expect(listCarrierTasksByRoom(removed.room.name)).toHaveLength(0);
+  });
+
+  it("单房输入失败保留旧补给，健康房继续参与分配，恢复后重新纳入", () => {
+    resetRuntimeServices(); resetRuntimeIsolationForTest();
+    const bad = createScenario({ roomName: "W1N1", power: 1, energy: 50 });
+    const good = createScenario({ roomName: "W2N2", power: 1, energy: 50 });
+    const distribution = jest.spyOn(powerDistribution, "runPowerDistribution").mockImplementation(() => undefined);
+    try {
+      runPowerSpawnControl();
+      const oldTasks = JSON.stringify(listCarrierTasksByRoom(bad.room.name));
+      expect(listCarrierTasksByRoom(bad.room.name)).toHaveLength(1);
+      expect(distribution).toHaveBeenCalledTimes(1);
+      distribution.mockClear();
+      const oldFind = bad.room.find;
+      bad.room.find = jest.fn(() => { throw new Error("power spawn input unavailable"); });
+      good.powerSpawnStore.set(RESOURCE_POWER, 100);
+      good.powerSpawnStore.set(RESOURCE_ENERGY, 5000);
+      Game.time++; resetRuntimeServices();
+
+      expect(() => runPowerSpawnControl()).not.toThrow();
+      expect(JSON.stringify(listCarrierTasksByRoom(bad.room.name))).toBe(oldTasks);
+      expect(bad.powerSpawn.processPower).toHaveBeenCalledTimes(1);
+      expect(good.powerSpawn.processPower).toHaveBeenCalledTimes(2);
+      expect(listCarrierTasksByRoom(good.room.name)).toHaveLength(0);
+      expect(distribution).toHaveBeenCalledWith([good.room], expect.any(Map), { unavailableRooms: [bad.room.name] });
+
+      bad.room.find = oldFind;
+      Game.time++; resetRuntimeServices();
+      runPowerSpawnControl();
+      expect(bad.powerSpawn.processPower).toHaveBeenCalledTimes(2);
+      expect(distribution).toHaveBeenCalledTimes(2);
+    } finally { distribution.mockRestore(); resetRuntimeIsolationForTest(); }
   });
 });

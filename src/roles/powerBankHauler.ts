@@ -1,9 +1,14 @@
+import { retireCreep } from "@/runtime/retirement";
+import { issueMove } from "@/movement/traffic";
+import { executeTreasuryFencedTerminalCargo } from "@/runtime/treasuryTerminalCargo";
 import { moveToTarget, moveToTargetRoom } from "@/roles/shared";
-import { POWER_BANK_STATUS, isPowerBankPatrolRoom } from "@/runtime/powerBankConstants";
+import { POWER_BANK_STATUS, isPowerBankSearchRoom } from "@/runtime/powerBankConstants";
 import { measureCreepIntent } from "@/runtime/cpuPhaseProfiler";
 import { getCreepMovementState } from "@/movement/creepState";
 import { getPositionAtDirection } from "@/movement/common";
 import { findMyCreepAt } from "@/movement/traffic";
+import { getPowerBankEncodedRouteBetween } from "@/roles/powerBankCombatPair";
+import { getPowerBankOwnedAvoidRooms, powerBankTransitOptions } from "@/runtime/powerBankTransit";
 import type { RoleFactory } from "@/types/system";
 
 const HAULING_EMPTY_CONFIRM_TICKS = 100;
@@ -62,8 +67,9 @@ function getTargetRoomName(creep: Creep, targetRoom?: string): string | undefine
 }
 
 function getTaskEncodedRoute(task: PowerBankHaulerTask | null, fallback?: string): string | undefined {
-  if (!task?.routeRooms || task.routeRooms.length === 0) return fallback;
-  const rooms = task.routeRooms.filter((roomName) => typeof roomName === "string" && roomName.length > 0);
+  const rooms = (task?.routeRooms?.length ? task.routeRooms : fallback?.split("|") ?? []).filter((roomName) => typeof roomName === "string" && roomName.length > 0);
+  const owned = new Set(getPowerBankOwnedAvoidRooms());
+  if (rooms.some((roomName) => owned.has(roomName))) return undefined;
   return rooms.length > 0 ? rooms.join("|") : fallback;
 }
 
@@ -176,29 +182,10 @@ function waitAwayFromBank(creep: Creep, bankPos: { x: number; y: number }): void
     dir = TOP_LEFT as DirectionConstant;
   }
 
-  const targetPos = getPositionAtDirection(creep.pos, dir);
-  if (!targetPos) {
-    return;
-  }
-
-  if (!isPowerBankHaulerAt(targetPos, creep.name)) {
-    // Tactical directional move — not destination pathfinding
-    measureCreepIntent(() => creep.move(dir!));
-    return;
-  }
-
-  const [sideA, sideB] = getSideDirections(dir!);
-  const sideAPos = getPositionAtDirection(creep.pos, sideA);
-  if (sideAPos && isWalkableTile(sideAPos) && !isPowerBankHaulerAt(sideAPos, creep.name)) {
-    // Tactical directional move — not destination pathfinding
-    measureCreepIntent(() => creep.move(sideA));
-    return;
-  }
-
-  const sideBPos = getPositionAtDirection(creep.pos, sideB);
-  if (sideBPos && isWalkableTile(sideBPos) && !isPowerBankHaulerAt(sideBPos, creep.name)) {
-    // Tactical directional move — not destination pathfinding
-    measureCreepIntent(() => creep.move(sideB));
+  for (const direction of [dir, ...getSideDirections(dir)]) {
+    const next = getPositionAtDirection(creep.pos, direction);
+    if (!next || isExitCoordinate(next.x, next.y) || !isWalkableTile(next) || isPowerBankHaulerAt(next, creep.name)) continue;
+    issueMove(creep, direction);
     return;
   }
 }
@@ -305,6 +292,7 @@ function getPreferredDeliveryStructure(room: Room): StructureTerminal | Structur
 
 function getTaskDangerRooms(task: PowerBankHaulerTask | null): string[] {
   const dangerous = new Set<string>([
+    ...getPowerBankOwnedAvoidRooms(),
     ...(task?.avoidRooms ?? []),
     ...(task?.dangerousRooms ?? []),
     ...(task?.routeDangerRooms ?? []),
@@ -456,7 +444,19 @@ function recordDeliveredPower(task: PowerBankHaulerTask | null, amount: number):
   task.lastProgressAt = Game.time;
 }
 
+/** 原生 OK 只是提交；下一 tick 根据实际 cargo 减少确认，不重复计数。 */
+function settlePowerTransfer(creep: Creep): void {
+  const memory = creep.memory as PowerBankHaulerRuntimeMemory, pending = memory.powerBankPendingTransfer;
+  if (!pending || pending.tick === Game.time) return;
+  if (pending.tick > Game.time) { delete memory.powerBankPendingTransfer; return; }
+  const delivered = Math.min(pending.amount, Math.max(0, pending.before - getPowerUsed(creep)));
+  recordDeliveredPower((Memory.data?.powerBankHarvest?.[pending.taskId] as PowerBankHaulerTask | undefined) ?? null, delivered);
+  delete memory.powerBankPendingTransfer;
+}
+
 function deliverPower(creep: Creep, fallbackEncodedRoute?: string): boolean {
+  settlePowerTransfer(creep);
+  if ((creep.memory as PowerBankHaulerRuntimeMemory).powerBankPendingTransfer?.tick === Game.time) return false;
   const task = getTaskForCreep(creep);
   const power = getPowerUsed(creep);
   if (power <= 0) return true;
@@ -472,11 +472,12 @@ function deliverPower(creep: Creep, fallbackEncodedRoute?: string): boolean {
     // journey to source when a test/old runtime snapshot has no source vision.
     const sourceRoom = getSourceRoomName(creep);
     if (!Game.rooms[sourceRoom] && creep.room.name !== sourceRoom) {
-      moveToTargetRoom(creep, sourceRoom, getTaskEncodedRoute(task, fallbackEncodedRoute), {
-        travelRange: 3,
+      const route = getPowerBankEncodedRouteBetween(task, creep.room.name, sourceRoom, fallbackEncodedRoute);
+      moveToTargetRoom(creep, sourceRoom, route, powerBankTransitOptions(creep, {
+        profile: "travel",
         reusePath: 10,
         avoidRooms: getTaskDangerRooms(task),
-      });
+      }));
       return false;
     }
 
@@ -490,13 +491,13 @@ function deliverPower(creep: Creep, fallbackEncodedRoute?: string): boolean {
   if (creep.room.name !== candidate.roomName) {
     const sourceRoom = getSourceRoomName(creep);
     const encodedRoute = candidate.roomName === sourceRoom
-      ? getTaskEncodedRoute(task, fallbackEncodedRoute)
+      ? getPowerBankEncodedRouteBetween(task, creep.room.name, sourceRoom, fallbackEncodedRoute)
       : undefined;
-    moveToTargetRoom(creep, candidate.roomName, encodedRoute, {
-      travelRange: 3,
+    moveToTargetRoom(creep, candidate.roomName, encodedRoute, powerBankTransitOptions(creep, {
+      profile: "travel",
       reusePath: 10,
       avoidRooms: getTaskDangerRooms(task),
-    });
+    }));
     return false;
   }
 
@@ -506,12 +507,12 @@ function deliverPower(creep: Creep, fallbackEncodedRoute?: string): boolean {
     reportDeliveryBlocker(creep, task, "capacity");
     return false;
   }
-  const code = measureCreepIntent(() => creep.transfer(candidate.target, resource, transferable));
+  const code = measureCreepIntent(() => executeTreasuryFencedTerminalCargo(candidate.target, () => creep.transfer(candidate.target, resource, transferable)));
   if (code === ERR_NOT_IN_RANGE) {
     moveToTarget(creep, candidate.target);
   } else if (code === OK) {
     reserveDeliveryHeadroom(candidate.target, transferable);
-    recordDeliveredPower(task, transferable);
+    if (task) memory.powerBankPendingTransfer = { tick: Game.time, before: power, amount: transferable, taskId: task.id };
     clearDeliveryBlocker(creep, task);
   }
 
@@ -522,8 +523,8 @@ function deliverPower(creep: Creep, fallbackEncodedRoute?: string): boolean {
 }
 
 function retireIfEmpty(creep: Creep): boolean {
-  if (getPowerUsed(creep) > 0) return false;
-  creep.suicide();
+  if (getPowerUsed(creep) > 0 || (creep.memory as PowerBankHaulerRuntimeMemory).powerBankPendingTransfer) return false;
+  retireCreep(creep, { owner: "powerBank", mode: "suicide" });
   return true;
 }
 
@@ -537,7 +538,7 @@ function salvagePower(creep: Creep, targetRoom?: string, encodedRouteRooms?: str
     return true;
   }
 
-  if (!isPowerBankPatrolRoom(resolvedTargetRoom)) {
+  if (!isPowerBankSearchRoom(resolvedTargetRoom)) {
     return true;
   }
 
@@ -546,7 +547,7 @@ function salvagePower(creep: Creep, targetRoom?: string, encodedRouteRooms?: str
   }
 
   if (creep.room.name !== resolvedTargetRoom) {
-    moveToTargetRoom(creep, resolvedTargetRoom, encodedRouteRooms, { travelRange: 3, reusePath: 10 });
+    moveToTargetRoom(creep, resolvedTargetRoom, getTaskEncodedRoute(null, encodedRouteRooms), powerBankTransitOptions(creep, { profile: "travel", reusePath: 10 }));
     return false;
   }
 
@@ -574,6 +575,7 @@ function salvagePower(creep: Creep, targetRoom?: string, encodedRouteRooms?: str
 
 export const powerBankHaulerRole: RoleFactory = (targetRoom?: string, encodedRouteRooms?: string) => ({
   prepare: (creep): boolean => {
+    settlePowerTransfer(creep);
     // Haulers are task-bound — skip generic energy assignments
     const task = getTaskForCreep(creep);
     if (!task) {
@@ -593,6 +595,7 @@ export const powerBankHaulerRole: RoleFactory = (targetRoom?: string, encodedRou
   },
 
   source: (creep): boolean => {
+    settlePowerTransfer(creep);
     const task = getTaskForCreep(creep);
 
     // No task — salvage dropped power for aborted/replaced squads.
@@ -612,11 +615,11 @@ export const powerBankHaulerRole: RoleFactory = (targetRoom?: string, encodedRou
 
     // Travel to target room
     if (targetRoom && creep.room.name !== targetRoom) {
-      moveToTargetRoom(creep, targetRoom, getTaskEncodedRoute(task, encodedRouteRooms), {
-        travelRange: 3,
+      moveToTargetRoom(creep, targetRoom, getTaskEncodedRoute(task, encodedRouteRooms), powerBankTransitOptions(creep, {
+        profile: "travel",
         reusePath: 10,
         avoidRooms: getTaskDangerRooms(task),
-      });
+      }));
       return false;
     }
 
@@ -660,6 +663,7 @@ export const powerBankHaulerRole: RoleFactory = (targetRoom?: string, encodedRou
   },
 
   target: (creep): boolean => {
+    settlePowerTransfer(creep);
     // Deliver held power to source room
     if (getPowerUsed(creep) > 0) {
       return deliverPower(creep, encodedRouteRooms);
@@ -679,15 +683,15 @@ export const powerBankHaulerRole: RoleFactory = (targetRoom?: string, encodedRou
       }
 
       if (creep.room.name !== targetRoom) {
-        moveToTargetRoom(creep, targetRoom, getTaskEncodedRoute(task, encodedRouteRooms), {
-          travelRange: 3,
+        moveToTargetRoom(creep, targetRoom, getTaskEncodedRoute(task, encodedRouteRooms), powerBankTransitOptions(creep, {
+          profile: "travel",
           reusePath: 10,
           avoidRooms: getTaskDangerRooms(task),
-        });
+        }));
         return false;
       }
       // Switch back to source phase
-      return false;
+      return true;
     }
 
     return true;

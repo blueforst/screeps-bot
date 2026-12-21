@@ -1,9 +1,15 @@
+import { getPowerCreepRoomEnergyPolicy } from "@/runtime/powerCreepControl";
+import { skipSpawnRefill } from "@/runtime/spawnEnergy";
+import { resolveRoomEnergyPolicyForRoom } from "@/runtime/roomEnergyPolicy";
+import { retireCreep } from "@/runtime/retirement";
+import { refreshCarrierCargoActor } from "@/runtime/carrierCargo";
 import type { RoleFactory } from "@/types/system";
 import {
   getEnergyStoreTarget,
   isDroppedResourceTarget,
 } from "@/roles/energyTargets";
 import { moveToTarget } from "@/roles/shared";
+import { isWalkableStructure } from "@/movement/common";
 import { measureCreepDecision, measureCreepIntent } from "@/runtime/cpuPhaseProfiler";
 import {
   ensureCreepAssignmentState,
@@ -40,13 +46,23 @@ import {
   type CarrierDispatchRef,
 } from "@/runtime/dispatchOwnership/ref";
 import { hasSharedStorageControllerLinkCluster, isStorageReceiverLink } from "@/runtime/linkControl";
-import { getPlannedStoragePos, getPlannedControllerLinkPos, getProtoStorageContainer, getProtoControllerLinkContainer } from "@/runtime/roomPlannerConstruction";
+import {
+  getPlannedStoragePos,
+  getPlannedControllerLinkPos,
+  getProtoStorageContainer,
+  getProtoControllerLinkContainer,
+} from "@/runtime/roomPlannerConstruction";
 import { getCreepConfigService, getTickContextService } from "@/runtime/runtimeServices";
 import { isPositionAllowedForCreep, shouldRestrictToSafeZone } from "@/runtime/safeZoneHelpers";
 import { hasTerminalActionClaim } from "@/runtime/marketActionArbiter";
 import {
+  isTerminalCargoBlocked as terminalHeldForTreasuryT1,
+  executeTreasuryFencedTerminalCargo,
+} from "@/runtime/treasuryTerminalCargo";
+import {
   claimTerminalAmountOutsideMarketSaleExposure,
   getTerminalAmountOutsideMarketSaleExposure,
+  getMarketSaleTerminalExposure,
 } from "@/runtime/marketSaleExposure";
 import {
   noteTerminalBootstrapRecoveryPickup,
@@ -54,10 +70,18 @@ import {
 } from "@/runtime/terminalBootstrapRecovery";
 import {
   claimLocalCarrierDestinationCapacity,
+  claimLocalCarrierReturnCapacity,
   getLocalCarrierDestinationAvailableAmount,
   type LocalCarrierDestinationCapacityClaim,
 } from "@/runtime/localCarrierDestinationCapacity";
 import { isSpawnActive } from "@/runtime/tickContext";
+import {
+  getTerminalFeedRemainingTarget,
+  noteTerminalFeedAcceptedDelivery,
+  noteTerminalFeedAcceptedPickup,
+  readTerminalFeedTargetAmount,
+  revalidateTerminalFeedSnapshotTarget,
+} from "@/runtime/terminalFeedTarget";
 
 type CarrierPickupTarget = Resource | StructureContainer | StructureLink | StructureStorage | StructureTerminal | Tombstone | Ruin;
 type DeadStorePickupTarget = Tombstone | Ruin;
@@ -69,12 +93,16 @@ const RESOURCE_CONTROL_TERMINAL_PRELOAD_PRODUCER = "resourceControl:preload";
 const MIN_CARRIER_DROPPED_RESOURCE_PICKUP_AMOUNT = 50;
 
 interface CarrierPickupOptions {
+  receiverLinksOnly?: boolean;
   includeStorage?: boolean;
   includeProtoStorage?: boolean;
   includeTerminal?: boolean;
   terminalEnergyReserve?: number;
   terminalBootstrapRoomName?: string;
 }
+
+const receiverLinkPickupTicks = new WeakMap<Creep, number>();
+const receiverLinkFlushOwners = new Set<string>();
 
 function isTerminalPickupEnabledForRoom(roomName: string): boolean {
   const configRooms = Memory.cfg?.energyPickup?.terminalPickupRooms;
@@ -134,17 +162,19 @@ function reserveCarrierPickupTarget(
       );
 }
 
-function getStoredResources(store: StoreDefinition): ResourceConstant[] {
-  return (Object.keys(store) as ResourceConstant[]).filter((resource) => store.getUsedCapacity(resource) > 0);
-}
-
-function getBestStoredResource(target: DeadStorePickupTarget): ResourceConstant | null {
-  const resources = getStoredResources(target.store);
-  if (resources.length === 0) {
-    return null;
+function getBestStoredResource(target: DeadStorePickupTarget, creep: Creep): ResourceConstant | null {
+  // 单次循环取存量最大的资源；平局保留 Object.keys 的首个（与原稳定排序一致）。
+  let best: ResourceConstant | null = null;
+  let bestAmount = 0;
+  for (const resource of Object.keys(target.store) as ResourceConstant[]) {
+    if (resource !== RESOURCE_ENERGY && !getSynthesisCleanupDeliveryTarget(creep, resource)) continue;
+    const amount = (target.store.getUsedCapacity(resource) ?? 0);
+    if (amount > bestAmount) {
+      best = resource;
+      bestAmount = amount;
+    }
   }
-
-  return resources.sort((left, right) => target.store.getUsedCapacity(right) - target.store.getUsedCapacity(left))[0];
+  return best;
 }
 
 function isTombstonePickupTarget(target: Resource | AnyStoreStructure | Tombstone | Ruin): target is Tombstone {
@@ -162,7 +192,7 @@ function isControllerAdjacentLink(link: StructureLink): boolean {
 
 function isDroppedAtPlannedStoragePos(resource: Resource): boolean {
   const room = resource.room;
-  if (room.storage) return false;
+  if (!room || room.storage) return false;
   const plannedPos = getPlannedStoragePos(room);
   return !!plannedPos && resource.pos.isEqualTo(plannedPos);
 }
@@ -242,7 +272,9 @@ function getWeightedCarrierPickupCandidates(creep: Creep, options?: CarrierPicku
         ? [creep.room.terminal]
         : [];
 
-    const candidates: CarrierPickupTarget[] = [...dropped, ...structures, ...tombstones, ...ruins, ...storage, ...terminal];
+    const candidates: CarrierPickupTarget[] = options?.receiverLinksOnly
+      ? structures.filter(s => s.structureType === STRUCTURE_LINK && s.store.getUsedCapacity(RESOURCE_ENERGY) >= (s.store.getCapacity(RESOURCE_ENERGY) ?? 800) / 2)
+      : [...dropped, ...structures, ...tombstones, ...ruins, ...storage, ...terminal];
     if (candidates.length === 0) {
       return [];
     }
@@ -280,6 +312,7 @@ function isCarrierPickupTarget(
   target: Resource | AnyStoreStructure | Tombstone | Ruin,
   options?: CarrierPickupOptions,
 ): target is CarrierPickupTarget {
+  if (options?.receiverLinksOnly && (!("structureType" in target) || target.structureType !== STRUCTURE_LINK)) return false;
   if (isDroppedResourceTarget(target)) {
     return shouldCarrierPickUpDroppedResource(creep, target);
   }
@@ -402,38 +435,21 @@ function pickupEnergyForCarrier(creep: Creep, options?: CarrierPickupOptions): {
     return { picked: pickupCode === OK, outOfRange: false };
   }
 
-  if (isTombstonePickupTarget(sourceTarget)) {
-    const withdrawCode = measureCreepIntent(() => creep.withdraw(sourceTarget, RESOURCE_ENERGY));
-    if (withdrawCode === ERR_NOT_IN_RANGE) {
-      moveToTarget(creep, sourceTarget);
-      return { picked: false, outOfRange: true };
-    }
-
-    if (withdrawCode === ERR_NOT_ENOUGH_RESOURCES || withdrawCode === ERR_INVALID_TARGET) {
-      releasePickupReservation(creep, sourceTarget.id);
-      return { picked: false, outOfRange: false };
-    }
-
-    return { picked: withdrawCode === OK, outOfRange: false };
-  }
-
   let exposureClaim:
     | ReturnType<typeof claimTerminalAmountOutsideMarketSaleExposure>
     | undefined;
   let withdrawCode: ScreepsReturnCode;
   try {
     withdrawCode = measureCreepIntent(() => {
+      const claimed = Math.min(desiredAmount, getPickupReservationClaimAmount(creep, sourceTarget.id));
+      if (claimed <= 0) return ERR_NOT_ENOUGH_RESOURCES;
       if ("structureType" in sourceTarget && sourceTarget.structureType === STRUCTURE_TERMINAL) {
+        if (terminalHeldForTreasuryT1(sourceTarget)) return ERR_BUSY;
         const roomName = sourceTarget.room?.name || creep.room.name;
         if (hasTerminalActionClaim(roomName)) return ERR_BUSY;
-        const claimAmount = getPickupReservationClaimAmount(
-          creep,
-          sourceTarget.id,
-        );
         const amount = Math.min(
-          creep.store.getFreeCapacity(RESOURCE_ENERGY) ?? 0,
+          claimed,
           getCarrierPickupAmount(sourceTarget, roomName, options),
-          claimAmount,
         );
         if (amount <= 0) return ERR_NOT_ENOUGH_RESOURCES;
         exposureClaim = claimTerminalAmountOutsideMarketSaleExposure(
@@ -443,13 +459,15 @@ function pickupEnergyForCarrier(creep: Creep, options?: CarrierPickupOptions): {
           roomName,
         ) || undefined;
         if (!exposureClaim) return ERR_NOT_ENOUGH_RESOURCES;
-        return creep.withdraw(
+        const claimedAmount = exposureClaim.amount;
+        return executeTreasuryFencedTerminalCargo(sourceTarget, () => creep.withdraw(
           sourceTarget,
           RESOURCE_ENERGY,
-          exposureClaim.amount,
-        );
+          claimedAmount,
+        ));
       }
-      return creep.withdraw(sourceTarget, RESOURCE_ENERGY);
+      const nativeAmount = Math.min(desiredAmount, sourceTarget.store.getUsedCapacity(RESOURCE_ENERGY));
+      return claimed < nativeAmount ? creep.withdraw(sourceTarget, RESOURCE_ENERGY, claimed) : creep.withdraw(sourceTarget, RESOURCE_ENERGY);
     });
   } catch (error) {
     exposureClaim?.release();
@@ -572,6 +590,16 @@ function getPlannedDeliveryTarget(creep: Creep): AnyStoreStructure | null {
   }
 
   const structureTarget = plannedTarget as AnyStoreStructure;
+  if (isSpawnOrExtensionTarget(structureTarget)) {
+    const policy = getPowerCreepRoomEnergyPolicy(getAssignedCarrierRoomName(creep));
+    const suppressed = structureTarget.structureType === STRUCTURE_SPAWN
+      ? policy.suppressSpawnSupply || skipSpawnRefill(getAssignedCarrierRoom(creep))
+      : policy.suppressExtensionSupply;
+    if (suppressed) {
+      clearPostTransferPlan(creep);
+      return null;
+    }
+  }
   if (structureTarget.store.getFreeCapacity(RESOURCE_ENERGY) <= 0) {
     clearPostTransferPlan(creep);
     return null;
@@ -590,6 +618,7 @@ function hasNewerLiveReplacement(creep: Creep): boolean {
     (candidate) =>
       candidate.name !== creep.name &&
       candidate.memory.configName === configName &&
+      typeof candidate.ticksToLive === "number" && typeof creep.ticksToLive === "number" &&
       candidate.ticksToLive > creep.ticksToLive,
   );
 }
@@ -626,6 +655,11 @@ function clearSynthesisCarrierPendingSnapshot(
   delete state.synthesisCarrierPendingResource;
   delete state.synthesisCarrierPendingTaskType;
   delete state.synthesisCarrierPendingTaskRef;
+  delete state.synthesisCarrierPendingDestinationTargetAmount;
+  delete state.synthesisCarrierPendingBoundResourceTransferTaskId;
+  delete state.synthesisCarrierPendingBoundResourceTransferTaskIdentity;
+  delete state.synthesisCarrierPendingReturnToId;
+  delete state.synthesisCarrierPendingReturnStartedAt;
 }
 
 function releaseSynthesisCarrierTaskBinding(creep: Creep): void {
@@ -705,19 +739,25 @@ function getCarrierTaskStepSourceAmount(
   const from = resolveTaskStructure(step.fromId);
   if (!from) return 0;
   if (from.structureType === STRUCTURE_TERMINAL) {
-    return getTerminalAmountOutsideMarketSaleExposure(
+    const roomName = from.room?.name || from.pos?.roomName || fallbackRoomName;
+    const available = getTerminalAmountOutsideMarketSaleExposure(
       from,
       step.resource,
-      from.room?.name || from.pos?.roomName || fallbackRoomName,
+      roomName,
     );
+    if (step.sourceFloorAmount === undefined) return available;
+    if (!Number.isSafeInteger(step.sourceFloorAmount) || step.sourceFloorAmount < 0) return 0;
+    const exposure = roomName ? getMarketSaleTerminalExposure(roomName, step.resource).reservedAmount : 0;
+    return Math.max(0, available - Math.max(0, step.sourceFloorAmount - exposure));
   }
-  return from.store.getUsedCapacity(step.resource);
+  return (from.store.getUsedCapacity(step.resource) ?? 0);
 }
 
 function isCarrierTaskStepRunnable(
   step: CarrierTaskStep,
   fallbackRoomName?: string,
   taskType?: CarrierTask["type"],
+  task?: CarrierTask,
 ): boolean {
   const from = resolveTaskStructure(step.fromId);
   const to = resolveTaskStructure(step.toId);
@@ -728,45 +768,56 @@ function isCarrierTaskStepRunnable(
     return false;
   }
   const targetFree = taskType === "terminal_offload"
-    ? getLocalCarrierDestinationAvailableAmount(to, step.resource)
-    : to.store.getFreeCapacity(step.resource);
+    ? Math.max(0, getLocalCarrierDestinationAvailableAmount(to, step.resource) - (step.destinationFreeCapacityFloor ?? 0))
+    : (to.store.getFreeCapacity(step.resource) ?? 0);
   if (targetFree <= 0) {
     return false;
   }
+  if (taskType === "terminal_offload" && step.destinationTargetAmount !== undefined &&
+      getTerminalFeedRemainingTarget(to, step.resource, step.destinationTargetAmount) <= 0) return false;
+  const feedTarget = task ? readTerminalFeedTargetAmount(task, step) : undefined;
+  if (feedTarget !== undefined && getTerminalFeedRemainingTarget(to, step.resource, feedTarget) <= 0) return false;
   return true;
 }
 
 function selectPickupStep(task: CarrierTask, creep: Creep): CarrierTaskStep | null {
+  // 单次循环维护最近的可取步骤；平局保留 steps 原顺序（与原稳定排序一致）。
   const assignedRoomName = getAssignedCarrierRoomName(creep);
-  const candidates = task.steps
-    .filter((step) =>
-      isCarrierTaskStepRunnable(step, assignedRoomName, task.type),
-    )
-    .sort((left, right) => {
-      const leftFrom = resolveTaskStructure(left.fromId);
-      const rightFrom = resolveTaskStructure(right.fromId);
-      const leftRange = leftFrom ? creep.pos.getRangeTo(leftFrom.pos) : 99;
-      const rightRange = rightFrom ? creep.pos.getRangeTo(rightFrom.pos) : 99;
-      return leftRange - rightRange;
-    });
-  return candidates.length > 0 ? candidates[0] : null;
+  let best: CarrierTaskStep | null = null;
+  let bestRange = Infinity;
+  for (const step of task.steps) {
+    if (!isCarrierTaskStepRunnable(step, assignedRoomName, task.type, task)) {
+      continue;
+    }
+    const from = resolveTaskStructure(step.fromId);
+    const range = from ? creep.pos.getRangeTo(from.pos) : 99;
+    if (range < bestRange) {
+      best = step;
+      bestRange = range;
+    }
+  }
+  return best;
 }
 
 function selectDeliveryStep(task: CarrierTask, creep: Creep): CarrierTaskStep | null {
-  const candidates = task.steps
-    .filter((step) => creep.store.getUsedCapacity(step.resource) > 0)
-    .filter((step) => {
-      const to = resolveTaskStructure(step.toId);
-      return !!to && to.store.getFreeCapacity(step.resource) > 0;
-    })
-    .sort((left, right) => {
-      const leftTo = resolveTaskStructure(left.toId);
-      const rightTo = resolveTaskStructure(right.toId);
-      const leftRange = leftTo ? creep.pos.getRangeTo(leftTo.pos) : 99;
-      const rightRange = rightTo ? creep.pos.getRangeTo(rightTo.pos) : 99;
-      return leftRange - rightRange;
-    });
-  return candidates.length > 0 ? candidates[0] : null;
+  // 单次循环维护最近的可送步骤；平局保留 steps 原顺序（与原稳定排序一致）。
+  let best: CarrierTaskStep | null = null;
+  let bestRange = Infinity;
+  for (const step of task.steps) {
+    if (creep.store.getUsedCapacity(step.resource) <= 0) {
+      continue;
+    }
+    const to = resolveTaskStructure(step.toId);
+    if (!to || (to.store.getFreeCapacity(step.resource) ?? 0) <= 0) {
+      continue;
+    }
+    const range = creep.pos.getRangeTo(to.pos);
+    if (range < bestRange) {
+      best = step;
+      bestRange = range;
+    }
+  }
+  return best;
 }
 
 function isCarrierTaskRunnable(
@@ -774,7 +825,7 @@ function isCarrierTaskRunnable(
   roomName?: string,
 ): boolean {
   return task.steps.some((step) =>
-    isCarrierTaskStepRunnable(step, roomName, task.type),
+    isCarrierTaskStepRunnable(step, roomName, task.type, task),
   );
 }
 
@@ -844,6 +895,11 @@ function isResourceControlTerminalPreloadTask(task: CarrierTask): boolean {
 function isCapacityReliefTerminalPreloadTask(task: CarrierTask): boolean {
   return isResourceControlTerminalPreloadTask(task) &&
     task.dispatchClass === "capacity_relief";
+}
+
+function isMarketEgressTerminalPreloadTask(task: CarrierTask): boolean {
+  return isResourceControlTerminalPreloadTask(task) &&
+    task.dispatchClass === "market_egress";
 }
 
 function isBackgroundNonNukerEnergyCarrierTask(task: CarrierTask): boolean {
@@ -971,22 +1027,24 @@ function pickupEnergyDemandForCarrier(
 ): { switched: boolean; picked: boolean; outOfRange: boolean } {
   delete ensureCreepAssignmentState(creep.name).carrierStorageOnlyMode;
   const isSupplyingSpawnOrExtension = isSpawnOrExtensionTarget(target);
+  const isSupplyingEssentialEnergy = isSupplyingSpawnOrExtension ||
+    target.structureType === STRUCTURE_TOWER;
 
   if (creep.store.getUsedCapacity() === 0 && hasNewerLiveReplacement(creep) &&
       (getAssignedCarrierRoom(creep)?.controller?.level ?? 0) > 2) {
     releasePickupReservation(creep);
     clearSynthesisCarrierTaskPlan(creep);
-    creep.suicide();
+    retireCreep(creep, { owner: "workforce", mode: "suicide" });
     return { switched: false, picked: false, outOfRange: false };
   }
 
   const pickup = pickupEnergyForCarrier(creep, {
-    includeStorage: isSupplyingSpawnOrExtension,
-    includeProtoStorage: isSupplyingSpawnOrExtension,
+    includeStorage: isSupplyingEssentialEnergy,
+    includeProtoStorage: isSupplyingEssentialEnergy,
     includeTerminal:
-      isSupplyingSpawnOrExtension &&
+      isSupplyingEssentialEnergy &&
       (
-        terminalBootstrapReserve !== undefined ||
+        (isSupplyingSpawnOrExtension && terminalBootstrapReserve !== undefined) ||
         isTerminalPickupEnabledForRoom(assignedRoomName)
       ),
     terminalEnergyReserve: isSupplyingSpawnOrExtension
@@ -1032,45 +1090,50 @@ function assignSynthesisCarrierTask(
       }
     }
 
-    const candidates = getSynthesisCarrierTaskEntries(assignedRoomName)
-      .filter((entry) => !taskFilter || taskFilter(entry.task))
-      .filter((entry) =>
-        isCarrierTaskRunnable(entry.task, assignedRoomName),
-      )
-      .map((entry) => ({
-        ref: entry.ref,
-        task: entry.task,
-        step: selectPickupStep(entry.task, creep),
-      }))
-      .filter((entry): entry is {
-        ref: CarrierDispatchRef;
-        task: CarrierTask;
-        step: CarrierTaskStep;
-      } => !!entry.step)
-      .sort((left, right) => {
-        if (left.task.priority !== right.task.priority) {
-          return right.task.priority - left.task.priority;
-        }
-        const leftFrom = resolveTaskStructure(left.step.fromId);
-        const rightFrom = resolveTaskStructure(right.step.fromId);
-        const leftRange = leftFrom ? creep.pos.getRangeTo(leftFrom.pos) : 99;
-        const rightRange = rightFrom ? creep.pos.getRangeTo(rightFrom.pos) : 99;
-        return leftRange - rightRange;
-    });
+    // 单次循环维护最佳候选：priority 降序 → from 距离升序 → 平局保留列表
+    // 原顺序（原实现为 filter→map→sort 后取 [0]，稳定排序等价于此规则）。
+    let best: {
+      ref: CarrierDispatchRef;
+      task: CarrierTask;
+      step: CarrierTaskStep;
+      priority: number;
+      fromRange: number;
+    } | null = null;
+    for (const entry of getSynthesisCarrierTaskEntries(assignedRoomName)) {
+      if (taskFilter && !taskFilter(entry.task)) {
+        continue;
+      }
+      if (!isCarrierTaskRunnable(entry.task, assignedRoomName)) {
+        continue;
+      }
+      const step = selectPickupStep(entry.task, creep);
+      if (!step) {
+        continue;
+      }
+      const from = resolveTaskStructure(step.fromId);
+      const fromRange = from ? creep.pos.getRangeTo(from.pos) : 99;
+      const priority = entry.task.priority;
+      if (
+        !best ||
+        priority > best.priority ||
+        (priority === best.priority && fromRange < best.fromRange)
+      ) {
+        best = { ref: entry.ref, task: entry.task, step, priority, fromRange };
+      }
+    }
 
-    if (candidates.length <= 0) {
+    if (!best) {
       if (clearWhenNoCandidate) {
         clearSynthesisCarrierTaskPlan(creep);
       }
       return null;
     }
 
-    const candidate = candidates[0];
     const currentRef = readCarrierDispatchBinding(creep.name);
     const bound = currentRef
-      ? bindCarrierDispatchBinding(creep.name, candidate.ref, currentRef)
-      : bindCarrierDispatchBinding(creep.name, candidate.ref);
-    return bound ? candidate : null;
+      ? bindCarrierDispatchBinding(creep.name, best.ref, currentRef)
+      : bindCarrierDispatchBinding(creep.name, best.ref);
+    return bound ? best : null;
   });
 }
 
@@ -1089,13 +1152,20 @@ function pickupSynthesisCarrierResource(
   }
 
   const from = resolveTaskStructure(assignment.step.fromId);
-  if (!from || from.store.getUsedCapacity(assignment.step.resource) <= 0) {
+  if (!from || (from.store.getUsedCapacity(assignment.step.resource) ?? 0) <= 0) {
     clearSynthesisCarrierTaskPlan(creep);
     return { picked: false, outOfRange: false };
   }
 
   const freeCapacity = creep.store.getFreeCapacity(assignment.step.resource);
-  const requestedAmount = Math.min(assignment.step.amount, freeCapacity);
+  const feedTargetAmount = readTerminalFeedTargetAmount(assignment.task, assignment.step);
+  const feedDestination = feedTargetAmount !== undefined ? resolveTaskStructure(assignment.step.toId) : null;
+  const offloadDestination = assignment.task.type === "terminal_offload" ? resolveTaskStructure(assignment.step.toId) : null;
+  const requestedAmount = Math.min(assignment.step.amount, freeCapacity, getCarrierTaskStepSourceAmount(assignment.step, creep.room.name),
+    offloadDestination ? Math.max(0, getLocalCarrierDestinationAvailableAmount(offloadDestination, assignment.step.resource) - (assignment.step.destinationFreeCapacityFloor ?? 0)) : Infinity,
+    offloadDestination && assignment.step.destinationTargetAmount !== undefined
+      ? getTerminalFeedRemainingTarget(offloadDestination, assignment.step.resource, assignment.step.destinationTargetAmount) : Infinity,
+    feedTargetAmount !== undefined ? feedDestination ? getTerminalFeedRemainingTarget(feedDestination, assignment.step.resource, feedTargetAmount) : 0 : Number.POSITIVE_INFINITY);
   let exposureClaim:
     | ReturnType<typeof claimTerminalAmountOutsideMarketSaleExposure>
     | undefined;
@@ -1115,7 +1185,7 @@ function pickupSynthesisCarrierResource(
   } else {
     withdrawAmount = Math.min(
       requestedAmount,
-      from.store.getUsedCapacity(assignment.step.resource),
+      (from.store.getUsedCapacity(assignment.step.resource) ?? 0),
     );
   }
   if (withdrawAmount <= 0) {
@@ -1130,13 +1200,17 @@ function pickupSynthesisCarrierResource(
   const isCapacityReliefPreload = isCapacityReliefTerminalPreloadTask(
     assignment.task,
   );
+  const isMarketEgressPreload = isMarketEgressTerminalPreloadTask(
+    assignment.task,
+  );
   const requiresTaskAmountClaim = isTerminalOffload ||
-    isCapacityReliefPreload || (
+    ["lab_supply", "factory_supply", "power_spawn_supply", "nuker_supply", "lab_cleanup", "lab_product_unload", "factory_unload"].includes(assignment.task.type) ||
+    isCapacityReliefPreload || isMarketEgressPreload || feedTargetAmount !== undefined || (
     isNukerEnergySupplyCarrierTask(assignment.task) &&
     assignment.step.resource === RESOURCE_ENERGY
   );
   const requiresDestinationCapacityClaim = isTerminalOffload ||
-    isCapacityReliefPreload;
+    isCapacityReliefPreload || isMarketEgressPreload || feedTargetAmount !== undefined;
   let claimRequestedAmount = withdrawAmount;
   let destinationTarget: AnyStoreStructure | null = null;
   if (requiresDestinationCapacityClaim) {
@@ -1211,7 +1285,9 @@ function pickupSynthesisCarrierResource(
   let code: ScreepsReturnCode;
   try {
     code = measureCreepIntent(() =>
-      creep.withdraw(from, assignment.step.resource, withdrawAmount),
+      terminalHeldForTreasuryT1(from)
+        ? ERR_BUSY
+        : executeTreasuryFencedTerminalCargo(from, () => creep.withdraw(from, assignment.step.resource, withdrawAmount)),
     );
   } catch (error) {
     exposureClaim?.release();
@@ -1235,6 +1311,12 @@ function pickupSynthesisCarrierResource(
   }
   taskAmountClaim?.commit();
   destinationCapacityClaim?.commit();
+  if (feedTargetAmount !== undefined && feedDestination) {
+    noteTerminalFeedAcceptedPickup(creep.name, feedDestination.id, assignment.step.resource, withdrawAmount);
+  }
+  if (offloadDestination && assignment.step.destinationTargetAmount !== undefined) {
+    noteTerminalFeedAcceptedPickup(creep.name, offloadDestination.id, assignment.step.resource, withdrawAmount);
+  }
 
   // Record the accepted intent — store mutation happens next tick in live Screeps
   const state = ensureCreepAssignmentState(creep.name);
@@ -1243,7 +1325,14 @@ function pickupSynthesisCarrierResource(
   state.synthesisCarrierPendingFromId = assignment.step.fromId;
   state.synthesisCarrierPendingToId = assignment.step.toId;
   state.synthesisCarrierPendingResource = assignment.step.resource;
+  refreshCarrierCargoActor(creep.name);
   state.synthesisCarrierPendingTaskType = assignment.task.type;
+  if (feedTargetAmount !== undefined) state.synthesisCarrierPendingDestinationTargetAmount = feedTargetAmount;
+  else delete state.synthesisCarrierPendingDestinationTargetAmount;
+  state.synthesisCarrierPendingBoundResourceTransferTaskId = assignment.step.boundResourceTransferTaskId;
+  state.synthesisCarrierPendingBoundResourceTransferTaskIdentity = assignment.step.boundResourceTransferTaskIdentity;
+  delete state.synthesisCarrierPendingReturnToId;
+  delete state.synthesisCarrierPendingReturnStartedAt;
   const pendingTaskRef = cloneCarrierDispatchRef(assignment.ref);
   if (pendingTaskRef) {
     state.synthesisCarrierPendingTaskRef = pendingTaskRef;
@@ -1261,26 +1350,37 @@ function pickupOwnedRoomDeadStoreResource(creep: Creep): { picked: boolean; outO
 
   const assignment = measureCreepDecision((): DeadStorePickupAssignment | null => {
     const roomContext = getTickContextService().getRoomContext(creep.room);
-    const tombstones = (roomContext?.room.find(FIND_TOMBSTONES, {
-      filter: (tombstone) => tombstone.store.getUsedCapacity() > 0,
-    }) || []) as Tombstone[];
-    const ruins = (roomContext?.room.find(FIND_RUINS, {
-      filter: (ruin) => ruin.store.getUsedCapacity() > 0,
-    }) || []) as Ruin[];
+    const tombstones = roomContext ? roomContext.getNonEmptyTombstones() : [];
+    const ruins = roomContext ? roomContext.getNonEmptyRuins() : [];
 
-    const candidates = [...tombstones, ...ruins]
-      .map((target) => ({ target, resource: getBestStoredResource(target) }))
-      .filter((entry): entry is DeadStorePickupAssignment => !!entry.resource)
-      .sort((left, right) => creep.pos.getRangeTo(left.target.pos) - creep.pos.getRangeTo(right.target.pos));
-
-    return candidates[0] || null;
+    // 单次循环维护最近的非空死亡存储；平局保留 tombstones→ruins 拼接顺序
+    // （与原 map→filter→sort→[0] 的稳定排序一致）。
+    let best: DeadStorePickupAssignment | null = null;
+    let bestRange = Infinity;
+    const consider = (targets: readonly (Tombstone | Ruin)[]): void => {
+      for (const target of targets) {
+        const resource = getBestStoredResource(target, creep);
+        if (!resource) {
+          continue;
+        }
+        const range = creep.pos.getRangeTo(target.pos);
+        if (range < bestRange) {
+          best = { target, resource };
+          bestRange = range;
+        }
+      }
+    };
+    consider(tombstones);
+    consider(ruins);
+    return best;
   });
 
   if (!assignment) {
     return { picked: false, outOfRange: false };
   }
 
-  const code = measureCreepIntent(() => creep.withdraw(assignment.target, assignment.resource));
+  const code = measureCreepIntent(() => terminalHeldForTreasuryT1(assignment.target)
+    ? ERR_BUSY : executeTreasuryFencedTerminalCargo(assignment.target, () => creep.withdraw(assignment.target, assignment.resource)));
   if (code === ERR_NOT_IN_RANGE) {
     moveToTarget(creep, assignment.target);
     return { picked: false, outOfRange: true };
@@ -1379,16 +1479,135 @@ function transferCarrierResource(
 
   const carriedAmount = creep.store.getUsedCapacity(resource);
   const requestedAmount = Math.min(carriedAmount, amount ?? carriedAmount);
+  if (terminalHeldForTreasuryT1(target)) {
+    return { code: ERR_BUSY, requestedAmount, acceptedAmount: 0 };
+  }
   const code = measureCreepIntent(() =>
     amount === undefined && requestedAmount === carriedAmount
-      ? creep.transfer(target, resource)
-      : creep.transfer(target, resource, requestedAmount),
+      ? executeTreasuryFencedTerminalCargo(target, () => creep.transfer(target, resource))
+      : executeTreasuryFencedTerminalCargo(target, () => creep.transfer(target, resource, requestedAmount)),
   );
   return {
     code,
     requestedAmount,
     acceptedAmount: code === OK ? requestedAmount : 0,
   };
+}
+
+function returnBoundedTerminalFeedCargo(creep: Creep, resource: ResourceConstant): boolean {
+  const state = ensureCreepAssignmentState(creep.name);
+  state.synthesisCarrierPendingReturnStartedAt ??= Game.time;
+  const source = state.synthesisCarrierPendingFromId ? resolveTaskStructure(state.synthesisCarrierPendingFromId) : null;
+  const room = source?.room ?? creep.room;
+  const candidates = [source?.structureType === STRUCTURE_STORAGE ? source : room.storage];
+  state.synthesisCarrierPendingReturnToId = candidates[0]?.id ?? state.synthesisCarrierPendingToId;
+  for (const target of candidates) {
+    if (!target || !room.controller?.my || target.store.getFreeCapacity(resource) <= 0 || terminalHeldForTreasuryT1(target)) continue;
+    state.synthesisCarrierPendingReturnToId = target.id;
+    const capacity = claimLocalCarrierReturnCapacity({ claimantId: creep.name, target, resource,
+      requestedAmount: creep.store.getUsedCapacity(resource) });
+    if (!capacity) continue;
+    let transfer: CarrierTransferResult;
+    try {
+      const code = measureCreepIntent(() => executeTreasuryFencedTerminalCargo(target, () => creep.transfer(target, resource, capacity.amount)));
+      transfer = { code, requestedAmount: capacity.amount, acceptedAmount: code === OK ? capacity.amount : 0 };
+    }
+    catch (error) { capacity.release(); throw error; }
+    if (transfer.code === OK) {
+      capacity.commit();
+      state.synthesisCarrierPendingDeliveryTick = Game.time;
+    } else {
+      capacity.release();
+      if (transfer.code === ERR_NOT_IN_RANGE) {
+        if (Game.time - state.synthesisCarrierPendingReturnStartedAt >= 50) continue;
+        moveToTarget(creep, target);
+      } else continue;
+    }
+    return true;
+  }
+  // 等待仓位最多 50 tick，再释放背包；不把退货写进 feed 终端或专用容器。
+  if (Game.time - state.synthesisCarrierPendingReturnStartedAt < 50) return true;
+  clearSynthesisCarrierTaskPlan(creep);
+  measureCreepIntent(() => creep.drop(resource));
+  return true;
+}
+
+function deliverBoundedTerminalFeedCargo(
+  creep: Creep,
+  target: AnyStoreStructure,
+  resource: ResourceConstant,
+  frozenTargetAmount: number,
+  boundTaskId?: string,
+  boundTaskIdentity?: string,
+): boolean {
+  const carried = creep.store.getUsedCapacity(resource);
+  if (ensureCreepAssignmentState(creep.name).synthesisCarrierPendingReturnToId) return returnBoundedTerminalFeedCargo(creep, resource);
+  const currentTarget = revalidateTerminalFeedSnapshotTarget(target, resource, frozenTargetAmount, boundTaskId, boundTaskIdentity);
+  const allowance = Math.min(carried, (target.store.getFreeCapacity(resource) ?? 0),
+    getTerminalFeedRemainingTarget(target, resource, currentTarget, creep.name));
+  // 已取货的责任保留在原 snapshot；过量/满库不落入 generic Terminal cleanup。
+  if (allowance <= 0) return returnBoundedTerminalFeedCargo(creep, resource);
+  const capacityClaim = claimLocalCarrierDestinationCapacity({ claimantId: creep.name, target, resource, requestedAmount: allowance });
+  if (!capacityClaim) return true;
+  const beforeAmount = (target.store.getUsedCapacity(resource) ?? 0);
+  let transfer: CarrierTransferResult;
+  try { transfer = transferCarrierResource(creep, target, resource, capacityClaim.amount); }
+  catch (error) { capacityClaim.release(); throw error; }
+  if (transfer.code === OK) {
+    capacityClaim.commit();
+    noteTerminalFeedAcceptedDelivery(creep.name, target, resource, transfer.acceptedAmount, beforeAmount);
+    // Native Store 尚未变化；直到下一 tick 真正交付完毕才清除 provenance。
+    ensureCreepAssignmentState(creep.name).synthesisCarrierPendingDeliveryTick = Game.time;
+  } else {
+    capacityClaim.release();
+    if (transfer.code === ERR_NOT_IN_RANGE) moveToTarget(creep, target);
+  }
+  return true;
+}
+
+/** 杂物没有接收仓位时，优先放在非道路 container 或 storage 旁的空地。 */
+function dropUnassignedResource(creep: Creep, resource: ResourceConstant): void {
+  const roomContext = getTickContextService().getRoomContext(creep.room);
+  const structures = roomContext?.getStructures() ?? creep.room.find(FIND_STRUCTURES);
+  let terrain: RoomTerrain | undefined;
+  const safe = (pos: RoomPosition): boolean => pos.x > 0 && pos.x < 49 && pos.y > 0 && pos.y < 49
+    && !((terrain ??= creep.room.getTerrain()).get(pos.x, pos.y) & TERRAIN_MASK_WALL)
+    && isPositionAllowedForCreep(creep, pos)
+    && !structures.some(s => s.pos.x === pos.x && s.pos.y === pos.y
+      && (s.structureType === STRUCTURE_ROAD || !isWalkableStructure(s)));
+  const containers = (roomContext?.getContainers() ?? structures.filter(
+    (s): s is StructureContainer => s.structureType === STRUCTURE_CONTAINER,
+  )).filter(s => safe(s.pos));
+  let candidates = containers.map(s => s.pos);
+  if (!candidates.length && creep.room.storage) {
+    const storage = creep.room.storage.pos;
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+      if (dx === 0 && dy === 0) continue;
+      const pos = new RoomPosition(storage.x + dx, storage.y + dy, creep.room.name);
+      if (safe(pos)) candidates.push(pos);
+    }
+  }
+  candidates = candidates.sort((a, b) => creep.pos.getRangeTo(a) - creep.pos.getRangeTo(b));
+  // 一帧只尝试一个搬运落点；不可达时仍允许释放杂物，避免永久占满 CARRY。
+  const target = candidates[0];
+  if (target && !creep.pos.isEqualTo(target) && moveToTarget(creep, target, 0) !== ERR_NO_PATH) return;
+  measureCreepIntent(() => creep.drop(resource));
+}
+
+function recoverBlockedOffloadCargo(creep: Creep, resource: ResourceConstant): boolean {
+  const state = ensureCreepAssignmentState(creep.name);
+  const critical = resource === RESOURCE_ENERGY && isCriticalEnergyDemandTarget(getEnergyStoreTarget(creep, {
+    includeStorage: false, includeTerminal: false, roomName: getAssignedCarrierRoomName(creep),
+  }));
+  state.synthesisCarrierPendingReturnStartedAt ??= Game.time;
+  if (!critical && Game.time - state.synthesisCarrierPendingReturnStartedAt < 50) return true;
+  clearSynthesisCarrierTaskPlan(creep);
+  if (resource === RESOURCE_ENERGY) return false;
+  const target = getSynthesisCleanupDeliveryTarget(creep, resource);
+  if (!target) { dropUnassignedResource(creep, resource); return true; }
+  const transfer = transferCarrierResource(creep, target, resource);
+  if (transfer.code === ERR_NOT_IN_RANGE) moveToTarget(creep, target);
+  return true;
 }
 
 function deliverSynthesisCarrierResource(creep: Creep): boolean {
@@ -1411,13 +1630,40 @@ function deliverSynthesisCarrierResource(creep: Creep): boolean {
     const _cdFrom = state.synthesisCarrierPendingFromId
       ? resolveTaskStructure(state.synthesisCarrierPendingFromId)
       : null;
+    if (state.synthesisCarrierPendingDestinationTargetAmount !== undefined && !_cdTarget) return returnBoundedTerminalFeedCargo(creep, _cdResource);
+    if (_cdTarget?.structureType === STRUCTURE_TERMINAL &&
+        state.synthesisCarrierPendingDestinationTargetAmount === undefined &&
+        state.synthesisCarrierPendingTaskType === "terminal_feed") {
+      const originalTask = state.synthesisCarrierPendingTaskRef ? findCarrierTaskByRef(state.synthesisCarrierPendingTaskRef) : assigned;
+      const originalStep = originalTask?.steps.find((step) => step.id === state.synthesisCarrierPendingStepId &&
+        step.fromId === state.synthesisCarrierPendingFromId && step.toId === _cdToId && step.resource === _cdResource);
+      if (originalTask && originalStep) {
+        const legacyTarget = readTerminalFeedTargetAmount(originalTask, originalStep);
+        if (legacyTarget !== undefined) {
+          state.synthesisCarrierPendingDestinationTargetAmount = originalTask.updatedAt <= (state.synthesisCarrierPendingPickupTick ?? Game.time)
+            ? legacyTarget : 0;
+          state.synthesisCarrierPendingBoundResourceTransferTaskId = originalStep.boundResourceTransferTaskId;
+          state.synthesisCarrierPendingBoundResourceTransferTaskIdentity = originalStep.boundResourceTransferTaskIdentity;
+        }
+      } else if (_cdFrom?.structureType === STRUCTURE_STORAGE && state.synthesisCarrierPendingTaskRef?.namespace === RESOURCE_CONTROL_TERMINAL_PRELOAD_PRODUCER) {
+        const legacyTarget = readTerminalFeedTargetAmount({ type: "terminal_feed", producer: RESOURCE_CONTROL_TERMINAL_PRELOAD_PRODUCER,
+          roomName: _cdTarget.room?.name || creep.room.name } as CarrierTask,
+          { toKind: "terminal", resource: _cdResource } as CarrierTaskStep);
+        if (legacyTarget !== undefined) state.synthesisCarrierPendingDestinationTargetAmount = legacyTarget;
+      }
+    }
     const isTerminalOffloadSnapshot =
       _cdTarget?.structureType === STRUCTURE_STORAGE &&
       (
         state.synthesisCarrierPendingTaskType === "terminal_offload" ||
         _cdFrom?.structureType === STRUCTURE_TERMINAL
       );
-    if (_cdTarget && _cdTarget.store.getFreeCapacity(_cdResource) > 0) {
+    if (_cdTarget?.structureType === STRUCTURE_TERMINAL && state.synthesisCarrierPendingDestinationTargetAmount !== undefined) {
+      return deliverBoundedTerminalFeedCargo(creep, _cdTarget, _cdResource,
+        state.synthesisCarrierPendingDestinationTargetAmount, state.synthesisCarrierPendingBoundResourceTransferTaskId,
+        state.synthesisCarrierPendingBoundResourceTransferTaskIdentity);
+    }
+    if (_cdTarget && (_cdTarget.store.getFreeCapacity(_cdResource) ?? 0) > 0) {
       const _cdTransfer = transferCarrierResource(
         creep,
         _cdTarget,
@@ -1428,6 +1674,7 @@ function deliverSynthesisCarrierResource(creep: Creep): boolean {
         moveToTarget(creep, _cdTarget);
         return true;
       }
+      if (_cdCode === ERR_BUSY) return true;
       if (_cdCode === OK) {
         if (_cdTransfer.acceptedAmount >= _cdTransfer.requestedAmount) {
           clearSynthesisCarrierTaskPlan(creep);
@@ -1442,10 +1689,8 @@ function deliverSynthesisCarrierResource(creep: Creep): boolean {
       }
     }
     if (_cdTarget && isTerminalOffloadSnapshot) {
-      // Accepted offload cargo remains committed to its original Storage even
-      // when the board refreshes or the target becomes full. New pickups are
-      // blocked by the destination-capacity ledger; this carrier retries.
-      return true;
+      // 已接货先等原 Storage 腾位；关键补能可接管能量，持续满仓50 tick 后退货。
+      return recoverBlockedOffloadCargo(creep, _cdResource);
     }
     clearSynthesisCarrierPendingSnapshot(state);
   }
@@ -1479,6 +1724,7 @@ function deliverSynthesisCarrierResource(creep: Creep): boolean {
         moveToTarget(creep, target);
         return true;
       }
+      if (code === ERR_BUSY) return true;
       if (code === OK) {
         if (transfer.acceptedAmount < transfer.requestedAmount) {
           state.synthesisCarrierPendingDeliveryTick = Game.time;
@@ -1519,6 +1765,7 @@ function deliverSynthesisCarrierResource(creep: Creep): boolean {
             moveToTarget(creep, snapshotTarget);
             return true;
           }
+          if (code === ERR_BUSY) return true;
           if (code === OK) {
             if (transfer.acceptedAmount < transfer.requestedAmount) {
               state.synthesisCarrierPendingDeliveryTick = Game.time;
@@ -1545,10 +1792,7 @@ function deliverSynthesisCarrierResource(creep: Creep): boolean {
     }
   }
 
-  // terminal_offload task-bound delivery: keep carrier bound to the assigned
-  // storage target even when selectDeliveryStep returns null (storage full) —
-  // prevents fall-through to generic getEnergyStoreTarget which would route
-  // energy toward spawn/extension/tower.
+  // offload 正常投递保留原 Storage 归属；满仓时走有界恢复，避免永久抱货。
   if (assigned?.type === "terminal_offload") {
     const offloadStep = assigned.steps.find(
       (step) => creep.store.getUsedCapacity(step.resource) > 0,
@@ -1577,8 +1821,7 @@ function deliverSynthesisCarrierResource(creep: Creep): boolean {
           }
           return true;
         }
-        // ERR_FULL, ERR_INVALID_TARGET, etc — stay bound, retry next tick
-        return true;
+        return recoverBlockedOffloadCargo(creep, offloadStep.resource);
       }
     }
     // Empty-store fallback: carrier called target() during mount re-entry
@@ -1607,14 +1850,33 @@ function deliverSynthesisCarrierResource(creep: Creep): boolean {
   }
 
   const assignedTarget = assignedStep ? resolveTaskStructure(assignedStep.toId) : null;
-  const target = assignedTarget && assignedTarget.store.getFreeCapacity(resource) > 0
+  const target = assignedTarget && (assignedTarget.store.getFreeCapacity(resource) ?? 0) > 0
     ? assignedTarget
     : assignedResource
       ? null
       : getSynthesisCleanupDeliveryTarget(creep, resource);
   if (!target) {
     clearSynthesisCarrierTaskPlan(creep);
+    // 无卸货空间时释放已有杂物，避免永久卡在非能量交付阶段。
+    if (!assignedResource && fallbackResource) {
+      dropUnassignedResource(creep, fallbackResource);
+      return true;
+    }
     return false;
+  }
+
+  const boundedFeedTarget = assigned && assignedStep ? readTerminalFeedTargetAmount(assigned, assignedStep) : undefined;
+  if (boundedFeedTarget !== undefined && assignedStep && target.structureType === STRUCTURE_TERMINAL) {
+    state.synthesisCarrierPendingToId = assignedStep.toId;
+    state.synthesisCarrierPendingFromId = assignedStep.fromId;
+    state.synthesisCarrierPendingResource = resource;
+    refreshCarrierCargoActor(creep.name);
+    state.synthesisCarrierPendingTaskType = "terminal_feed";
+    state.synthesisCarrierPendingDestinationTargetAmount = boundedFeedTarget;
+    state.synthesisCarrierPendingBoundResourceTransferTaskId = assignedStep.boundResourceTransferTaskId;
+    state.synthesisCarrierPendingBoundResourceTransferTaskIdentity = assignedStep.boundResourceTransferTaskIdentity;
+    return deliverBoundedTerminalFeedCargo(creep, target, resource, boundedFeedTarget,
+      assignedStep.boundResourceTransferTaskId, assignedStep.boundResourceTransferTaskIdentity);
   }
 
   const transfer = transferCarrierResource(creep, target, resource);
@@ -1623,6 +1885,7 @@ function deliverSynthesisCarrierResource(creep: Creep): boolean {
     moveToTarget(creep, target);
     return true;
   }
+  if (code === ERR_BUSY) return true;
   if (code !== OK) {
     return creep.store.getUsedCapacity(RESOURCE_ENERGY) === 0;
   }
@@ -1641,6 +1904,7 @@ function deliverSynthesisCarrierResource(creep: Creep): boolean {
 export const carrierRole: RoleFactory = () => ({
   source: (creep): boolean => {
     clearPostTransferPlan(creep);
+    if (receiverLinkPickupTicks.get(creep) === Game.time) return false;
 
     const assignedRoomName = getAssignedCarrierRoomName(creep);
     const terminalBootstrapReserve = creep.room.name === assignedRoomName
@@ -1648,6 +1912,8 @@ export const carrierRole: RoleFactory = () => ({
       : undefined;
 
     const deliveryState = ensureCreepAssignmentState(creep.name);
+    if (deliveryState.synthesisCarrierPendingPickupTick === Game.time &&
+        deliveryState.synthesisCarrierPendingDestinationTargetAmount !== undefined) return true;
     if (deliveryState.synthesisCarrierPendingDeliveryTick === Game.time - 1) {
       delete deliveryState.synthesisCarrierPendingDeliveryTick;
       if (creep.store.getUsedCapacity() === 0) {
@@ -1658,6 +1924,48 @@ export const carrierRole: RoleFactory = () => ({
     if (creep.store.getUsedCapacity() > 0) {
       releasePickupReservation(creep);
       return true;
+    }
+    if (receiverLinkFlushOwners.delete(creep.name)) delete deliveryState.carrierStorageOnlyMode;
+
+    const energyDemandTarget = getEnergyStoreTarget(creep, {
+      includeTerminal: false,
+      includeStorage: false,
+      roomName: assignedRoomName,
+    });
+
+    if (energyDemandTarget && isCriticalEnergyDemandTarget(energyDemandTarget)) {
+      clearUnacceptedResourceControlTerminalFeedAssignment(creep);
+      clearNukerEnergyTaskAssignment(creep);
+      return pickupEnergyDemandForCarrier(
+        creep,
+        energyDemandTarget,
+        assignedRoomName,
+        terminalBootstrapReserve,
+      ).switched;
+    }
+
+    const terminal = creep.room.terminal;
+    if (terminal && creep.room.name === assignedRoomName) {
+      const policy = resolveRoomEnergyPolicyForRoom(assignedRoomName);
+      const terminalEnergy = terminal.store.getUsedCapacity(RESOURCE_ENERGY);
+      if (terminalEnergy < policy.terminalEnergyReserve &&
+          (creep.room.storage?.store.getUsedCapacity(RESOURCE_ENERGY) ?? 0) > policy.energyFloor) {
+        const headroomTarget = Memory.runtime?.resourceControl?.rooms?.[assignedRoomName]?.desiredTerminalFreeCapacity;
+        const needsOffload = headroomTarget !== undefined && terminal.store.getFreeCapacity() <= headroomTarget;
+        const feed = pickupSynthesisCarrierResource(creep, task => {
+          if (task.producer !== RESOURCE_CONTROL_TERMINAL_PRELOAD_PRODUCER) return false;
+          if (needsOffload && task.type === "terminal_offload") {
+            return task.steps.some(step => step.fromId === terminal.id && step.resource !== RESOURCE_ENERGY);
+          }
+          return isResourceControlTerminalPreloadTask(task) && task.steps.some(step => step.resource === RESOURCE_ENERGY && step.toId === terminal.id) &&
+            (terminalEnergy < Math.min(1000, policy.terminalEnergyReserve) || Game.time - task.createdAt >= 100 || needsOffload);
+        }, false);
+        if (feed.picked || feed.outOfRange) {
+          delete deliveryState.carrierStorageOnlyMode;
+          if (feed.picked) releasePickupReservation(creep);
+          return feed.picked;
+        }
+      }
     }
 
     if (hasRunnablePowerBankBoostCarrierTask(assignedRoomName)) {
@@ -1684,21 +1992,20 @@ export const carrierRole: RoleFactory = () => ({
       }
     }
 
-    const energyDemandTarget = getEnergyStoreTarget(creep, {
-      includeTerminal: false,
-      includeStorage: false,
-      roomName: assignedRoomName,
-    });
-
-    if (energyDemandTarget && isCriticalEnergyDemandTarget(energyDemandTarget)) {
-      clearUnacceptedResourceControlTerminalFeedAssignment(creep);
-      clearNukerEnergyTaskAssignment(creep);
-      return pickupEnergyDemandForCarrier(
-        creep,
-        energyDemandTarget,
-        assignedRoomName,
-        terminalBootstrapReserve,
-      ).switched;
+    // 解开 link 网络背压优先于后台补给；实际领取仍复用普通能量预约和移动。
+    const congestedReceiver = (getTickContextService().getRoomContext(creep.room)?.getLinks() ?? []).some(l =>
+      isStorageReceiverLink(l) && !isControllerAdjacentLink(l)
+      && l.store.getUsedCapacity(RESOURCE_ENERGY) >= (l.store.getCapacity(RESOURCE_ENERGY) ?? 800) / 2);
+    if (congestedReceiver && deliveryState.synthesisCarrierPendingPickupTick !== Game.time &&
+      (creep.room.storage?.store.getFreeCapacity(RESOURCE_ENERGY) ?? 0) > 0) {
+      const flush = pickupEnergyForCarrier(creep, { receiverLinksOnly: true, includeStorage: false, includeTerminal: false });
+      if (flush.picked || flush.outOfRange) {
+        clearSynthesisCarrierTaskPlan(creep);
+        deliveryState.carrierStorageOnlyMode = true;
+        receiverLinkFlushOwners.add(creep.name);
+        if (flush.picked) receiverLinkPickupTicks.set(creep, Game.time);
+        return false;
+      }
     }
 
     if (hasRunnablePowerSpawnSupplyCarrierTask(assignedRoomName)) {
@@ -1838,7 +2145,7 @@ export const carrierRole: RoleFactory = () => ({
     if (creep.store.getUsedCapacity() === 0 && hasNewerLiveReplacement(creep) &&
         (getAssignedCarrierRoom(creep)?.controller?.level ?? 0) > 2) {
       releasePickupReservation(creep);
-      creep.suicide();
+      retireCreep(creep, { owner: "workforce", mode: "suicide" });
       return false;
     }
 
@@ -2023,6 +2330,8 @@ export const carrierRole: RoleFactory = () => ({
       clearPostTransferPlan(creep);
       return false;
     }
+
+    if (transferCode === ERR_BUSY) return false;
 
     if (transferCode !== OK) {
       clearPostTransferPlan(creep);

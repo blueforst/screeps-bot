@@ -2,9 +2,29 @@ import type { RoleFactory } from "@/types/system";
 import { moveToTarget } from "@/roles/shared";
 import { measureCreepIntent } from "@/runtime/cpuPhaseProfiler";
 import { getPlannedSourceContainerPos } from "@/runtime/roomPlannerConstruction";
+import { shouldPauseEnergyExtraction } from "@/runtime/energyInflowGuard";
 
 interface HarvesterRoleOptions {
   shouldSkipHarvestIntent?: (creep: Creep, source: Source) => boolean;
+  harvestInRangeWhileWorkPosOccupied?: (creep: Creep) => boolean;
+}
+
+function getHarvestWorkPosition(source: Source): RoomPosition | null {
+  const planned = getPlannedSourceContainerPos(source);
+  if (planned && (!source.room?.controller?.my ||
+    planned.lookFor(LOOK_STRUCTURES).some(s => s.structureType === STRUCTURE_CONTAINER))) {
+    return planned;
+  }
+
+  const containers = source.pos.findInRange(FIND_STRUCTURES, 1, {
+    filter: (structure): structure is StructureContainer => structure.structureType === STRUCTURE_CONTAINER,
+  }) as StructureContainer[];
+  if (!planned) return containers[0]?.pos ?? null;
+
+  // 新城可沿用外矿留下的矿箱。专属于一个矿点且有空位时才改站，避免相邻矿工争用。
+  const available = containers.find(container => container.store.getFreeCapacity(RESOURCE_ENERGY) > 0 &&
+    container.pos.findInRange(FIND_SOURCES, 1).length === 1);
+  return available?.pos ?? planned;
 }
 
 export function createHarvesterRole(
@@ -18,20 +38,7 @@ export function createHarvesterRole(
         return false;
       }
 
-      // Primary: MCF-keyed planned position, unique per source ID.  This prevents two
-      // harvesters assigned to nearby sources from racing to the same container tile
-      // when one container is within range 1 of both sources.
-      // Fallback: any existing game-world container adjacent to this source, used when
-      // no layout exists yet (room not yet planned / saved) so harvesters still have a
-      // stable work tile rather than clustering freely around the source.
-      const workPos: RoomPosition | null =
-        getPlannedSourceContainerPos(source) ??
-        (
-          source.pos.findInRange(FIND_STRUCTURES, 1, {
-            filter: (s) => s.structureType === STRUCTURE_CONTAINER,
-          }) as StructureContainer[]
-        )[0]?.pos ??
-        null;
+      const workPos = getHarvestWorkPosition(source);
 
       if (workPos) {
         if (!creep.pos.isEqualTo(workPos)) {
@@ -43,7 +50,8 @@ export function createHarvesterRole(
           }
           // WorkPos occupied by a friendly creep (pre-spawn overlap).  Move to
           // an adjacent tile so we are ready to step in the moment it frees up.
-          if (!creep.pos.inRangeTo(workPos, 1)) {
+          const canHarvestHere = options.harvestInRangeWhileWorkPosOccupied?.(creep) && creep.pos.inRangeTo(source.pos, 1);
+          if (!canHarvestHere && !creep.pos.inRangeTo(workPos, 1)) {
             moveToTarget(creep, workPos, 1, { reusePath: 5 });
             return false;
           }
@@ -51,7 +59,10 @@ export function createHarvesterRole(
         }
       }
 
-      if (options.shouldSkipHarvestIntent?.(creep, source)) {
+      if (
+        shouldPauseEnergyExtraction(creep.room.name) ||
+        options.shouldSkipHarvestIntent?.(creep, source)
+      ) {
         return false;
       }
 

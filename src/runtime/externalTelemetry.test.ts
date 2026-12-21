@@ -1,6 +1,9 @@
+import { cadenceOffset, isDue } from "@/runtime/cadence";
+const cadenceTick = (tick: number): number => tick + cadenceOffset("telemetry.export", 5);
 import { clearCreepMovementStateForTest, clearMovementAnalyticsForTest, ensureCreepMovementState, getMovementAnalyticsForTest } from "@/movement";
 import { recordMovementMetric } from "@/movement/metrics";
 import { runExternalTelemetryExport } from "@/runtime/externalTelemetry";
+import { requestMemorySegments } from "@/runtime/memorySegments";
 import { resetCpuMonitorStore } from "@/runtime/cpuMonitor";
 import {
   clearWorkerTaskBoardForTest,
@@ -40,13 +43,14 @@ function makeV2Snapshot(overrides: Partial<{
 
 function setupBasicEnv() {
   clearWorkerTaskBoardForTest();
-  Game.time = 5;
+  Game.time = cadenceTick(5);
   Memory.cfg = {
     telemetry: {
       enabled: true,
       sampleInterval: 1,
       segmentId: 42,
     },
+    movementMetrics: { mode: "rooms" },
   };
   clearMovementAnalyticsForTest();
   Game.rooms = {
@@ -91,7 +95,45 @@ function workerTask(id: string, type: WorkerTask["type"]): WorkerTask {
   };
 }
 
+it("debug top 25 保留分数与同分名称顺序，未选中成员仍计入 movement/truncated", () => {
+  setupBasicEnv();
+  clearCreepMovementStateForTest();
+  delete (global as typeof global & { __runtimeServices?: unknown }).__runtimeServices;
+  const creeps: Record<string, Creep> = {};
+  for (let index = 39; index >= 0; index--) {
+    const name = `scout-${String(index).padStart(2, "0")}`;
+    creeps[name] = { name, memory: { role: "scout" }, room: Game.rooms.W1N1,
+      pos: { x: 10, y: 20, roomName: "W1N1" } } as unknown as Creep;
+    if (index >= 30) {
+      const state = ensureCreepMovementState(name);
+      state.travelState = { targetRoom: "E1N1", stuckTicks: index % 2 ? 3 : 0 };
+    }
+  }
+  Game.creeps = creeps;
+  runExternalTelemetryExport();
+  const debug = JSON.parse(RawMemory.segments[42]).debug;
+  expect(debug.creeps.map((creep: { name: string }) => creep.name)).toEqual([
+    "scout-31", "scout-33", "scout-35", "scout-37", "scout-39",
+    "scout-30", "scout-32", "scout-34", "scout-36", "scout-38",
+    ...Array.from({ length: 15 }, (_, index) => `scout-${String(index).padStart(2, "0")}`),
+  ]);
+  expect(debug.truncated).toBe(true);
+  expect(debug.counts).toMatchObject({ creepsWithMovementState: 10, creepsWithTravelState: 10, stuckCreeps: 5 });
+});
+
 describe("runExternalTelemetryExport Worker task observation", () => {
+  it("低 bucket 暂停导出，显式诊断恢复时保留其它 segment 申请", () => {
+    Game.cpu.bucket = 7999;
+    requestMemorySegments([3]);
+    runExternalTelemetryExport();
+    expect(RawMemory.segments[42]).toBeUndefined();
+    expect(RawMemory.setActiveSegments).toHaveBeenCalledTimes(1);
+    Memory.cfg!.telemetry!.minBucket = 0;
+    runExternalTelemetryExport();
+    expect(JSON.parse(RawMemory.segments[42]).tick).toBe(Game.time);
+    expect(RawMemory.setActiveSegments).toHaveBeenLastCalledWith([3, 42]);
+  });
+
   beforeEach(() => {
     setupBasicEnv();
     resetCpuMonitorStore();
@@ -288,8 +330,10 @@ describe("runExternalTelemetryExport movement analytics", () => {
     recordMovementMetric("multiRoomSegmentHits", "W9N9", Number.POSITIVE_INFINITY);
     recordMovementMetric("multiRoomSegmentHits", "W9N9", Number.NaN);
 
-    expect(analytics.totals.multiRoomSegmentHits).toBe(Number.MAX_SAFE_INTEGER);
-    expect(analytics.rooms.W9N9.multiRoomSegmentHits).toBe(Number.MAX_SAFE_INTEGER);
+    // pending 跨 tick 聚合，同一 tick 内显式读取强制 flush 后观察。
+    const updated = getMovementAnalyticsForTest();
+    expect(updated.totals.multiRoomSegmentHits).toBe(Number.MAX_SAFE_INTEGER);
+    expect(updated.rooms.W9N9.multiRoomSegmentHits).toBe(Number.MAX_SAFE_INTEGER);
   });
 });
 
@@ -333,6 +377,16 @@ describe("runExternalTelemetryExport cpu monitor v2", () => {
 
     const payload = JSON.parse(RawMemory.segments[42]);
     expect(payload.cpuMonitor.latest.fixedActionEstimate).toBeCloseTo(35 * 0.3, 4);
+  });
+
+  it("透传新增 CPU 边界，保留旧样本的可选字段兼容", () => {
+    const snap = Object.assign(makeV2Snapshot(), { startupUsed: 7, tickUsedAtFlush: 19.5, topLevelUsed: 10 });
+    Memory.analytics = { cpuMonitor: { version: 2, updatedAt: 100, sampleInterval: 7,
+      historyLimit: 120, latest: snap, summary: null } } as unknown as Memory["analytics"];
+    runExternalTelemetryExport();
+    expect(JSON.parse(RawMemory.segments[42]).cpuMonitor.latest).toMatchObject({
+      totalUsed: 12.5, startupUsed: 7, tickUsedAtFlush: 19.5, topLevelUsed: 10,
+    });
   });
 });
 

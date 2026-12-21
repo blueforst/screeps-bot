@@ -1,34 +1,42 @@
-import { normalizeNumber } from "@/runtime/configNormalize";
+import { createTaskLifecycle } from "@/runtime/taskLifecycle";
 import { getMemoryService } from "@/runtime/runtimeServices";
+import { bumpTreasuryCommitmentRevision } from "@/runtime/treasury/commitmentRevision";
+import { hasTreasuryT1TaskRetention } from "@/runtime/treasuryTaskCommitmentBridge";
+import {
+  countsResourceTransferTaskTowardDemand,
+  getResourceTransferTaskDemandCoverageExpirationReason,
+  isHealthyReceiverCapacityCommitment,
+  isHealthyResourceTransferTaskReservation,
+  resolveResourceTransferTaskHealthOptions,
+  type ResourceTransferTaskHealthOptions,
+} from "@/runtime/logistics/resourceTransferTaskHealth";
 
 export type ResourceTransferTaskStatus = "pending" | "done" | "cancelled" | "failed";
 export type ResourceTransferTaskOrigin = "manual" | "automatic";
 export type ResourceTransferTaskBlockedReason =
   | "receiver_capacity"
   | "source_depleted"
+  | "source_protected"
   | "insufficient_terminal_resource_or_fee";
 
-export interface ResourceTransferTaskHealthOptions {
-  automaticTaskNoProgressTtl: number;
-  sourceDepletedGraceTicks: number;
-  receiverCapacityDemandCoverageGraceTicks: number;
-}
-
-type ResourceTransferTaskHealthConfig = {
-  automaticTaskNoProgressTtl?: number;
-  sourceDepletedGraceTicks?: number;
-  receiverCapacityDemandCoverageGraceTicks?: number;
-};
-
-export type ResourceTransferTaskDemandCoverageExpirationReason =
-  | "automatic_no_progress_timeout"
-  | "automatic_source_depleted_timeout"
-  | "automatic_receiver_capacity_coverage_timeout";
+// 健康/需求覆盖谓词已上提至 resourceTransferTaskHealth.ts（canonical 单一实现，
+// Treasury 索引与既有消费者共用）；此处 re-export 保持 import 路径兼容。
+export {
+  countsResourceTransferTaskTowardDemand,
+  getResourceTransferTaskDemandCoverageExpirationReason,
+  isHealthyReceiverCapacityCommitment,
+  isHealthyResourceTransferTaskReservation,
+  resolveResourceTransferTaskHealthOptions,
+  DEFAULT_AUTOMATIC_TASK_NO_PROGRESS_TTL,
+  DEFAULT_SOURCE_DEPLETED_GRACE_TICKS,
+  DEFAULT_RECEIVER_CAPACITY_DEMAND_COVERAGE_GRACE_TICKS,
+} from "@/runtime/logistics/resourceTransferTaskHealth";
+export type {
+  ResourceTransferTaskHealthOptions,
+  ResourceTransferTaskDemandCoverageExpirationReason,
+} from "@/runtime/logistics/resourceTransferTaskHealth";
 
 export const RESOURCE_TRANSFER_TASK_SCHEMA_VERSION = 2;
-export const DEFAULT_AUTOMATIC_TASK_NO_PROGRESS_TTL = 5_000;
-export const DEFAULT_SOURCE_DEPLETED_GRACE_TICKS = 100;
-export const DEFAULT_RECEIVER_CAPACITY_DEMAND_COVERAGE_GRACE_TICKS = 500;
 
 export interface ResourceTransferTask {
   id: string;
@@ -46,6 +54,16 @@ export interface ResourceTransferTask {
   blockedSince?: number;
   reason?: string;
   lastError?: string;
+  /** Exact legacy-task slice currently owned by the Treasury executor. */
+  treasurySlice?: {
+    schemaVersion: 1;
+    runId: string;
+    workKey: string;
+    attemptId: string;
+    amount: number;
+    phase: "preparing" | "active" | "closing" | "drained";
+    outcome?: "committed" | "not_executed";
+  };
 }
 
 export interface ResourceTransferTaskAmountIndex {
@@ -74,6 +92,23 @@ export interface ListResourceTransferTasksResult {
 let taskIdSequence = 0;
 let taskIdSequenceTick = -1;
 
+type ResourceTransferTaskPatch = Partial<Pick<ResourceTransferTask,
+  "status" | "remainingAmount" | "updatedAt" | "lastProgressAt" | "blockedReason" | "blockedSince" | "lastError" | "reason"
+>>;
+
+/** 任务 owner 的字段更新入口；任何有效修改在本 tick 立即失效承诺读模型。 */
+export function patchResourceTransferTask(task: ResourceTransferTask, patch: ResourceTransferTaskPatch): boolean {
+  let changed = false;
+  for (const key of Object.keys(patch) as Array<keyof ResourceTransferTaskPatch>) {
+    if (!Object.is(task[key], patch[key])) { changed = true; break; }
+  }
+  if (!changed) return false;
+  if (patch.status !== undefined) transferLifecycle.transition(task, patch.status);
+  Object.assign(task, patch);
+  bumpTreasuryCommitmentRevision();
+  return true;
+}
+
 const AUTOMATIC_LEGACY_REASON_PREFIXES = [
   "hub:",
   "synthesis:",
@@ -93,35 +128,6 @@ function inferLegacyTaskOrigin(reason?: string): ResourceTransferTaskOrigin {
     return "automatic";
   }
   return "manual";
-}
-
-export function resolveResourceTransferTaskHealthOptions(): ResourceTransferTaskHealthOptions {
-  // Memory root declarations are intentionally frozen by the declaration
-  // boundary test. Keep the backward-compatible optional rollout field local
-  // to this adapter instead of widening the canonical root schema.
-  const raw = Memory.cfg?.resourceControl?.capacityBalancing as
-    | ResourceTransferTaskHealthConfig
-    | undefined;
-  return {
-    automaticTaskNoProgressTtl: normalizeNumber(
-      raw?.automaticTaskNoProgressTtl,
-      DEFAULT_AUTOMATIC_TASK_NO_PROGRESS_TTL,
-      100,
-      100_000,
-    ),
-    sourceDepletedGraceTicks: normalizeNumber(
-      raw?.sourceDepletedGraceTicks,
-      DEFAULT_SOURCE_DEPLETED_GRACE_TICKS,
-      1,
-      5_000,
-    ),
-    receiverCapacityDemandCoverageGraceTicks: normalizeNumber(
-      raw?.receiverCapacityDemandCoverageGraceTicks,
-      DEFAULT_RECEIVER_CAPACITY_DEMAND_COVERAGE_GRACE_TICKS,
-      50,
-      5_000,
-    ),
-  };
 }
 
 function migrateResourceTransferTasksToV2(memory: ResourceTransferTaskStoreMemory): void {
@@ -153,6 +159,9 @@ function migrateResourceTransferTasksToV2(memory: ResourceTransferTaskStoreMemor
   }
 
   memory.taskSchemaVersion = RESOURCE_TRANSFER_TASK_SCHEMA_VERSION;
+  // 迁移改写了任务权威数据（origin/updatedAt/blockedReason），必须通知
+  // Treasury 承诺索引失效（一次性：版本提升后本分支不再进入）。
+  bumpTreasuryCommitmentRevision();
 }
 
 export function ensureResourceTransferTaskStore(): Record<string, ResourceTransferTask> {
@@ -245,12 +254,20 @@ function createResourceTransferTaskWithOrigin(
 
   const normalizedReason = normalizeTaskReason(reason);
   const store = ensureResourceTransferTaskStore();
+  const isBalancingReason = (value?: string): boolean => !!value &&
+    ["capacity:relief:", "hub:reclaim:", "hub:factory:"].some(prefix => value.startsWith(prefix));
+  if (origin === "automatic" && Object.values(store).some(task => task.fromRoomName === toRoomName &&
+      task.toRoomName === fromRoomName && task.resource === resource &&
+      (isBalancingReason(normalizedReason) || isBalancingReason(task.reason)) && countsResourceTransferTaskTowardDemand(task))) {
+    return "ERR_REVERSE_TRANSFER_ACTIVE";
+  }
   const mergeTarget = findMergeablePendingTask(store, fromRoomName, toRoomName, resource, origin, normalizedReason);
   if (mergeTarget) {
     mergeTarget.amount += normalizedAmount;
     mergeTarget.remainingAmount += normalizedAmount;
     mergeTarget.updatedAt = Game.time;
     mergeTarget.lastError = undefined;
+    bumpTreasuryCommitmentRevision();
     return {
       ok: true,
       task: mergeTarget,
@@ -273,6 +290,7 @@ function createResourceTransferTaskWithOrigin(
   };
 
   store[task.id] = task;
+  bumpTreasuryCommitmentRevision();
   return {
     ok: true,
     task,
@@ -307,17 +325,29 @@ export function cancelResourceTransferTask(taskId: string): CancelResourceTransf
   }
 
   const previousStatus = task.status;
-  task.status = "cancelled";
+  transferLifecycle.transition(task, "cancelled");
   task.updatedAt = Game.time;
   task.blockedReason = undefined;
   task.blockedSince = undefined;
   task.lastError = "cancelled_by_command";
+  bumpTreasuryCommitmentRevision();
 
   return {
     ok: true,
     taskId,
     previousStatus,
   };
+}
+
+/** 合成重规划只取消尚未完成的自动任务；保留原有阻塞审计信息。 */
+export function cancelAutomaticResourceTransferTaskForReplan(taskId: string): boolean {
+  const task = ensureResourceTransferTaskStore()[taskId];
+  if (!task || task.status !== "pending" || task.origin !== "automatic") return false;
+  transferLifecycle.transition(task, "cancelled");
+  task.updatedAt = Game.time;
+  task.lastError = "cancelled_by_replan";
+  bumpTreasuryCommitmentRevision();
+  return true;
 }
 
 export function markResourceTransferTaskBlocked(
@@ -328,12 +358,13 @@ export function markResourceTransferTaskBlocked(
     return;
   }
 
-  if (task.blockedReason !== reason || !Number.isFinite(task.blockedSince)) {
+  if (task.blockedReason !== reason || !Number.isFinite(task.blockedSince) || task.lastError !== undefined) {
     task.blockedReason = reason;
     task.blockedSince = Game.time;
     task.updatedAt = Game.time;
+    task.lastError = undefined;
+    bumpTreasuryCommitmentRevision();
   }
-  task.lastError = undefined;
 }
 
 export function clearResourceTransferTaskBlocker(task: ResourceTransferTask): void {
@@ -344,6 +375,7 @@ export function clearResourceTransferTaskBlocker(task: ResourceTransferTask): vo
   task.blockedReason = undefined;
   task.blockedSince = undefined;
   task.updatedAt = Game.time;
+  bumpTreasuryCommitmentRevision();
 }
 
 export function recordResourceTransferTaskProgress(task: ResourceTransferTask): void {
@@ -352,107 +384,14 @@ export function recordResourceTransferTaskProgress(task: ResourceTransferTask): 
   task.lastProgressAt = Game.time;
   task.updatedAt = Game.time;
   task.lastError = undefined;
-}
-
-export function isHealthyResourceTransferTaskReservation(
-  task: ResourceTransferTask,
-  direction: "incoming" | "outgoing" = "incoming",
-  sourceDepletedGraceTicks = resolveResourceTransferTaskHealthOptions().sourceDepletedGraceTicks,
-): boolean {
-  if (task.status !== "pending") {
-    return false;
-  }
-  if (direction === "outgoing" || task.blockedReason !== "source_depleted") {
-    return true;
-  }
-  if (!Number.isFinite(task.blockedSince)) {
-    return true;
-  }
-
-  return Game.time - task.blockedSince! < sourceDepletedGraceTicks;
-}
-
-/**
- * Returns the automatic lifecycle reason that makes a pending task stop
- * covering demand. The helper is mutation-free so Hub/Synthesis planning can
- * use it before this tick's ResourceControl reconciliation phase.
- */
-export function getResourceTransferTaskDemandCoverageExpirationReason(
-  task: ResourceTransferTask,
-  options: ResourceTransferTaskHealthOptions = resolveResourceTransferTaskHealthOptions(),
-): ResourceTransferTaskDemandCoverageExpirationReason | null {
-  if (task.status !== "pending" || task.origin !== "automatic") {
-    return null;
-  }
-
-  if (
-    task.blockedReason === "source_depleted" &&
-    Number.isFinite(task.blockedSince) &&
-    Game.time - task.blockedSince! >= options.sourceDepletedGraceTicks
-  ) {
-    return "automatic_source_depleted_timeout";
-  }
-
-  if (
-    task.blockedReason === "receiver_capacity" &&
-    Number.isFinite(task.blockedSince) &&
-    Game.time - task.blockedSince! >= options.receiverCapacityDemandCoverageGraceTicks
-  ) {
-    return "automatic_receiver_capacity_coverage_timeout";
-  }
-
-  if (
-    Number.isFinite(task.lastProgressAt) &&
-    Game.time - task.lastProgressAt > options.automaticTaskNoProgressTtl
-  ) {
-    return "automatic_no_progress_timeout";
-  }
-
-  return null;
-}
-
-/**
- * Canonical production-demand coverage predicate. Manual pending tasks always
- * retain operator intent; automatic tasks stop covering demand as soon as a
- * configured lifecycle limit is reached.
- */
-export function countsResourceTransferTaskTowardDemand(
-  task: ResourceTransferTask,
-  options: ResourceTransferTaskHealthOptions = resolveResourceTransferTaskHealthOptions(),
-): boolean {
-  if (task.status !== "pending") {
-    return false;
-  }
-  if (task.origin === "manual") {
-    return true;
-  }
-
-  return getResourceTransferTaskDemandCoverageExpirationReason(task, options) === null;
-}
-
-export function isHealthyReceiverCapacityCommitment(
-  task: ResourceTransferTask,
-  automaticTaskNoProgressTtl?: number,
-): boolean {
-  if (task.status !== "pending") {
-    return false;
-  }
-  if (task.blockedReason === "receiver_capacity" || task.blockedReason === "source_depleted") {
-    return false;
-  }
-  if (task.origin !== "automatic") {
-    return true;
-  }
-
-  const noProgressTtl = automaticTaskNoProgressTtl
-    ?? resolveResourceTransferTaskHealthOptions().automaticTaskNoProgressTtl;
-  return Game.time - task.lastProgressAt <= noProgressTtl;
+  bumpTreasuryCommitmentRevision();
 }
 
 function cancelAutomaticTask(task: ResourceTransferTask, reason: string): void {
-  task.status = "cancelled";
+  transferLifecycle.transition(task, "cancelled");
   task.updatedAt = Game.time;
   task.lastError = reason;
+  bumpTreasuryCommitmentRevision();
 }
 
 export function reconcileResourceTransferTasks(
@@ -659,7 +598,7 @@ export function cleanupResourceTransferTaskStore(
     const terminalStale =
       (task.status === "done" || task.status === "cancelled" || task.status === "failed") &&
       Game.time - task.updatedAt > terminalTaskTtl;
-    if (sourceOrTargetLost || terminalStale) {
+    if ((sourceOrTargetLost || terminalStale) && !hasTreasuryT1TaskRetention(task)) {
       delete tasks[taskId];
       removed += 1;
     }
@@ -676,5 +615,12 @@ export function cleanupResourceTransferTaskStore(
     }
   }
 
+  if (removed > 0) bumpTreasuryCommitmentRevision();
   return removed;
 }
+
+// 人工取消兼容既有 API，允许把已完成/失败的账目标为 cancelled；实时执行安全检查仍属于 Treasury owner。
+const TRANSFER_STATES = ["pending", "done", "cancelled", "failed"] as const;
+const transferLifecycle = createTaskLifecycle<ResourceTransferTaskStatus, ResourceTransferTask>("resourceTransfer", {
+  pending: TRANSFER_STATES, done: ["done", "cancelled"], cancelled: ["cancelled"], failed: ["failed", "cancelled"],
+}, task => task.id);

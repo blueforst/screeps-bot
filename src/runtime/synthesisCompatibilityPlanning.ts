@@ -1,3 +1,4 @@
+import { isDue } from "@/runtime/cadence";
 import {
   countPendingOutgoingResourceTransferTasksByRoom,
   createAutomaticResourceTransferTask,
@@ -10,7 +11,7 @@ import {
   getResourceControlRoomStock,
   getResourceControlSampleInterval,
   type ResourceControlSnapshot,
-} from "@/runtime/resourceControl";
+} from "@/runtime/resourceControlReadModel";
 import { getMemoryService } from "@/runtime/runtimeServices";
 import { normalizeBoolean, normalizeNumber, normalizeRoomNameList } from "@/runtime/configNormalize";
 
@@ -303,7 +304,7 @@ export function runSynthesisTaskPlanningCompatibility(): string[] | null {
   }
 
   const interval = getResourceControlSampleInterval();
-  if (Game.time % interval !== 0) {
+  if (!isDue("synthesis.compatibility", interval)) {
     return null;
   }
 

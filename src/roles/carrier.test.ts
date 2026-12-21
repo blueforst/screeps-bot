@@ -11,6 +11,20 @@ import {
 } from "@/runtime/marketActionArbiter";
 import { clearMarketSaleExposureReservationsForTest } from "@/runtime/marketSaleExposure";
 import { clearLocalCarrierDestinationCapacityForTest } from "@/runtime/localCarrierDestinationCapacity";
+import { TREASURY_T1_RUN_ID, treasuryT1WorkKey } from "@/runtime/treasuryTaskCommitmentBridge";
+import { initializeTreasuryCoreStore } from "@/runtime/treasury/kernel/store";
+import { createMockStore, MockPos } from "@mock/powerBank";
+import { setupRoomPositionGlobal } from "@mock/movement";
+
+function installDrainedT1Fixture(): void {
+  expect(initializeTreasuryCoreStore(Game.time).initialized).toBe(true);
+  (Memory.runtime as unknown as Record<string, unknown>).treasuryProductionT1Quota = {
+    schemaVersion: 2, runId: TREASURY_T1_RUN_ID, status: "drained",
+    taskId: "carrier-fixture", taskCreatedAt: 0, taskAmount: 100,
+    workKey: treasuryT1WorkKey("carrier-fixture"), attemptId: "carrier-fixture-attempt",
+    amount: 100, reservedAtTick: 0,
+  };
+}
 
 jest.mock("@/roles/energyTargets", () => ({
   getEnergyStoreTarget: jest.fn(),
@@ -131,6 +145,7 @@ function createCreep(room: Room): Creep {
 function createRoom(name = "W1N1", options: { level?: number; storage?: StructureStorage | null; terminal?: StructureTerminal | null } = {}): Room {
   const room = {
     name,
+    getTerrain: () => ({ get: () => 0 }),
     controller: { my: true, level: options.level ?? 6 } as StructureController,
     find: () => [],
     terminal: options.terminal === undefined ? {
@@ -452,7 +467,264 @@ describe("carrierRole mineral hauling", () => {
     getProtoControllerLinkContainer.mockReturnValue(null);
   }
 
+  it("同 tick 两名 carrier 只领取一批已授权市场备货的 1,000 单位", () => {
+    resetCarrierFixture();
+    const room = createRoom("W3N2");
+    const storage = room.storage as StructureStorage;
+    const terminal = room.terminal as StructureTerminal;
+    Object.assign(storage, {
+      room,
+      pos: { x: 10, y: 10, roomName: room.name },
+      store: {
+        getUsedCapacity: (resource?: ResourceConstant) =>
+          resource === RESOURCE_CATALYST ? 5_000 : 0,
+        getFreeCapacity: () => 1_000,
+      },
+    });
+    Object.assign(terminal, {
+      room,
+      pos: { x: 11, y: 10, roomName: room.name },
+      store: {
+        getUsedCapacity: () => 0,
+        getFreeCapacity: () => 5_000,
+      },
+    });
+    installCarrierTaskTestObjects([storage, terminal]);
+    replaceCarrierTasksForProducerRoom("resourceControl:preload", room.name, [{
+      id: `resourceControl:terminal_feed:${room.name}:${RESOURCE_CATALYST}`,
+      type: "terminal_feed",
+      dispatchClass: "market_egress",
+      priority: 80,
+      steps: [{
+        id: "X:storage->terminal",
+        resource: RESOURCE_CATALYST,
+        fromKind: "storage",
+        toKind: "terminal",
+        fromId: storage.id,
+        toId: terminal.id,
+        amount: 1_000,
+      }],
+    }]);
+    getEnergyStoreTarget.mockReturnValue(null);
+    const first = createCreep(room);
+    const second = { ...createCreep(room), name: "carrier-2", withdraw: jest.fn(() => OK) } as Creep;
+    Game.creeps = { [first.name]: first, [second.name]: second };
+    carrierRole().source?.(first);
+    carrierRole().source?.(second);
+    expect(first.withdraw).toHaveBeenCalledWith(storage, RESOURCE_CATALYST, 800);
+    expect(second.withdraw).toHaveBeenCalledWith(storage, RESOURCE_CATALYST, 200);
+  });
+
   beforeEach(resetCarrierFixture);
+
+  it.each([STRUCTURE_SPAWN, STRUCTURE_EXTENSION])("已绑定扩展技能时取消旧 %s 配送，冷却期间改送仓库", type => {
+    const room = createRoom("W130N5", { level: 7 });
+    room.energyCapacityAvailable = 5600;
+    const old = { id: "manual-energy", room, structureType: type, pos: new MockPos(10,10,room.name),
+      store: createMockStore({},300) } as unknown as AnyStoreStructure;
+    const storage = room.storage!;
+    Object.assign(storage, {room, pos:new MockPos(11,10,room.name), store:createMockStore({},10000)});
+    const creep = createCreep(room);
+    Object.assign(creep, { store: createMockStore({ [RESOURCE_ENERGY]: 100 },800), pos: new MockPos(10,11,room.name) });
+    Game.creeps[creep.name] = creep;
+    const pc = { name:"pc", memory:{homeRoom:room.name}, powers:{[PWR_OPERATE_EXTENSION]:{level:2,cooldown:38}} } as unknown as PowerCreep;
+    Game.powerCreeps = {pc};
+    installCarrierTaskTestObjects([old,storage]);
+    Object.assign(ensureCreepAssignmentState(creep.name), {
+      carrierPlanMode:"deliver", carrierPlanTargetId:old.id, carrierPlanTargetKind:"structure",
+    });
+    getEnergyStoreTarget.mockReturnValueOnce(storage);
+    carrierRole().target(creep);
+    expect(creep.transfer).toHaveBeenCalledWith(storage,RESOURCE_ENERGY);
+    expect(ensureCreepAssignmentState(creep.name).carrierPlanTargetId).not.toBe(old.id);
+  });
+
+  it("升至八级后丢弃旧的 Spawn 配送计划，同帧改补 Extension", () => {
+    const room = createRoom("W130N4", { level: 8 });
+    room.energyCapacityAvailable = 12900;
+    const spawn = { id: "stale", room, structureType: STRUCTURE_SPAWN, pos: new MockPos(10,10,room.name),
+      store: createMockStore({},300) } as unknown as StructureSpawn;
+    const extension = { id: "new", room, structureType: STRUCTURE_EXTENSION, pos: new MockPos(11,10,room.name),
+      store: createMockStore({},200) } as unknown as StructureExtension;
+    const creep = createCreep(room);
+    Object.assign(creep, { store: createMockStore({ [RESOURCE_ENERGY]: 100 },800), pos: new MockPos(10,11,room.name) });
+    Game.creeps[creep.name] = creep;
+    installCarrierTaskTestObjects([spawn, extension]);
+    Object.assign(ensureCreepAssignmentState(creep.name), {
+      carrierPlanMode: "deliver", carrierPlanTargetId: spawn.id, carrierPlanTargetKind: "structure",
+    });
+    getEnergyStoreTarget.mockReturnValueOnce(extension);
+    carrierRole().target(creep);
+    expect(creep.transfer).toHaveBeenCalledWith(extension, RESOURCE_ENERGY);
+    expect(ensureCreepAssignmentState(creep.name).carrierPlanTargetId).not.toBe(spawn.id);
+  });
+
+  it("优先清空接收 link，实际 Store 次帧到货后归仓，同 tick 不重复领取", () => {
+    useActualEnergyPickupReservationsForTest();
+    const room = createRoom("W1N1", { terminal: null });
+    const storage = room.storage!;
+    Object.assign(storage, { room, pos: new MockPos(10, 10, room.name) });
+    Object.assign(room.controller!, { pos: new MockPos(25, 25, room.name) });
+    let energy = 800, cargo = 0;
+    const receiver = { id: "receiver-link", my: true, structureType: STRUCTURE_LINK, room, pos: new MockPos(11, 10, room.name),
+      store: { getUsedCapacity: () => energy, getFreeCapacity: () => 800 - energy, getCapacity: () => 800 } } as unknown as StructureLink;
+    room.find = jest.fn((kind: FindConstant) => kind === FIND_STRUCTURES || kind === FIND_MY_STRUCTURES ? [storage, receiver] : []) as Room["find"];
+    const creep = createCreep(room);
+    Object.assign(creep, { pos: new MockPos(10, 11, room.name), store: {
+      getUsedCapacity: (resource?: ResourceConstant) => resource === undefined || resource === RESOURCE_ENERGY ? cargo : 0,
+      getFreeCapacity: () => 1000 - cargo, getCapacity: () => 1000,
+    } });
+    Game.creeps = { [creep.name]: creep };
+    installCarrierTaskTestObjects([storage, receiver]);
+    getEnergyStoreTarget.mockReturnValue(null);
+    const approaching = createCreep(room); approaching.name = "incoming-carrier";
+    Game.creeps[approaching.name] = approaching;
+    expect(reservePickupTarget(approaching, receiver, 300)).toBe(true);
+    const role = carrierRole();
+    expect(role.source(creep)).toBe(false);
+    expect(creep.withdraw).toHaveBeenCalledWith(receiver, RESOURCE_ENERGY, 500);
+    expect(role.source(creep)).toBe(false);
+    expect(creep.withdraw).toHaveBeenCalledTimes(1);
+    expect(ensureCreepAssignmentState(creep.name).carrierStorageOnlyMode).toBe(true);
+    Game.time++; cargo = 500; energy = 300;
+    expect(role.source(creep)).toBe(true);
+    role.target(creep);
+    expect(creep.transfer).toHaveBeenCalledWith(storage, RESOURCE_ENERGY);
+  });
+
+  it("低能量 Tower 可从 Storage/proto 取能，但不继承 Spawn 的 Terminal bootstrap 授权", () => {
+    const createLowTower = (room: Room): StructureTower => ({
+      id: `${room.name}-low-tower`,
+      structureType: STRUCTURE_TOWER,
+      room,
+      pos: { x: 12, y: 10, roomName: room.name },
+      store: {
+        getUsedCapacity: () => 394,
+        getCapacity: () => 1_000,
+        getFreeCapacity: () => 606,
+      },
+    } as unknown as StructureTower);
+
+    // 只有 Storage 中存在可取能量的 RCL8：取货后实际进入 target 补塔。
+    {
+      const room = createRoom("W130N2", { level: 8, terminal: null });
+      const storage = room.storage as StructureStorage;
+      Object.assign(storage, {
+        room,
+        pos: { x: 10, y: 10, roomName: room.name },
+        store: {
+          getUsedCapacity: (resource?: ResourceConstant) => resource === undefined || resource === RESOURCE_ENERGY ? 10_000 : 0,
+          getFreeCapacity: () => 100_000,
+        },
+      });
+      let carried = 0;
+      let towerEnergy = 394;
+      const tower = createLowTower(room);
+      Object.assign(tower, {
+        store: {
+          getUsedCapacity: () => towerEnergy,
+          getCapacity: () => 1_000,
+          getFreeCapacity: () => 1_000 - towerEnergy,
+        },
+      });
+      const creep = createCreep(room);
+      Object.assign(creep, {
+        store: {
+          getUsedCapacity: (resource?: ResourceConstant) => resource === undefined || resource === RESOURCE_ENERGY ? carried : 0,
+          getFreeCapacity: () => 400 - carried,
+        },
+        withdraw: jest.fn(() => { carried = 400; return OK; }),
+        transfer: jest.fn(() => { towerEnergy += carried; carried = 0; return OK; }),
+      });
+      Game.creeps[creep.name] = creep;
+      installCarrierTaskTestObjects([storage, tower]);
+      getEnergyStoreTarget.mockReturnValue(tower);
+      useActualEnergyPickupReservationsForTest();
+
+      expect(carrierRole().source(creep)).toBe(true);
+      expect(creep.withdraw).toHaveBeenCalledWith(storage, RESOURCE_ENERGY);
+      Game.time += 1;
+      expect(carrierRole().target(creep)).toBe(true);
+      expect(creep.transfer).toHaveBeenCalledWith(tower, RESOURCE_ENERGY);
+      expect(towerEnergy).toBe(794);
+    }
+
+    // 低 RCL 尚无 Storage，规划 Storage 格上的 proto container 也可供塔。
+    {
+      resetCarrierFixture();
+      const room = createRoom("W131N2", { level: 2, storage: null, terminal: null });
+      const proto = createCarrierTaskTestContainer(room, "tower-proto-storage", 10, { energy: 1_000 });
+      Object.assign(proto.pos, {
+        isEqualTo: (position: RoomPosition) => position.x === proto.pos.x && position.y === proto.pos.y,
+      });
+      Object.assign(room, {
+        find: jest.fn((type: FindConstant) => type === FIND_STRUCTURES ? [proto] : []),
+      });
+      const tower = createLowTower(room);
+      const creep = createCreep(room);
+      Game.creeps[creep.name] = creep;
+      getPlannedStoragePos.mockReturnValue(proto.pos);
+      getProtoStorageContainer.mockReturnValue(proto);
+      getEnergyStoreTarget.mockReturnValue(tower);
+      installCarrierTaskTestObjects([proto, tower]);
+      useActualEnergyPickupReservationsForTest();
+
+      carrierRole().source(creep);
+      expect(creep.withdraw).toHaveBeenCalledWith(proto, RESOURCE_ENERGY);
+    }
+
+    // bootstrap-only grant 允许 Spawn 使用较低 reserve，却不能让 Tower
+    // 绕过 terminalPickupRooms=false；已允许的 Tower 使用显式房间储备，不领取 bootstrap grant。
+    for (const terminalPickupEnabled of [false, true]) {
+      resetCarrierFixture();
+      const { room, creep } = installTerminalBootstrapEnergyScenario("W132N2", {
+        terminalEnergy: 21_000,
+        terminalReserve: 20_000,
+      });
+      Memory.cfg!.energyPickup!.terminalPickupRooms = { [room.name]: terminalPickupEnabled };
+      getEnergyStoreTarget.mockReturnValue(createLowTower(room));
+      useActualEnergyPickupReservationsForTest();
+
+      carrierRole().source(creep);
+      if (terminalPickupEnabled) expect(creep.withdraw).toHaveBeenCalledWith(room.terminal, RESOURCE_ENERGY, 800);
+      else expect(creep.withdraw).not.toHaveBeenCalled();
+      expect(Memory.runtime?.energyPickup?.terminalBootstrapRecovery?.[room.name]?.lastRecoveryPickupAt)
+        .toBeUndefined();
+    }
+
+    // 通用 Terminal 授权按显式房间储备计算余量，不记为 bootstrap pickup。
+    {
+      resetCarrierFixture();
+      const { room, terminal, creep } = installTerminalBootstrapEnergyScenario("W133N2", {
+        terminalEnergy: 50_400,
+        terminalReserve: 20_000,
+      });
+      Memory.cfg!.energyPickup!.terminalPickupRooms = { [room.name]: true };
+      getEnergyStoreTarget.mockReturnValue(createLowTower(room));
+      useActualEnergyPickupReservationsForTest();
+
+      carrierRole().source(creep);
+      expect(creep.withdraw).toHaveBeenCalledWith(terminal, RESOURCE_ENERGY, 800);
+      expect(Memory.runtime?.energyPickup?.terminalBootstrapRecovery?.[room.name]?.lastRecoveryPickupAt)
+        .toBeUndefined();
+    }
+
+    // Spawn 保留现有显式 bootstrap 例外和对应 reserve/记录。
+    {
+      resetCarrierFixture();
+      const { room, terminal, creep } = installTerminalBootstrapEnergyScenario("W134N2", {
+        terminalEnergy: 21_000,
+        terminalReserve: 20_000,
+      });
+      Memory.cfg!.energyPickup!.terminalPickupRooms = { [room.name]: false };
+      useActualEnergyPickupReservationsForTest();
+
+      carrierRole().source(creep);
+      expect(creep.withdraw).toHaveBeenCalledWith(terminal, RESOURCE_ENERGY, 800);
+      expect(Memory.runtime?.energyPickup?.terminalBootstrapRecovery?.[room.name]?.lastRecoveryPickupAt)
+        .toBe(Game.time);
+    }
+  });
 
 
   it("caps two same-tick recovery withdraw intents to their actual 800/200 claims without market exposure", () => {
@@ -716,6 +988,94 @@ describe("carrierRole mineral hauling", () => {
       RESOURCE_KEANIUM,
       800,
     );
+  });
+
+  it("holds a real carrier terminal withdraw during T1 and resumes after drain", () => {
+    const { room, terminal } = installTerminalKeaniumPickupScenario("E3N59", 1_800);
+    const carrier = createCreep(room);
+    getEnergyStoreTarget.mockReturnValue(null);
+    Memory.runtime = {
+      treasuryProductionT1Quota: { runId: TREASURY_T1_RUN_ID, status: "dispatching" },
+    } as unknown as Memory["runtime"];
+
+    carrierRole().source?.(carrier);
+    expect(carrier.withdraw).not.toHaveBeenCalled();
+
+    (Memory.runtime as unknown as { treasuryProductionT1Quota: { status: string } })
+      .treasuryProductionT1Quota.status = "drained";
+    // 坏记录仅改 drained 不能解除保护；完整闭合是独立的角色单测装夹。
+    installDrainedT1Fixture();
+    Game.time += 1;
+    carrierRole().source?.(carrier);
+    expect(carrier.withdraw).toHaveBeenCalledWith(terminal, RESOURCE_KEANIUM, 800);
+  });
+
+  it("holds cargo already carried toward the T1 destination terminal", () => {
+    const room = createRoom("E4N58");
+    const storage = room.storage as StructureStorage;
+    const terminal = room.terminal as StructureTerminal;
+    Object.assign(storage, {
+      room,
+      pos: { x: 10, y: 10, roomName: room.name },
+      store: {
+        getUsedCapacity: (resource?: ResourceConstant) =>
+          resource === RESOURCE_ENERGY ? 500 : 0,
+        getFreeCapacity: () => 100_000,
+      },
+    });
+    Object.assign(terminal, {
+      room,
+      pos: { x: 11, y: 10, roomName: room.name },
+      store: {
+        getUsedCapacity: () => 0,
+        getFreeCapacity: () => 100_000,
+      },
+    });
+    installCarrierTaskTestObjects([storage, terminal]);
+    replaceCarrierTasksForProducerRoom("resourceControl:preload", room.name, [{
+      id: "T1-destination-energy-preload",
+      type: "terminal_feed",
+      dispatchClass: "capacity_relief",
+      priority: 80,
+      steps: [{
+        id: "energy:storage->terminal",
+        resource: RESOURCE_ENERGY,
+        fromKind: "storage",
+        toKind: "terminal",
+        fromId: storage.id,
+        toId: terminal.id,
+        amount: 100,
+      }],
+    }]);
+    let carried = 0;
+    const carrier = {
+      ...createCreep(room),
+      store: {
+        getUsedCapacity: (resource?: ResourceConstant) =>
+          resource === undefined || resource === RESOURCE_ENERGY ? carried : 0,
+        getFreeCapacity: () => 800 - carried,
+      },
+      withdraw: jest.fn(() => { carried = 100; return OK; }),
+      transfer: jest.fn(() => { carried = 0; return OK; }),
+    } as unknown as Creep;
+    getEnergyStoreTarget.mockReturnValue(null);
+    carrierRole().source?.(carrier);
+    expect(carrier.withdraw).toHaveBeenCalledWith(storage, RESOURCE_ENERGY, 100);
+
+    Memory.runtime = {
+      treasuryProductionT1Quota: { runId: TREASURY_T1_RUN_ID, status: "dispatching" },
+    } as unknown as Memory["runtime"];
+    carrierRole().target(carrier);
+    expect(carrier.transfer).not.toHaveBeenCalled();
+    expect(getCreepAssignmentState(carrier.name)?.synthesisCarrierPendingToId)
+      .toBe(terminal.id);
+
+    (Memory.runtime as unknown as { treasuryProductionT1Quota: { status: string } })
+      .treasuryProductionT1Quota.status = "drained";
+    installDrainedT1Fixture();
+    Game.time += 1;
+    carrierRole().target(carrier);
+    expect(carrier.transfer).toHaveBeenCalledWith(terminal, RESOURCE_ENERGY);
   });
 
   it("keeps exact producer stickiness and reselects by priority after owner removal", () => {
@@ -1065,6 +1425,21 @@ describe("carrierRole mineral hauling", () => {
     }
   });
 
+  it("两名 carrier 对同一供料步骤共同遵守额度，普通搬运仍可并行", () => {
+    const room = createRoom("W205N6");
+    const source = createCarrierTaskTestContainer(room, "supply-source", 2, { [RESOURCE_UTRIUM]: 5_000 });
+    const target = createCarrierTaskTestContainer(room, "supply-target", 3);
+    installCarrierTaskTestObjects([source, target]);
+    const draft = createMineralHaulTaskDraft("shared-supply", 100, RESOURCE_UTRIUM, source, target, 100);
+    replaceCarrierTasksForProducerRoom("supply-test", room.name, [{ ...draft, type: "lab_supply" }]);
+    const first = { ...createCreep(room), name: "supply-first" } as Creep;
+    const second = { ...createCreep(room), name: "supply-second" } as Creep;
+    Game.creeps = { [first.name]: first, [second.name]: second };
+    carrierRole().source?.(first); carrierRole().source?.(second);
+    expect(first.withdraw).toHaveBeenCalledWith(source, RESOURCE_UTRIUM, 100);
+    expect(second.withdraw).not.toHaveBeenCalled();
+  });
+
   it("allows multiple carriers to bind and withdraw from an ordinary task in the same tick", () => {
     const room = createRoom("W205N5");
     const source = createCarrierTaskTestContainer(
@@ -1230,4 +1605,44 @@ describe("carrierRole mineral hauling", () => {
     expect(getCreepAssignmentState(creep.name)?.synthesisCarrierPendingTaskRef)
       .toBeUndefined();
   });
+
+it("杂物优先搬至非道路 container 上再放下，container 铺路后改用 storage 旁空地", () => {
+  setupRoomPositionGlobal();
+  const storage = { id: "full-storage", structureType: STRUCTURE_STORAGE, pos: new MockPos(25, 25, "W140N2"),
+    store: { getFreeCapacity: () => 0 } } as unknown as StructureStorage;
+  const room = createRoom("W140N2", { storage, terminal: null });
+  const creep = createCreep(room);
+  const container = createCarrierTaskTestContainer(room, "drop-container", 22, {}, 0);
+  const structures: Structure[] = [storage, container];
+  room.find = jest.fn((kind: FindConstant) => kind === FIND_STRUCTURES ? structures : []) as Room["find"];
+  Object.assign(creep, { pos: new MockPos(10, 10, room.name), store: { H: 50,
+    getUsedCapacity: (r?: ResourceConstant) => r === undefined || r === RESOURCE_HYDROGEN ? 50 : 0 }, drop: jest.fn(() => OK) });
+  carrierRole().target(creep);
+  expect(creep.drop).not.toHaveBeenCalled();
+  expect(moveToTarget).toHaveBeenLastCalledWith(creep, container.pos, 0);
+  Object.assign(creep, { pos: new MockPos(container.pos.x, container.pos.y, room.name) });
+  carrierRole().target(creep);
+  expect(creep.drop).toHaveBeenCalledWith(RESOURCE_HYDROGEN);
+  (creep.drop as jest.Mock).mockClear();
+  structures.push({ id: "container-road", structureType: STRUCTURE_ROAD, pos: container.pos } as unknown as StructureRoad);
+  carrierRole().target(creep);
+  expect(creep.drop).not.toHaveBeenCalled();
+  const destination = moveToTarget.mock.calls[moveToTarget.mock.calls.length - 1][1] as RoomPosition;
+  expect(storage.pos.getRangeTo(destination)).toBe(1);
+});
+
+it("没有杂物卸货空间时不从墓碑取矿物，已带矿物则放下恢复工作", () => {
+  const room = createRoom("W140N1", { level: 3, storage: null, terminal: null });
+  const creep = createCreep(room);
+  const tombstone = { id: "mineral-tomb", pos: creep.pos, store: {
+    H: 50, getUsedCapacity: (r?: ResourceConstant) => r === undefined || r === RESOURCE_HYDROGEN ? 50 : 0,
+  } } as unknown as Tombstone;
+  room.find = jest.fn((kind: FindConstant) => kind === FIND_TOMBSTONES ? [tombstone] : []) as Room["find"];
+  carrierRole().source!(creep);
+  expect(creep.withdraw).not.toHaveBeenCalledWith(tombstone, RESOURCE_HYDROGEN);
+  Object.assign(creep, { store: { H: 50, getUsedCapacity: (r?: ResourceConstant) => r === undefined || r === RESOURCE_HYDROGEN ? 50 : 0 }, drop: jest.fn(() => OK) });
+  carrierRole().target(creep);
+  expect(creep.drop).toHaveBeenCalledWith(RESOURCE_HYDROGEN);
+});
+
 });

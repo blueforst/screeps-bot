@@ -1,3 +1,4 @@
+import { isDue } from "@/runtime/cadence";
 import {
   normalizeCpuMonitorConfig,
   persistCpuMonitorSample,
@@ -5,6 +6,8 @@ import {
   getCpuMonitorHistory,
 } from "@/runtime/cpuMonitor";
 import type { CpuMonitorSnapshotV2, CpuMonitorRoomSummary } from "@/runtime/cpuMonitor";
+import { beginCpuTickHealth, markCpuTickPhase, markCpuTickCreep, completeCpuTickHealth } from "@/runtime/cpuTickHealth";
+import { getRuntimeRoomFaults } from "@/runtime/runtimeIsolation";
 
 export interface TickCpuProfiler {
   measure<T>(phase: string, fn: () => T): T;
@@ -24,21 +27,25 @@ export function getCpuPhaseHistory(): CpuMonitorSnapshotV2[] {
   return getCpuMonitorHistory();
 }
 
-function createNoopProfiler(): TickCpuProfiler {
+function createNoopProfiler(trackHealth = false): TickCpuProfiler {
   return {
     measure<T>(_phase: string, fn: () => T): T {
+      if (trackHealth) markCpuTickPhase(_phase);
       return fn();
     },
     recordFixedAction(_phase: string, _count = 1): void {
       return;
     },
     measureCreep(_creep: Creep, fn: () => void): void {
+      if (trackHealth) markCpuTickCreep(_creep.name);
       fn();
+      if (trackHealth) markCpuTickCreep();
     },
     measureRoomPhase<T>(_phase: string, _roomName: string, fn: () => T): T {
       return fn();
     },
     flush(): void {
+      if (trackHealth) completeCpuTickHealth();
       return;
     },
   };
@@ -52,15 +59,77 @@ export function measureCpuPhase<T>(phase: string, fn: () => T): T {
   return activeTickCpuProfiler.measure(phase, fn);
 }
 
+// 细分计时上下文只保留当前 Game / tick；采样条件与 createTickCpuProfiler 一致。
+// PB 诊断不依赖逐 creep 聚合开关，也不在非采样 tick 覆盖 health 的业务阶段。
+interface CpuPhaseTimingContext {
+  game: typeof Game;
+  tick: number;
+  sampled: boolean;
+  perCreep: boolean;
+  labels: string[];
+}
+
+let phaseTimingContext: CpuPhaseTimingContext | undefined;
+
+function getCpuPhaseTimingContext(): CpuPhaseTimingContext {
+  if (!phaseTimingContext || phaseTimingContext.game !== Game || phaseTimingContext.tick !== Game.time) {
+    const config = normalizeCpuMonitorConfig(Memory.cfg?.cpuProfiler);
+    const sampled = config.enabled && isDue("cpuProfiler.sample", config.sampleInterval);
+    phaseTimingContext = {
+      game: Game,
+      tick: Game.time,
+      sampled,
+      perCreep: sampled && config.roomRoleAggregation,
+      labels: [],
+    };
+  }
+  return phaseTimingContext;
+}
+
+/** 同步诊断 span：稳定标签按调用路径汇总 inclusive CPU，异常时也恢复路径。 */
+export function measureSampledCpuPhase<T>(label: string, fn: () => T): T {
+  const context = getCpuPhaseTimingContext();
+  if (!context.sampled) return fn();
+  context.labels.push(label);
+  try {
+    return measureCpuPhase(context.labels.join("/"), fn);
+  } finally {
+    context.labels.pop();
+  }
+}
+
+export function isPerCreepPhaseTimingEnabled(): boolean {
+  return getCpuPhaseTimingContext().perCreep;
+}
+
+/** 仅供测试：同一 tick 内切换 Memory.cfg 后强制重算开关。 */
+export function resetPerCreepPhaseTimingCacheForTest(): void {
+  phaseTimingContext = undefined;
+}
+
 export function measureCreepDecision<T>(fn: () => T): T {
+  if (!isPerCreepPhaseTimingEnabled()) {
+    return fn();
+  }
   return measureCpuPhase("creepWork:decision", fn);
 }
 
 export function measureCreepPathing<T>(fn: () => T): T {
+  if (!isPerCreepPhaseTimingEnabled()) {
+    return fn();
+  }
   return measureCpuPhase("creepWork:pathing", fn);
 }
 
 export function measureCreepIntent<T>(fn: () => T): T {
+  if (!isPerCreepPhaseTimingEnabled()) {
+    // fixed-action count 与计时无关，关闭细分计时时照常记录。
+    const result = fn();
+    if (result === OK) {
+      activeTickCpuProfiler.recordFixedAction("creepWork");
+    }
+    return result;
+  }
   return measureCpuPhase("creepWork:intent", () => {
     const result = fn();
     if (result === OK) {
@@ -79,15 +148,16 @@ export function recordFixedCpuAction(phase: string, count = 1): void {
 
 export function createTickCpuProfiler(): TickCpuProfiler {
   const config = normalizeCpuMonitorConfig(Memory.cfg?.cpuProfiler);
+  beginCpuTickHealth();
 
   // Zero-overhead: disabled profiler never calls Game.cpu.getUsed()
   if (!config.enabled) {
-    return createNoopProfiler();
+    return createNoopProfiler(true);
   }
 
   // Zero-overhead: enabled but non-sample tick never calls Game.cpu.getUsed()
-  if (Game.time % config.sampleInterval !== 0) {
-    return createNoopProfiler();
+  if (!isDue("cpuProfiler.sample", config.sampleInterval)) {
+    return createNoopProfiler(true);
   }
 
   // Sample tick: measure CPU with full instrumentation
@@ -95,6 +165,11 @@ export function createTickCpuProfiler(): TickCpuProfiler {
   const phases: Record<string, number> = {};
   const fixedActionCounts: Record<string, number> = {};
   const rooms: Record<string, CpuMonitorRoomSummary> = {};
+  // roomRoleAggregation=false 时不逐 creep 成对计时：顶层 creepWork phase
+  // 仍由 measure() 覆盖总开销，fixed action count 照常记录。
+  const perCreepTiming = config.roomRoleAggregation;
+  let measurementDepth = 0;
+  let topLevelUsed = 0;
 
   function ensureRoom(roomName: string): CpuMonitorRoomSummary {
     if (!rooms[roomName]) {
@@ -115,12 +190,16 @@ export function createTickCpuProfiler(): TickCpuProfiler {
 
   return {
     measure<T>(phase: string, fn: () => T): T {
+      if (measurementDepth === 0) markCpuTickPhase(phase);
+      measurementDepth += 1;
       const start = Game.cpu.getUsed();
       try {
         return fn();
       } finally {
+        measurementDepth -= 1;
         const delta = Math.max(0, Game.cpu.getUsed() - start);
         phases[phase] = (phases[phase] || 0) + delta;
+        if (measurementDepth === 0) topLevelUsed += delta;
       }
     },
 
@@ -129,9 +208,16 @@ export function createTickCpuProfiler(): TickCpuProfiler {
     },
 
     measureCreep(creep: Creep, fn: () => void): void {
+      markCpuTickCreep(creep.name);
+      if (!perCreepTiming) {
+        fn();
+        markCpuTickCreep();
+        return;
+      }
       const start = Game.cpu.getUsed();
       try {
         fn();
+        markCpuTickCreep();
       } finally {
         const delta = Math.max(0, Game.cpu.getUsed() - start);
         const role = creep.memory?.role || "unknown";
@@ -151,15 +237,19 @@ export function createTickCpuProfiler(): TickCpuProfiler {
     },
 
     flush(): void {
-      const totalUsed = Math.max(0, Game.cpu.getUsed() - loopStartUsed);
-      const tracked = Object.values(phases).reduce((sum, used) => sum + used, 0);
-      const untracked = Math.max(0, totalUsed - tracked);
+      const tickUsedAtFlush = Game.cpu.getUsed();
+      const totalUsed = Math.max(0, tickUsedAtFlush - loopStartUsed);
+      const untracked = Math.max(0, totalUsed - topLevelUsed);
       const heap = captureCpuMonitorHeap(config);
 
       const snapshot: CpuMonitorSnapshotV2 = {
         tick: Game.time,
         shard: Game.shard.name,
         totalUsed,
+        startupUsed: loopStartUsed,
+        tickUsedAtFlush,
+        topLevelUsed,
+        roomFaults: getRuntimeRoomFaults(),
         bucket: Game.cpu.bucket,
         limit: Game.cpu.limit,
         tickLimit: Game.cpu.tickLimit,
@@ -182,6 +272,7 @@ export function createTickCpuProfiler(): TickCpuProfiler {
       };
 
       persistCpuMonitorSample(snapshot, config);
+      completeCpuTickHealth();
     },
   };
 }

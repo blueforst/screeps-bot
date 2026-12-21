@@ -1,3 +1,4 @@
+import type { WarTask } from "@/runtime/war/store";
 import type { CreepConfig } from "@/types/system";
 import type { DirectAutomationState } from "@/runtime/marketSaleDirectAutomation";
 import type {
@@ -16,9 +17,15 @@ import type {
   MarketBaseResourceContinuousReviewSnapshot,
 } from "@/runtime/marketSaleAutomation";
 import type { RemoteMiningTask } from "@/runtime/remoteMining";
+import type { DepositHarvestTask } from "@/runtime/depositHarvest";
+import type { PermitChainStorageMemory } from "@/runtime/permitChainSegments";
+import type { CompactMarketState } from "@/runtime/market/state";
 
 declare global {
   interface ScreepsMemoryData {
+    market?: CompactMarketState;
+    permitChainSegments?: PermitChainStorageMemory;
+    depositHarvest?: Record<string, DepositHarvestTask>;
     creepConfigs?: Record<string, CreepConfig>;
     manualUpgraders?: Record<
       string,
@@ -26,6 +33,8 @@ declare global {
         createdAt: number;
         updatedAt: number;
         maintenance?: true;
+        boostedUpgrade?: true;
+        boostCompound?: ResourceConstant;
       }
     >;
     marketSaleAutomation?: {
@@ -203,7 +212,7 @@ declare global {
           updatedAt: number;
           origin: "manual" | "automatic";
           lastProgressAt: number;
-          blockedReason?: "receiver_capacity" | "source_depleted" | "insufficient_terminal_resource_or_fee";
+          blockedReason?: "receiver_capacity" | "source_depleted" | "source_protected" | "insufficient_terminal_resource_or_fee";
           blockedSince?: number;
           reason?: string;
           lastError?: string;
@@ -235,6 +244,10 @@ declare global {
         mode?: "normal" | "npcStronghold";
         flagName: string;
         planReady: boolean;
+        blockedReason?: string;
+        blockedUntil?: number;
+        sourceBlockedSince?: number;
+        scoutStartedAt?: number;
         claimCompleted: boolean;
         scoutSafe?: boolean;
         scoutRouteRooms?: string[];
@@ -246,6 +259,9 @@ declare global {
           positions: { x: number; y: number; roomName: string }[];
           generatedAt: number;
         };
+        /** 持久路径生成失败/被运行时验证删除后的重试节流（同一 key）。 */
+        travelPathRetryAt?: number;
+        travelPathRetryKey?: string;
         dangerousRooms?: string[];
         temporaryDangerousRooms?: Record<string, number>;
         permanentDangerousRooms?: string[];
@@ -256,53 +272,13 @@ declare global {
         updatedAt: number;
       }
     >;
-    war?: Record<
-      string,
-      {
-        targetRoom: string;
-        sourceRoom: string;
-        status: "queued" | "staging" | "clearing" | "downgrading" | "patrol_waiting" | "done" | "failed";
-        reason: "npc_reservation" | "manual";
-        routeRooms?: string[];
-        squad?: "standard" | "t3Duo";
-        boostTier?: "t3";
-        boostLabs?: string[];
-        boostStatus?: "preparing" | "ready" | "failed";
-        oneShot?: boolean;
-        failReason?: string;
-        attempts: number;
-        createdAt: number;
-        updatedAt: number;
-        statusSince?: number;
-        lastHostileSeenAt?: number;
-        clearSince?: number;
-        completedAt?: number;
-        assetsReleasedAt?: number;
-        controllerAttackerLastQueuedAt?: number;
-        generationCounter?: number;
-        activeGeneration?: {
-          id: number;
-          phase: "preparing" | "assembling" | "deployed";
-          createdAt: number;
-          boostTaskId: string;
-          boostGateOpenedAt?: number;
-          deployedAt?: number;
-          configNames: {
-            meleeAttacker: string;
-            healer: string;
-          };
-        };
-        patrolRooms?: string[];
-        patrolIndex?: number;
-        patrolInterval?: number;
-        patrolNextSweepAt?: number;
-      }
-    >;
+    war?: Record<string, WarTask>;
     roomPlanner?: {
       [roomName: string]: {
         layout: { [structureType: string]: { x: number; y: number }[] };
         timestamp: string;
         savedAt: number;
+        controllerLinkRetryAt?: number;
       };
     };
     rescue?: Record<
@@ -327,6 +303,7 @@ declare global {
         targetY: number;
         createdAt: number;
         updatedAt: number;
+        emptyObservedAt?: number;
       }
     >;
     crossShardColonization?: Record<
@@ -355,6 +332,7 @@ declare global {
         claimerName?: string;
         bootstrapConfigNames?: string[];
         bootstrapDispatchedAt?: number;
+        bootstrapLaunched?: boolean;
         launchedAt?: number;
         claimedAt?: number;
         completedAt?: number;
@@ -362,6 +340,9 @@ declare global {
         createdAt: number;
         updatedAt: number;
         lastReadyAt?: number;
+        claimAttempts?: number;
+        remoteObservedVersion?: number;
+        remoteAdvancedAt?: number;
       }
     >;
     interShardPortals?: Record<

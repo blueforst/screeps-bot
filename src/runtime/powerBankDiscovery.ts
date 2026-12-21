@@ -1,9 +1,9 @@
-import { POWER_BANK_STATUS, isPowerBankPatrolRoom } from "@/runtime/powerBankConstants";
-import { updatePowerBankObservation } from "@/runtime/powerBankTaskState";
+import { POWER_BANK_STATUS, isPowerBankSearchRoom } from "@/runtime/powerBankConstants";
+import { isWaitingForPowerBankAdmission, updatePowerBankObservation } from "@/runtime/powerBankTaskState";
 
 export function ensureDiscoveryStore(): Record<string, PowerBankHarvestTask> {
   if (!Memory.data) {
-    (Memory as any).data = {};
+    Memory.data = {};
   }
   if (!Memory.data.powerBankHarvest) {
     Memory.data.powerBankHarvest = {};
@@ -33,7 +33,7 @@ export function countFreeAdjacentTiles(pos: RoomPosition): number {
 }
 
 export function recordPowerBankDiscovery(bank: StructurePowerBank): void {
-  if (!isPowerBankPatrolRoom(bank.pos.roomName)) {
+  if (!isPowerBankSearchRoom(bank.pos.roomName)) {
     return;
   }
 
@@ -91,6 +91,8 @@ export function cleanupStaleDiscoveries(): void {
       task.status === POWER_BANK_STATUS.DISCOVERED &&
       now - task.lastSeenTick > STALE_DISCOVERY_THRESHOLD
     ) {
+      // 尚在等待准入的记录由 manager 核对绝对衰减时间并统一结算。
+      if (isWaitingForPowerBankAdmission(task) && Number.isFinite(task.bankExpiresAt)) continue;
       delete store[id];
     }
   }

@@ -1,3 +1,4 @@
+import { runIsolatedRoomOperation } from "@/runtime/runtimeIsolation";
 import { hasSourceAdjacentLink } from "@/runtime/sourceLink";
 import { recordFixedCpuAction } from "@/runtime/cpuPhaseProfiler";
 import {
@@ -7,6 +8,7 @@ import {
   type LinkRoomRuntimeView,
 } from "@/runtime/linkNetworkMemory";
 import { getTickContextService } from "@/runtime/runtimeServices";
+import { isRemoteEntranceLink } from "@/runtime/remoteEntranceLink";
 
 const CLASSIFY_INTERVAL = 11;
 const LINKED_SOURCE_CONTAINER_CLEANUP_INTERVAL = 101;
@@ -38,7 +40,7 @@ function classifyRoomLinks(room: Room): LinkRoomRuntimeSnapshot {
     }
 
     const nearSource = sources.some((source) => link.pos.getRangeTo(source.pos) <= SOURCE_SENDER_RANGE);
-    if (nearSource) {
+    if (nearSource || isRemoteEntranceLink(link)) {
       senderIds.push(link.id);
     }
   }
@@ -117,12 +119,13 @@ export function hasSharedStorageControllerLinkCluster(room: Room): boolean {
   );
 }
 
-function chooseReceiverTarget(sender: StructureLink, receiverLinks: StructureLink[]): StructureLink | null {
+function chooseReceiverTarget(sender: StructureLink, receiverLinks: StructureLink[], incoming: ReadonlyMap<string, number>): StructureLink | null {
   const validReceivers = receiverLinks
-    .filter((receiver) => receiver.id !== sender.id && isLinkUnderfilled(receiver))
+    .filter((receiver) => receiver.id !== sender.id && isLinkUnderfilled(receiver) && receiver.store.getFreeCapacity(RESOURCE_ENERGY) > (incoming.get(receiver.id) ?? 0))
     .sort((a, b) => {
-      const aControllerPriority = isControllerReceiver(a) ? 0 : 1;
-      const bControllerPriority = isControllerReceiver(b) ? 0 : 1;
+      const entrySender = isRemoteEntranceLink(sender);
+      const aControllerPriority = (entrySender ? isStorageReceiverByPosition(a) : isControllerReceiver(a)) ? 0 : 1;
+      const bControllerPriority = (entrySender ? isStorageReceiverByPosition(b) : isControllerReceiver(b)) ? 0 : 1;
       if (aControllerPriority !== bControllerPriority) {
         return aControllerPriority - bControllerPriority;
       }
@@ -197,11 +200,12 @@ export function runLinkControl(): void {
   const myRooms = getTickContextService().getMyRooms();
 
   for (const room of myRooms) {
+    runIsolatedRoomOperation("runLinkControl", room.name, () => {
     cleanupLinkedSourceContainers(room);
 
     const roomData = getRoomLinkRuntime(room);
     if (roomData.senderIds.length === 0 || roomData.receiverIds.length === 0) {
-      continue;
+      return 0 as const;
     }
 
     const senderLinks = roomData.senderIds
@@ -212,23 +216,31 @@ export function runLinkControl(): void {
       .filter((link): link is StructureLink => !!link);
 
     if (senderLinks.length === 0 || receiverLinks.length === 0) {
-      continue;
+      return 0 as const;
     }
 
+    const incoming = new Map<string, number>();
     for (const sender of senderLinks) {
-      if (sender.cooldown > 0 || sender.store.getUsedCapacity(RESOURCE_ENERGY) <= 0) {
+      if (sender.cooldown > 0 || sender.store.getUsedCapacity(RESOURCE_ENERGY) < 400) {
         continue;
       }
 
-      const target = chooseReceiverTarget(sender, receiverLinks);
+      const target = chooseReceiverTarget(sender, receiverLinks, incoming);
       if (!target) {
         continue;
       }
 
-      const code = sender.transferEnergy(target);
+      const free = target.store.getFreeCapacity(RESOURCE_ENERGY) - (incoming.get(target.id) ?? 0);
+      const amount = Math.min(sender.store.getUsedCapacity(RESOURCE_ENERGY), free);
+      if (amount <= 0) continue;
+      const code = sender.transferEnergy(target, amount);
       if (code === OK) {
+        incoming.set(target.id, (incoming.get(target.id) ?? 0) + amount - Math.ceil(amount * LINK_LOSS_RATIO));
         recordFixedCpuAction("linkControl");
       }
     }
+  
+      return 0 as const;
+    });
   }
 }

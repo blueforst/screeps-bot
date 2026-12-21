@@ -7,6 +7,9 @@
  * 确认并删除 data 记录后自动释放。
  */
 
+import { isPermitChainStorageReady } from "@/runtime/permitChainStorageGuard";
+import { compactMarketOwnsExecution, compactMarketExposure } from "@/runtime/market/liveState";
+
 export interface MarketSaleTerminalExposure {
   reservedAmount: number;
   blocked: boolean;
@@ -436,6 +439,8 @@ export function compileMarketSaleTerminalExposureIndex(
 }
 
 export function compileLiveMarketSaleTerminalExposureIndex(): CompiledMarketSaleTerminalExposureIndex {
+  if (compactMarketOwnsExecution()) return { get: compactMarketExposure };
+  if (!isPermitChainStorageReady()) return { get: () => ({ reservedAmount: 0, blocked: true }) };
   const config = Memory.cfg?.marketSaleAutomation;
   const directStrategyActive =
     config?.mode === "direct" ||
@@ -546,6 +551,8 @@ export function getMarketSaleTerminalExposure(
   roomName: string,
   resourceType: ResourceConstant,
 ): MarketSaleTerminalExposure {
+  if (compactMarketOwnsExecution()) return compactMarketExposure(roomName, resourceType);
+  if (!isPermitChainStorageReady()) return { reservedAmount: 0, blocked: true };
   const config = Memory.cfg?.marketSaleAutomation;
   const directStrategyActive =
     config?.mode === "direct" ||
@@ -595,7 +602,7 @@ export function getTerminalAmountsOutsideMarketSaleExposure(
   const roomName = options.roomName ?? (
     terminal as StructureTerminal & { room?: Room }
   ).room?.name;
-  if (!roomName) {
+  if (!roomName || !isPermitChainStorageReady()) {
     for (const resource of uniqueResources) result.set(resource, 0);
     return result;
   }
@@ -721,6 +728,12 @@ export function getTerminalAmountOutsideMarketSaleExposure(
     roomName,
   );
   return inspection?.availableAmount || 0;
+}
+
+/** 工业配料可支配的实物库存，产品达标与封顶仍按物理总量计算。 */
+export function getProductionSupplyStock(room: Room, resource: ResourceConstant, factory?: StructureFactory | null): number {
+  const terminal = room.terminal ? getTerminalAmountOutsideMarketSaleExposure(room.terminal, resource, room.name) : 0;
+  return terminal + (room.storage?.store.getUsedCapacity(resource) ?? 0) + (factory?.store.getUsedCapacity(resource) ?? 0);
 }
 
 /**

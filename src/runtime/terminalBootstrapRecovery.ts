@@ -1,3 +1,5 @@
+import { getCreepConfigService, getTickContextService } from "@/runtime/runtimeServices";
+
 import { resolveRoomEnergyPolicy } from "@/runtime/roomEnergyPolicy";
 
 export const TERMINAL_BOOTSTRAP_RECOVERY_STABLE_TICKS = 25;
@@ -90,12 +92,12 @@ function isManagedLiveCreep(
     return false;
   }
 
-  const config = Memory.data?.creepConfigs?.[creep.memory.configName];
+  const config = getCreepConfigService().get(creep.memory.configName);
   return config?.role === role && config.roomName === roomName;
 }
 
 function hasStableManagedRoles(roomName: string): boolean {
-  const creeps = Object.values(Game.creeps);
+  const creeps = getTickContextService().getAllCreeps();
   const canonicalCarrierConfigName = `${roomName}:carrier:0`;
   const hasCanonicalCarrier = creeps.some((creep) =>
     isManagedLiveCreep(

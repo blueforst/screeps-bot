@@ -1,3 +1,6 @@
+import { outboundStatusRaw } from "@/runtime/console/outboundStatus";
+import { jsonCommand } from "@/runtime/console/jsonCommand";
+import { utf8ByteLength } from "@/util/utf8";
 import {
   cpuMonitorCommand,
   cpuMonitorRaw,
@@ -11,6 +14,7 @@ import {
   stopCpuProfilerExport,
   stopCpuProfilerRaw,
 } from "@/runtime/console/cpuProfilerCommands";
+import { depositStatusRaw, depositStatusCommand } from "@/runtime/depositStatus";
 import {
   registerOperationsConsoleCommands,
   spawnMaxCarrier,
@@ -74,8 +78,18 @@ import {
 } from "@/runtime/console/remoteDefenseCommands";
 import { clearHubSynthesisReactions } from "@/runtime/hubPlanner";
 import { collectHubProgressSnapshot } from "@/runtime/hubProgress";
-import { buildMemoryAuditSnapshot, MemoryAuditSnapshot } from "@/runtime/memoryAudit";
+import { buildMemoryAuditSnapshot, measureCreepMemoryFields, MemoryAuditSnapshot } from "@/runtime/memoryAudit";
 import { powerBankStatusCommand, powerBankStatusRaw } from "@/runtime/powerBankStatus";
+import {
+  armTreasuryT1FirstLive,
+  heartbeatTreasuryT1FirstLive,
+  closeTreasuryT1FirstLive,
+  treasuryT1FirstLiveStatus,
+} from "@/runtime/treasuryT1FirstLiveControl";
+
+import { armTreasuryT2FirstLive, heartbeatTreasuryT2FirstLive, closeTreasuryT2FirstLive, treasuryT2FirstLiveStatus } from "@/runtime/treasuryT2FirstLiveControl";
+import { armTreasuryT3FirstLive, prepareTreasuryT3FirstLive, heartbeatTreasuryT3FirstLive, closeTreasuryT3FirstLive, treasuryT3FirstLiveStatus } from "@/runtime/treasuryT3FirstLiveControl";
+import { enableTreasuryContinuousOH, enableTreasuryContinuousOHFromDemand, stopTreasuryContinuousOH, treasuryContinuousOHStatus, acceptTreasuryContinuousOHPilot } from "@/runtime/treasuryContinuousOHControl";
 
 interface SynthesisControlStatusResult {
   ok: true;
@@ -108,9 +122,7 @@ export function statusSynthesisControlRaw(): SynthesisControlStatusResult {
   };
 }
 
-export function statusSynthesisControlCommand(): string {
-  return JSON.stringify(statusSynthesisControlRaw());
-}
+export const statusSynthesisControlCommand = jsonCommand(() => statusSynthesisControlRaw());
 
 export function statusHubRaw(): Record<string, unknown> {
   const hub = Memory.cfg?.hub;
@@ -130,9 +142,7 @@ export function statusHubRaw(): Record<string, unknown> {
   };
 }
 
-export function statusHubCommand(): string {
-  return JSON.stringify(statusHubRaw(), null, 2);
-}
+export const statusHubCommand = jsonCommand(() => statusHubRaw(), 2);
 
 export function stopHubRaw(): Record<string, unknown> {
   const hub = Memory.cfg?.hub;
@@ -145,27 +155,28 @@ export function stopHubRaw(): Record<string, unknown> {
   return { ok: true, hubRoomName, enabled: false, reactionsCleared: true };
 }
 
-export function stopHubCommand(): string {
-  return JSON.stringify(stopHubRaw(), null, 2);
-}
+export const stopHubCommand = jsonCommand(() => stopHubRaw(), 2);
 
 export function hubProgressRaw(): ReturnType<typeof collectHubProgressSnapshot> {
   return collectHubProgressSnapshot();
 }
 
-export function hubProgressCommand(): string {
-  return JSON.stringify(hubProgressRaw(), null, 2);
-}
+export const hubProgressCommand = jsonCommand(() => hubProgressRaw(), 2);
 
 export function memoryAuditRaw(): MemoryAuditSnapshot {
-  return buildMemoryAuditSnapshot(Memory);
+  return {
+    ...buildMemoryAuditSnapshot(Memory, { maxDepth: 2 }),
+    persistedBytes: utf8ByteLength(RawMemory.get()),
+    creepFields: measureCreepMemoryFields(Memory.creeps),
+  };
 }
 
-export function memoryAudit(): string {
-  return JSON.stringify(memoryAuditRaw(), null, 2);
-}
+export const memoryAudit = jsonCommand(() => memoryAuditRaw(), 2);
 
 export function registerConsoleCommands(): void {
+  global.outboundStatusRaw = outboundStatusRaw;
+  global.depositStatus = depositStatusCommand;
+  global.depositStatusRaw = depositStatusRaw;
   registerOperationsConsoleCommands();
   registerTelemetryConsoleCommands();
   registerCpuProfilerConsoleCommands();
@@ -179,6 +190,24 @@ export function registerConsoleCommands(): void {
   global.hubProgressRaw = hubProgressRaw;
   global.memoryAudit = memoryAudit;
   global.memoryAuditRaw = memoryAuditRaw;
+  global.armTreasuryT2FirstLive = armTreasuryT2FirstLive;
+  global.heartbeatTreasuryT2FirstLive = heartbeatTreasuryT2FirstLive;
+  global.closeTreasuryT2FirstLive = closeTreasuryT2FirstLive;
+  global.treasuryT2FirstLiveStatus = treasuryT2FirstLiveStatus;
+  global.armTreasuryT3FirstLive = armTreasuryT3FirstLive;
+  global.prepareTreasuryT3FirstLive = prepareTreasuryT3FirstLive;
+  global.heartbeatTreasuryT3FirstLive = heartbeatTreasuryT3FirstLive;
+  global.closeTreasuryT3FirstLive = closeTreasuryT3FirstLive;
+  global.treasuryT3FirstLiveStatus = treasuryT3FirstLiveStatus;
+  global.enableTreasuryContinuousOH = enableTreasuryContinuousOH;
+  global.enableTreasuryContinuousOHFromDemand = enableTreasuryContinuousOHFromDemand;
+  global.stopTreasuryContinuousOH = stopTreasuryContinuousOH;
+  global.treasuryContinuousOHStatus = treasuryContinuousOHStatus;
+  global.acceptTreasuryContinuousOHPilot = acceptTreasuryContinuousOHPilot;
+  global.armTreasuryT1FirstLive = armTreasuryT1FirstLive;
+  global.heartbeatTreasuryT1FirstLive = heartbeatTreasuryT1FirstLive;
+  global.closeTreasuryT1FirstLive = closeTreasuryT1FirstLive;
+  global.treasuryT1FirstLiveStatus = treasuryT1FirstLiveStatus;
   global.powerBankStatus = powerBankStatusCommand;
   global.powerBankStatusRaw = powerBankStatusRaw;
   registerResourceTransferConsoleCommands();
@@ -209,6 +238,8 @@ export {
   remoteDefenseStatusRaw,
   powerBankStatusCommand,
   powerBankStatusRaw,
+  depositStatusCommand,
+  depositStatusRaw,
   spawnMaxCarrier,
   spawnMaxCarrierCommand,
   spawnMaxCarrierRaw,

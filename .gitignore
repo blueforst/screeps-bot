@@ -2,11 +2,39 @@ node_modules/
 dist/
 .secret.json
 coverage/
-AGENTS.md
-monitor-data/
+# monitor-data 原始数据不入库（线上运行数据/私有 Memory 快照），仅白名单证据文件入库；
+# 原始文件以 derived-canary2/manifest-sha256.json 的 SHA-256 锚定
+monitor-data/*
+!monitor-data/analyze-canary2-v2.mjs
+!monitor-data/analyze-e5n59-era-metrics.mjs
+!monitor-data/collect-baseline.mjs
+!monitor-data/collect-segment.mjs
+!monitor-data/rollback-canary2.mjs
+!monitor-data/collect-baseline2.log
+!monitor-data/collect-canary2.log
+!monitor-data/collect-segment-baseline2.log
+!monitor-data/collect-segment-canary2.log
+!monitor-data/derived-canary2/
+!monitor-data/analyze-canary3.mjs
+!monitor-data/apply-budget-cpu3.mjs
+!monitor-data/apply-budget-inventory-shadow.mjs
+!monitor-data/apply-budget-inventory-phase2.mjs
+!monitor-data/apply-budget-inventory-phase3.mjs
+!monitor-data/inventory-shadow-phase3-evidence.md
+!monitor-data/collect-jest-counts.cjs
+!monitor-data/set-canary3-config.cjs
+!monitor-data/derived-canary3/
+# collect-canary3.log 不再入库：Screeps 429 错误响应体内含带 token 的
+# noratelimit 链接（历史版本截断后泄露 token 前缀，已重写历史清除）；
+# 磁盘原始日志由 derived-canary3/log-summary.json 的 SHA-256 锚定。
 graphify-out/
 .graphify*
 .DS_Store
 .sisyphus/
 .opencode/
 .worktrees/
+.env
+
+# 本地代理指令保留在磁盘，不随仓库发布。
+CLAUDE.md
+claude.md

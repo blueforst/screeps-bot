@@ -1,3 +1,4 @@
+import { utf8ByteLength } from "@/util/utf8";
 import type { CarrierDispatchRef } from "@/runtime/dispatchOwnership/ref";
 import { getMemoryService } from "@/runtime/runtimeServices";
 
@@ -562,29 +563,6 @@ function defineRecordValue<T>(target: Record<string, T>, key: string, value: T):
 
 function createRecord<T>(): Record<string, T> {
   return Object.create(null) as Record<string, T>;
-}
-
-function utf8ByteLength(value: string): number {
-  let bytes = 0;
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    if (code <= 0x7f) {
-      bytes += 1;
-    } else if (code <= 0x7ff) {
-      bytes += 2;
-    } else if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length) {
-      const next = value.charCodeAt(index + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        bytes += 4;
-        index += 1;
-      } else {
-        bytes += 3;
-      }
-    } else {
-      bytes += 3;
-    }
-  }
-  return bytes;
 }
 
 function serializeLogisticsWire(value: unknown): string | null {
@@ -2207,6 +2185,23 @@ function isSynthesisObservationRecord(value: unknown): value is SynthesisLogisti
     && (legacySourceRoomName === undefined || isRoomName(legacySourceRoomName))
     && (legacyTaskId === undefined || isNonEmptyBoundedString(legacyTaskId, 512))
     && optionalAmounts.every((amount) => amount === undefined || isStoredAmount(amount));
+}
+
+/** 输入失败时原子撤回尚未执行的规划证据；已接受运输及世代高水位保留。 */
+export function invalidateLogisticsProducerSnapshot(producer: string): boolean {
+  const ensured = ensureLogisticsControlStore();
+  if (!ensured.ok) return false;
+  const key = encodeProducerSnapshotKey(producer);
+  if (!Object.prototype.hasOwnProperty.call(ensured.store.producerSnapshots, key)) return true;
+  const producerSnapshots = cloneRecord(ensured.store.producerSnapshots);
+  Reflect.deleteProperty(producerSnapshots, key);
+  const latestIntents = cloneRecord(ensured.store.latestIntents);
+  const synthesisObservations = cloneRecord(ensured.store.synthesisObservations);
+  for (const [id, intent] of Object.entries(latestIntents)) if (intent.producer === producer) Reflect.deleteProperty(latestIntents, id);
+  for (const [id, observation] of Object.entries(synthesisObservations)) if (observation.producer === producer) Reflect.deleteProperty(synthesisObservations, id);
+  const owner = readResourceControlOwner();
+  if (!owner) return false;
+  return attachLogisticsStore(owner, { ...ensured.store, latestIntents, synthesisObservations, producerSnapshots }).ok;
 }
 
 export function replaceLatestLogisticsDemandsForProducer(

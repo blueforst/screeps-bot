@@ -1,3 +1,4 @@
+import { isDue } from "@/runtime/cadence";
 import { getCrossShardColonizationSummaries } from "@/runtime/crossShardColonization";
 import { getCrossShardClaimSummaries, getCrossShardRoomSummaries } from "@/runtime/crossShardSignals";
 import { getMemoryService } from "@/runtime/runtimeServices";
@@ -56,9 +57,10 @@ interface InterShardLocalPayload {
   colonization: InterShardColonizationSummary[];
   claims: InterShardClaimSummary[];
   rooms: InterShardRoomSummary[];
+  ownedRoomCount?: number;
 }
 
-function ensureCrossShardRuntimeStore(): NonNullable<Memory["runtime"]>["crossShard"] {
+function ensureCrossShardRuntimeStore(): NonNullable<NonNullable<Memory["runtime"]>["crossShard"]> {
   const runtime = getMemoryService().ensureRuntime();
   runtime.crossShard = runtime.crossShard || {};
   runtime.crossShard.remotes = runtime.crossShard.remotes || {};
@@ -142,11 +144,13 @@ function writeLocalPayload(): void {
   payload.colonization = getCrossShardColonizationSummaries();
   payload.claims = getCrossShardClaimSummaries();
   payload.rooms = getCrossShardRoomSummaries();
+  payload.ownedRoomCount = Object.values(Game.rooms).filter(room => room.controller?.my).length;
   InterShardMemory.setLocal(JSON.stringify(payload));
 }
 
 function readRemotePayloads(): void {
   const runtime = ensureCrossShardRuntimeStore();
+  const remotes = runtime.remotes ??= {};
   const knownShards = getKnownShardNames();
   const now = Game.time;
 
@@ -157,12 +161,13 @@ function readRemotePayloads(): void {
 
     const remoteRaw = InterShardMemory.getRemote(shardName);
     const remote = safeJsonParse<InterShardLocalPayload>(remoteRaw);
-    if (!remote || remote.version !== INTER_SHARD_PROTOCOL_VERSION) {
+    if (!remote || remote.version !== INTER_SHARD_PROTOCOL_VERSION || remote.shard !== shardName
+        || !Number.isSafeInteger(remote.updatedAt) || remote.updatedAt < 0) {
       continue;
     }
 
-    runtime.remotes[shardName] = {
-      updatedAt: now,
+    remotes[shardName] = {
+      updatedAt: remotes[shardName]?.remoteUpdatedAt === remote.updatedAt ? remotes[shardName].updatedAt : now,
       remoteUpdatedAt: remote.updatedAt,
       portalCount: remote.portals?.length ?? 0,
       colonyCount: remote.colonization?.length ?? 0,
@@ -171,9 +176,9 @@ function readRemotePayloads(): void {
     };
   }
 
-  for (const [shardName, meta] of Object.entries(runtime.remotes)) {
+  for (const [shardName, meta] of Object.entries(remotes)) {
     if (now - meta.updatedAt > REMOTE_SHARD_STALE_TTL) {
-      delete runtime.remotes[shardName];
+      delete remotes[shardName];
     }
   }
 }
@@ -189,10 +194,20 @@ export function runInterShardControl(): void {
 
   ensureCrossShardRuntimeStore();
 
-  if (Game.time % INTER_SHARD_SYNC_INTERVAL !== 0) {
+  if (!isDue("interShard.sync", INTER_SHARD_SYNC_INTERVAL)) {
     return;
   }
 
   writeLocalPayload();
   readRemotePayloads();
+}
+
+export function cleanupInterShardRemoteMemory(): number {
+  const remotes = Memory.runtime?.crossShard?.remotes;
+  if (!remotes) return 0;
+  let removed = 0;
+  for (const [name, remote] of Object.entries(remotes)) {
+    if (Game.time - remote.updatedAt > REMOTE_SHARD_STALE_TTL) { delete remotes[name]; removed++; }
+  }
+  return removed;
 }

@@ -1,6 +1,8 @@
 import {
   acceptMarketBaseResourcePermit,
   acceptMarketDirectContinuousPermit,
+  marketBaseResourceActivationPendingHighWaterValid,
+  marketBaseContinuousReviewCargoReady,
   proposeMarketBaseResourcePermit,
   proposeMarketDirectContinuousPermit,
   resolveMarketSaleOrderDisappearance,
@@ -255,7 +257,9 @@ function installMarketBaseV3DirectConfig(): void {
       maxDirectDealAmount: 1_000,
       maxDirectDealsPerCycle: 1,
       minDirectOrderAmount: 1_000,
-      minDirectOrderNotional: 480_000,
+      minDirectOrderNotional: Math.max(
+        ...MARKET_BASE_RESOURCE_POLICIES.map((policy) => policy.minOrderNotional),
+      ),
       maxDirectRawOrdersScannedPerCycle: 1_000,
       maxDirectEligibleOrdersPricedPerCycle: 200,
       maxDirectTransactionEnergy: 1_000,
@@ -393,6 +397,32 @@ function proposeMarketBaseV3CutoverFixture(): string {
 
 
 describe("marketSaleAutomation 编排", () => {
+  it("允许 receipt_written 保留 pending 的合法高水位，拒绝倒退和越界", () => {
+    expect(marketBaseResourceActivationPendingHighWaterValid(7, 6, 8)).toBe(true);
+    expect(marketBaseResourceActivationPendingHighWaterValid(7, 7, 8)).toBe(true);
+    expect(marketBaseResourceActivationPendingHighWaterValid(6, 7, 8)).toBe(false);
+    expect(marketBaseResourceActivationPendingHighWaterValid(8, 7, 8)).toBe(false);
+  });
+  it("canary 成交后允许有保护余量和物理空位的货物补齐复核", () => {
+    expect(marketBaseContinuousReviewCargoReady({
+      terminalBackedSellable: 704,
+      totalSellable: 2_800_000,
+      terminalFreeCapacity: 26_184,
+      storageResourceAmount: 2_942_223,
+    })).toEqual({ ready: true, stagingShortfall: 296 });
+    expect(marketBaseContinuousReviewCargoReady({
+      terminalBackedSellable: 704,
+      totalSellable: 2_800_000,
+      terminalFreeCapacity: 0,
+      storageResourceAmount: 2_942_223,
+    }).ready).toBe(false);
+    expect(marketBaseContinuousReviewCargoReady({
+      terminalBackedSellable: 704,
+      totalSellable: 704,
+      terminalFreeCapacity: 26_184,
+      storageResourceAmount: 2_942_223,
+    }).ready).toBe(false);
+  });
   beforeEach(() => {
     clearMarketActionArbiterForTest();
     installMarket();

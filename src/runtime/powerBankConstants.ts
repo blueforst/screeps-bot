@@ -52,17 +52,22 @@ export const POWER_BANK_BODY_TIERS: Record<number, PowerBankBodyTier> = {
   8: POWER_BANK_BODY_RCL8,
 };
 
+/** 静态完整路径证明支持的最大走廊房间数，包含起点与终点。 */
+export const POWER_BANK_MAX_ROUTE_ROOMS = 16;
+/** 新小队沿安全走廊至首个高速公路最多两跳；不影响已派出的任务。 */
+export const POWER_BANK_MAX_HIGHWAY_APPROACH = 2;
+
 // ---------------------------------------------------------------------------
-// Patrol rooms — highway rooms where power banks can spawn
+// PowerBank 搜索房间：按房名识别高速公路，不维护固定巡逻白名单。
 // ---------------------------------------------------------------------------
 
-export const POWER_BANK_PATROL_ROOMS: string[] = [
-  "E0N60", "E1N60", "E2N60", "E3N60", "E4N60",
-  "E5N60", "E6N60", "E7N60", "E8N60", "E9N60",
-];
-
-export function isPowerBankPatrolRoom(roomName: string): boolean {
-  return POWER_BANK_PATROL_ROOMS.includes(roomName);
+export function isPowerBankSearchRoom(roomName: string): boolean {
+  const coordinates = /^[EW](0|[1-9]\d*)[NS](0|[1-9]\d*)$/.exec(roomName);
+  if (!coordinates) return false;
+  const horizontal = Number(coordinates[1]);
+  const vertical = Number(coordinates[2]);
+  return Number.isSafeInteger(horizontal) && Number.isSafeInteger(vertical) &&
+    (horizontal % 10 === 0 || vertical % 10 === 0);
 }
 
 // ---------------------------------------------------------------------------

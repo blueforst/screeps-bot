@@ -1,11 +1,18 @@
+import { shelterRemoteMiningCivilian } from "@/roles/remoteMiningCivilian";
 import { clearMovementState, moveToTarget, moveToTargetRoom } from "@/roles/shared";
+import { getRemoteInfrastructureWork } from "@/runtime/remoteMining";
+import { getTickContextService } from "@/runtime/runtimeServices";
+import { moveOffExit } from "@/movement/traffic";
 
 import type { RoleFactory } from "@/types/system";
 
-const TRAVEL_OPTS = { plainCost: 2, swampCost: 10, travelRange: 3 as const, reusePath: 10 };
+const TRAVEL_OPTS = { plainCost: 2, swampCost: 10, profile: "travel" as const, reusePath: 10 };
 
-function getHomeRoomName(creep: Creep): string {
-  return creep.memory.configName?.split(":")[0] || creep.room.name;
+function idleInsideRoom(creep: Creep): void {
+  clearMovementState(creep);
+  if (creep.pos.x === 0 || creep.pos.x === 49 || creep.pos.y === 0 || creep.pos.y === 49) {
+    moveOffExit(creep);
+  }
 }
 
 function getCarriedEnergy(creep: Creep): number {
@@ -24,26 +31,9 @@ function clearRepairTarget(creep: Creep): void {
   delete creep.memory._remoteWorkerRepairTargetId;
 }
 
-function getTrackedRepairTarget(
-  creep: Creep,
-  containers: StructureContainer[],
-): StructureContainer | undefined {
-  const targetId = creep.memory._remoteWorkerRepairTargetId;
-  if (!targetId) return undefined;
-
-  const target = containers.find((container) =>
-    container.id === targetId && container.hits < container.hitsMax,
-  );
-  if (!target) {
-    clearRepairTarget(creep);
-  }
-  return target;
-}
-
-function repairContainer(creep: Creep, target: StructureContainer): void {
+function repairStructure(creep: Creep, target: Structure): void {
   creep.memory._remoteWorkerRepairTargetId = target.id;
-  const range = creep.pos.getRangeTo(target.pos);
-  if (range <= 3) {
+  if (creep.pos.getRangeTo(target.pos) <= 3) {
     creep.repair(target);
   } else {
     moveToTarget(creep, target, 3);
@@ -54,11 +44,20 @@ function findRemoteSourceIds(targetRoom: string): string[] {
   return Memory.data?.remoteMining?.[targetRoom]?.sourceIds ?? [];
 }
 
-function findSourceContainersInRoom(room: Room, sourceIds: string[]): StructureContainer[] {
+function resolveSourcePositions(sourceIds: string[]): RoomPosition[] {
   const sourcePositions: RoomPosition[] = [];
   for (const sid of sourceIds) {
     const source = Game.getObjectById(sid as Id<Source>);
     if (source) sourcePositions.push(source.pos);
+  }
+  return sourcePositions;
+}
+
+function findSourceContainersInRoom(room: Room, sourcePositions: readonly RoomPosition[]): StructureContainer[] {
+  const roomContext = getTickContextService().getRoomContext(room);
+  const containers = roomContext?.getContainers();
+  if (containers) {
+    return containers.filter((container) => sourcePositions.some((sp) => sp.getRangeTo(container.pos) <= 2));
   }
 
   return room.find(FIND_STRUCTURES, {
@@ -68,11 +67,11 @@ function findSourceContainersInRoom(room: Room, sourceIds: string[]): StructureC
   });
 }
 
-function findDroppedEnergyInRoom(room: Room, sourceIds: string[]): Resource[] {
-  const sourcePositions: RoomPosition[] = [];
-  for (const sid of sourceIds) {
-    const source = Game.getObjectById(sid as Id<Source>);
-    if (source) sourcePositions.push(source.pos);
+function findDroppedEnergyInRoom(room: Room, sourcePositions: readonly RoomPosition[]): Resource[] {
+  const roomContext = getTickContextService().getRoomContext(room);
+  const dropped = roomContext?.getDroppedEnergyResources();
+  if (dropped) {
+    return dropped.filter((r) => r.amount > 0 && sourcePositions.some((sp) => sp.getRangeTo(r.pos) <= 2));
   }
 
   return room.find(FIND_DROPPED_RESOURCES, {
@@ -83,39 +82,13 @@ function findDroppedEnergyInRoom(room: Room, sourceIds: string[]): Resource[] {
   });
 }
 
-function findSourceContainerSitesInRoom(room: Room, sourceIds: string[]): ConstructionSite[] {
-  const sourcePositions: RoomPosition[] = [];
-  for (const sid of sourceIds) {
-    const source = Game.getObjectById(sid as Id<Source>);
-    if (source) sourcePositions.push(source.pos);
-  }
-
-  return room.find(FIND_CONSTRUCTION_SITES, {
-    filter: (s): s is ConstructionSite =>
-      s.my &&
-      s.structureType === STRUCTURE_CONTAINER &&
-      sourcePositions.some((sp) => sp.getRangeTo(s.pos) <= 2),
-  });
-}
-
-function findPlannedRoadSitesInRoom(room: Room, targetRoom: string): ConstructionSite[] {
-  const plannedPositions = Memory.data?.remoteMining?.[targetRoom]?.roadPlan?.positions ?? [];
-  const plannedKeys = new Set(plannedPositions.map(pos => `${pos.roomName}:${pos.x}:${pos.y}`));
-
-  return room.find(FIND_CONSTRUCTION_SITES, {
-    filter: (site): site is ConstructionSite =>
-      site.my &&
-      site.structureType === STRUCTURE_ROAD &&
-      plannedKeys.has(`${site.pos.roomName}:${site.pos.x}:${site.pos.y}`),
-  });
-}
-
 type RemoteEnergyCandidate =
   | { kind: "container"; target: StructureContainer; energy: number; pos: RoomPosition }
   | { kind: "dropped"; target: Resource; energy: number; pos: RoomPosition };
 
 function findRemoteEnergyCandidates(room: Room, sourceIds: string[]): RemoteEnergyCandidate[] {
-  const containers = findSourceContainersInRoom(room, sourceIds)
+  const sourcePositions = resolveSourcePositions(sourceIds);
+  const containers = findSourceContainersInRoom(room, sourcePositions)
     .map((container): RemoteEnergyCandidate => ({
       kind: "container",
       target: container,
@@ -124,7 +97,7 @@ function findRemoteEnergyCandidates(room: Room, sourceIds: string[]): RemoteEner
     }))
     .filter((candidate) => candidate.energy > 0);
 
-  const droppedEnergy = findDroppedEnergyInRoom(room, sourceIds)
+  const droppedEnergy = findDroppedEnergyInRoom(room, sourcePositions)
     .map((resource): RemoteEnergyCandidate => ({
       kind: "dropped",
       target: resource,
@@ -144,6 +117,7 @@ function compareRemoteEnergyCandidates(creep: Creep, a: RemoteEnergyCandidate, b
 export const remoteWorkerRole: RoleFactory = (targetRoom: string) => {
   return {
     source: (creep): boolean => {
+      if (shelterRemoteMiningCivilian(creep, targetRoom)) return false;
       clearRepairTarget(creep);
 
       if (isFull(creep)) {
@@ -171,13 +145,12 @@ export const remoteWorkerRole: RoleFactory = (targetRoom: string) => {
         return false;
       }
 
-      clearMovementState(creep);
+      idleInsideRoom(creep);
       return false;
     },
 
     target: (creep): boolean => {
-      const homeName = getHomeRoomName(creep);
-
+      if (shelterRemoteMiningCivilian(creep, targetRoom)) return false;
       if (creep.room.name !== targetRoom) {
         moveToTargetRoom(creep, targetRoom, undefined, TRAVEL_OPTS);
         return false;
@@ -188,19 +161,25 @@ export const remoteWorkerRole: RoleFactory = (targetRoom: string) => {
         return true;
       }
 
-      const sourceIds = findRemoteSourceIds(targetRoom);
-      const containers = findSourceContainersInRoom(creep.room, sourceIds);
-      const trackedRepairTarget = getTrackedRepairTarget(creep, containers);
-      if (trackedRepairTarget) {
-        repairContainer(creep, trackedRepairTarget);
+      const { sites, damaged } = getRemoteInfrastructureWork(creep.room);
+      const tracked = damaged.find(structure => structure.id === creep.memory._remoteWorkerRepairTargetId);
+      if (tracked) {
+        repairStructure(creep, tracked);
+        return false;
+      }
+      clearRepairTarget(creep);
+
+      // 容器先建，保障矿点收能。其余施工前先救急，随后补齐普通磨损。
+      const weakest = damaged.sort((a, b) => a.hits / a.hitsMax - b.hits / b.hitsMax)[0];
+      const containerSite = sites.find(site => site.structureType === STRUCTURE_CONTAINER);
+      if (!containerSite && weakest && weakest.hits < weakest.hitsMax * 0.30) {
+        repairStructure(creep, weakest);
         return false;
       }
 
-      const containerSites = findSourceContainerSitesInRoom(creep.room, sourceIds);
-      if (containerSites.length > 0) {
-        const site = containerSites[0];
-        const range = creep.pos.getRangeTo(site.pos);
-        if (range <= 3) {
+      const site = containerSite ?? sites.sort((a, b) => creep.pos.getRangeTo(a.pos) - creep.pos.getRangeTo(b.pos))[0];
+      if (site) {
+        if (creep.pos.getRangeTo(site.pos) <= 3) {
           creep.build(site);
         } else {
           moveToTarget(creep, site, 3);
@@ -208,36 +187,12 @@ export const remoteWorkerRole: RoleFactory = (targetRoom: string) => {
         return false;
       }
 
-      const criticalContainers = containers.filter((container) => container.hits / container.hitsMax < 0.30);
-      if (criticalContainers.length > 0) {
-        criticalContainers.sort((a, b) => (a.hits / a.hitsMax) - (b.hits / b.hitsMax));
-        const target = criticalContainers[0];
-        repairContainer(creep, target);
+      if (weakest) {
+        repairStructure(creep, weakest);
         return false;
       }
 
-      const roadSites = findPlannedRoadSitesInRoom(creep.room, targetRoom);
-      if (roadSites.length > 0) {
-        roadSites.sort((a, b) => creep.pos.getRangeTo(a.pos) - creep.pos.getRangeTo(b.pos));
-        const site = roadSites[0];
-        const range = creep.pos.getRangeTo(site.pos);
-        if (range <= 3) {
-          creep.build(site);
-        } else {
-          moveToTarget(creep, site, 3);
-        }
-        return false;
-      }
-
-      const damagedContainers = containers.filter((c) => c.hits < c.hitsMax);
-      if (damagedContainers.length > 0) {
-        damagedContainers.sort((a, b) => (a.hits / a.hitsMax) - (b.hits / b.hitsMax));
-        const target = damagedContainers[0];
-        repairContainer(creep, target);
-        return false;
-      }
-
-      moveToTargetRoom(creep, homeName, undefined, TRAVEL_OPTS);
+      idleInsideRoom(creep);
       return false;
     },
   };
