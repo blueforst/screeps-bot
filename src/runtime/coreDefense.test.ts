@@ -75,3 +75,27 @@ it("前房读取失败不阻断后房 safe mode，下一 tick 继续尝试故障
   expect(w.room.controller!.activateSafeMode).toHaveBeenCalledTimes(1);
   w.step(); expect(failed.find).toHaveBeenCalledTimes(2);
 });
+
+it("无敌情时复用新鲜基线跳过冗余扫描，突入敌方攻击核心仍立即触发 safe mode", () => {
+  const w = scenario();
+  w.hostiles.length = 0;
+  const findSpy = jest.fn(w.room.find.bind(w.room));
+  w.room.find = findSpy as unknown as Room["find"];
+
+  runCoreDefense();
+  const nukeCallsInitial = findSpy.mock.calls.filter(([kind]) => kind === FIND_NUKES).length;
+  expect(nukeCallsInitial).toBe(1);
+
+  // 连续 3 tick 无敌情：不重复扫描 FIND_NUKES，不误报
+  for (let i = 0; i < 3; i++) {
+    w.step();
+  }
+  expect(findSpy.mock.calls.filter(([kind]) => kind === FIND_NUKES).length).toBe(1);
+  expect(w.room.controller!.activateSafeMode).not.toHaveBeenCalled();
+
+  // 第 4 tick 敌方突入并打掉核心塔血量：仍基于缓存基线精准触发 safe mode
+  w.hostiles.push(w.hostile);
+  w.tower.hits -= 200;
+  w.step();
+  expect(w.room.controller!.activateSafeMode).toHaveBeenCalledTimes(1);
+});

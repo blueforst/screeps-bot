@@ -220,4 +220,78 @@ describe("colonizerHarvesterRole", () => {
     expect(creep.repair).toHaveBeenCalledWith(damagedContainer);
     expect(creep.harvest).not.toHaveBeenCalled();
   });
+
+  it("外矿站稳容器后走 sticky 快路径跳过重复 lookFor，遇撤离/满箱/受损立即退出", () => {
+    const { runCreepStep, resetCreepExecutionForTest } = require("@/runtime/creepExecution") as typeof import("@/runtime/creepExecution");
+    resetCreepExecutionForTest();
+    let freeCapacity = 1000;
+    let containerHits = 250_000;
+    const container = {
+      id: "cont-1" as Id<StructureContainer>,
+      structureType: STRUCTURE_CONTAINER,
+      hits: containerHits,
+      hitsMax: 250_000,
+      pos: { x: 10, y: 10, roomName: "W1N0" },
+      store: { getFreeCapacity: jest.fn(() => freeCapacity) },
+    } as unknown as StructureContainer;
+    Object.defineProperty(container, "hits", { get: () => containerHits });
+    const workPos = createPosition(10, 10, [container]);
+    const creep = createCreep("W1N0", workPos, true);
+    Object.assign(creep, {
+      id: "harv-1",
+      name: "harv-1",
+      store: { getUsedCapacity: jest.fn(() => 50), getFreeCapacity: jest.fn(() => 0) },
+      repair: jest.fn(() => OK),
+    });
+    creep.memory.configName = "E1N57:remoteMine:W1N0:harvester:source-a";
+    const source = createSource(workPos);
+    Object.assign(source, { energy: 2000, pos: { x: 11, y: 10, roomName: "W1N0", findInRange: jest.fn(() => []) } });
+    mockedGetPlannedSourceContainerPos.mockReturnValue(workPos);
+    Game.getObjectById = jest.fn((id: string) => (id === "source-a" ? source : id === "cont-1" ? container : null)) as typeof Game.getObjectById;
+    Game.rooms.E1N57 = { controller: { my: true }, storage: { store: { getFreeCapacity: () => 100_000 } } } as unknown as Room;
+    Memory.data = {
+      remoteMining: {
+        W1N0: {
+          sourceRoom: "E1N57",
+          targetRoom: "W1N0",
+          status: "active",
+          sourceIds: ["source-a"],
+          assignedAt: 1,
+          updatedAt: 1,
+          containerPositions: { "source-a": { x: 10, y: 10, roomName: "W1N0" } },
+        },
+      },
+    };
+    const logic = colonizerHarvesterRole("W1N0", "source-a");
+    Game.time = 100;
+    runCreepStep(creep, logic, "source");
+    expect(creep.harvest).toHaveBeenCalledTimes(1);
+    const lookCallsAfterInit = (workPos.lookFor as jest.Mock).mock.calls.length;
+
+    // 下一 tick 命中 sticky 快路径：不调用 lookFor，直接 harvest
+    Game.time = 101;
+    runCreepStep(creep, logic, "source");
+    expect(creep.harvest).toHaveBeenCalledTimes(2);
+    expect((workPos.lookFor as jest.Mock).mock.calls.length).toBe(lookCallsAfterInit);
+
+    // 容器掉血达到阈值：立即退出 sticky 并执行 repair
+    containerHits = 247_000;
+    Game.time = 102;
+    runCreepStep(creep, logic, "source");
+    expect(creep.repair).toHaveBeenCalledWith(container);
+    expect(creep.harvest).toHaveBeenCalledTimes(2);
+
+    // 恢复健康、先进入 sticky，再遇外矿 defending：立即退出 sticky 并撤离
+    containerHits = 250_000;
+    Game.time = 103;
+    runCreepStep(creep, logic, "source");
+    expect(creep.harvest).toHaveBeenCalledTimes(3);
+    Memory.data.remoteMining!.W1N0.status = "defending";
+    Game.time = 104;
+    runCreepStep(creep, logic, "source");
+    expect(moveToTargetRoom).toHaveBeenCalledWith(creep, "E1N57", "W1N0|E1N57", expect.any(Object));
+    expect(creep.harvest).toHaveBeenCalledTimes(3);
+    void freeCapacity;
+    resetCreepExecutionForTest();
+  });
 });

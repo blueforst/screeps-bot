@@ -12,6 +12,7 @@ import { createCarrierTaskStep } from "@/runtime/carrierTaskHelpers";
 import { getTerminalAmountOutsideMarketSaleExposure } from "@/runtime/marketSaleExposure";
 import { isRoomInReserveMode } from "@/runtime/roomReserve";
 import { resolveRoomEnergyPolicyForRoom } from "@/runtime/roomEnergyPolicy";
+import { getTickContextService } from "@/runtime/runtimeServices";
 import { runPowerDistribution } from "@/runtime/powerDistribution";
 
 export const POWER_SPAWN_CARRIER_TASK_PRODUCER = "powerSpawnControl";
@@ -22,9 +23,14 @@ export const POWER_SPAWN_HIGH_WATER_RATIO = 0.9;
 type SupplySource = StructureStorage | StructureTerminal;
 
 function getOwnedPowerSpawn(room: Room): StructurePowerSpawn | null {
-  return room.find(FIND_MY_STRUCTURES).find(
-    (structure): structure is StructurePowerSpawn => structure.structureType === STRUCTURE_POWER_SPAWN
-      && (typeof structure.isActive !== "function" || structure.isActive()),
+  const ctx = typeof room.find === "function" ? getTickContextService().getRoomContext?.(room) : null;
+  const powerSpawns = ctx
+    ? (ctx.getMyStructuresByType(STRUCTURE_POWER_SPAWN) as StructurePowerSpawn[])
+    : (room.find(FIND_MY_STRUCTURES).filter(
+        (structure): structure is StructurePowerSpawn => structure.structureType === STRUCTURE_POWER_SPAWN,
+      ));
+  return powerSpawns.find(
+    (structure) => typeof structure.isActive !== "function" || structure.isActive(),
   ) || null;
 }
 

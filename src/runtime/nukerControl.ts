@@ -350,29 +350,41 @@ function planRoomNuker(room: Room, nuker: StructureNuker): RoomNukerPlan {
   const ghodium = nuker.store.getUsedCapacity(RESOURCE_GHODIUM);
   const ghodiumCapacity = nuker.store.getCapacity(RESOURCE_GHODIUM) || 0;
   const ghodiumDeficit = nuker.store.getFreeCapacity(RESOURCE_GHODIUM) || 0;
-  const carriedGhodium = getCarriedAmountToNuker(
-    nuker.id,
-    RESOURCE_GHODIUM,
-  );
-  const ghodiumPlan = buildGhodiumDraft(
-    room,
-    nuker,
-    ghodiumDeficit,
-    carriedGhodium,
-  );
+  let carriedGhodium = 0;
+  let ghodiumPlan: { draft: CarrierTaskDraft | null; plannedAmount: number } = {
+    draft: null,
+    plannedAmount: 0,
+  };
+  if (ghodiumDeficit > 0) {
+    carriedGhodium = getCarriedAmountToNuker(nuker.id, RESOURCE_GHODIUM);
+    ghodiumPlan = buildGhodiumDraft(
+      room,
+      nuker,
+      ghodiumDeficit,
+      carriedGhodium,
+    );
+  }
 
   const energy = nuker.store.getUsedCapacity(RESOURCE_ENERGY);
   const energyCapacity = nuker.store.getCapacity(RESOURCE_ENERGY) || 0;
   const energyDeficit = nuker.store.getFreeCapacity(RESOURCE_ENERGY) || 0;
-  const carriedEnergy = getCarriedAmountToNuker(nuker.id, RESOURCE_ENERGY);
   const reserveMode = isRoomInReserveMode(room.name);
-  const energyPlan = buildEnergyDraft(
-    room,
-    nuker,
-    energyDeficit,
-    carriedEnergy,
-    reserveMode,
-  );
+  let carriedEnergy = 0;
+  let energyPlan: { draft: CarrierTaskDraft | null; safeEnergy: number; plannedAmount: number } = {
+    draft: null,
+    safeEnergy: 0,
+    plannedAmount: 0,
+  };
+  if (energyDeficit > 0 && !reserveMode) {
+    carriedEnergy = getCarriedAmountToNuker(nuker.id, RESOURCE_ENERGY);
+    energyPlan = buildEnergyDraft(
+      room,
+      nuker,
+      energyDeficit,
+      carriedEnergy,
+      reserveMode,
+    );
+  }
   const drafts = [ghodiumPlan.draft, energyPlan.draft].filter(
     (draft): draft is CarrierTaskDraft => !!draft,
   );
@@ -541,7 +553,7 @@ function planCrossRoomGhodiumTransfers(
   plans: RoomNukerPlan[],
   actions: string[],
 ): void {
-  if (plans.length === 0) return;
+  if (plans.length === 0 || !plans.some((plan) => plan.ghodiumDeficit > 0)) return;
 
   const transferAmounts = createResourceTransferTaskAmountIndex();
   const remainingByRoom = new Map(plans.map((plan) => [

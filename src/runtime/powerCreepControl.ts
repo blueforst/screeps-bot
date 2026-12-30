@@ -8,6 +8,7 @@ import type {
   PowerCreepTask,
   PowerCreepTaskType,
 } from "@/runtime/powerCreepTypes";
+import { getTickContextService } from "@/runtime/runtimeServices";
 import { clearCreepMovementState, ensureCreepMovementState } from "@/movement/creepState";
 import { issueMove, getMoveIntentDestination } from "@/movement/traffic";
 import { moveToTarget } from "@/movement/pathing";
@@ -42,9 +43,18 @@ let capabilityCache: Record<string, PowerCreepRoomCapability> = {};
 let lifecycleTick = -1;
 const lifecycleHandled = new Set<string>();
 
+function getRoomCtx(room: Room) {
+  return typeof room.find === "function" ? getTickContextService().getRoomContext?.(room) ?? null : null;
+}
+
 function getOwnedPowerSpawn(room: Room | undefined): StructurePowerSpawn | null {
   if (!room?.controller?.my) {
     return null;
+  }
+
+  const ctx = getRoomCtx(room);
+  if (ctx) {
+    return (ctx.getMyStructuresByType(STRUCTURE_POWER_SPAWN)[0] as StructurePowerSpawn | undefined) || null;
   }
 
   return room.find(FIND_MY_STRUCTURES).find(
@@ -260,7 +270,9 @@ function getHomeRoom(powerCreep: PowerCreep): Room | null {
 }
 
 function refreshSourceRotation(powerCreep: PowerCreep, room: Room): Source[] {
-  const sources = room.find(FIND_SOURCES).sort((left, right) => left.id.localeCompare(right.id));
+  const sources = [...(getRoomCtx(room)?.getSources() ?? room.find(FIND_SOURCES))].sort((left, right) =>
+    left.id.localeCompare(right.id),
+  );
   const sourceIds = sources.map((source) => source.id);
   const previous = powerCreep.memory.regenSourceIds || [];
   const changed = previous.length !== sourceIds.length || previous.some((id, index) => id !== sourceIds[index]);
@@ -270,6 +282,16 @@ function refreshSourceRotation(powerCreep: PowerCreep, room: Room): Source[] {
     removePowerCreepTask(powerCreep, "regen_source");
   }
   return sources;
+}
+
+function hasExtensionNeedingEnergy(room: Room): boolean {
+  const ctx = getRoomCtx(room);
+  const extensions = ctx
+    ? (ctx.getMyStructuresByType(STRUCTURE_EXTENSION) as StructureExtension[])
+    : (room.find(FIND_MY_STRUCTURES).filter(
+        (structure): structure is StructureExtension => structure.structureType === STRUCTURE_EXTENSION,
+      ));
+  return extensions.some((extension) => extension.store.getFreeCapacity(RESOURCE_ENERGY) > 0);
 }
 
 function isTaskObsolete(powerCreep: PowerCreep, task: PowerCreepTask, room: Room): boolean {
@@ -305,10 +327,7 @@ function isTaskObsolete(powerCreep: PowerCreep, task: PowerCreepTask, room: Room
       if (!powerCreep.powers[PWR_OPERATE_EXTENSION] || getPowerCooldown(powerCreep, PWR_OPERATE_EXTENSION)! > 0) {
         return true;
       }
-      return !room.find(FIND_MY_STRUCTURES).some(
-        (structure) => structure.structureType === STRUCTURE_EXTENSION &&
-          (structure as StructureExtension).store.getFreeCapacity(RESOURCE_ENERGY) > 0,
-      );
+      return !hasExtensionNeedingEnergy(room);
     }
     case "generate_ops":
       return !powerCreep.powers[PWR_GENERATE_OPS] || getPowerCooldown(powerCreep, PWR_GENERATE_OPS)! > 0;
@@ -366,7 +385,10 @@ function scheduleOperateStorage(powerCreep: PowerCreep, room: Room): void {
 function scheduleOperateFactory(powerCreep: PowerCreep, room: Room): void {
   if (!isPowerReady(powerCreep, PWR_OPERATE_FACTORY)) return;
   const level = getPowerLevel(powerCreep, PWR_OPERATE_FACTORY);
-  const factory = room.find(FIND_MY_STRUCTURES).find(s => s.structureType === STRUCTURE_FACTORY) as StructureFactory | undefined;
+  const ctx = getRoomCtx(room);
+  const factory = (ctx
+    ? (ctx.getMyStructuresByType(STRUCTURE_FACTORY)[0] as StructureFactory | undefined)
+    : (room.find(FIND_MY_STRUCTURES).find(s => s.structureType === STRUCTURE_FACTORY) as StructureFactory | undefined));
   if (factory && (getActivePowerEffect(factory, PWR_OPERATE_FACTORY)?.ticksRemaining ?? 0) <= 50 &&
       needsFactoryOperatePower(room, factory, level)) enqueuePowerCreepTask(powerCreep, "operate_factory", factory.id);
 }
@@ -392,10 +414,13 @@ function getOperateExtensionTarget(room: Room): StructureStorage | StructureTerm
   if (room.terminal && room.terminal.store.getUsedCapacity(RESOURCE_ENERGY) > 0) {
     return room.terminal;
   }
-  return room.find(FIND_STRUCTURES).find(
-    (structure): structure is StructureContainer => structure.structureType === STRUCTURE_CONTAINER &&
-      structure.store.getUsedCapacity(RESOURCE_ENERGY) > 0,
-  ) || null;
+  const ctx = getRoomCtx(room);
+  const containers = ctx
+    ? ctx.getContainers()
+    : (room.find(FIND_STRUCTURES).filter(
+        (structure): structure is StructureContainer => structure.structureType === STRUCTURE_CONTAINER,
+      ));
+  return containers.find((container) => container.store.getUsedCapacity(RESOURCE_ENERGY) > 0) || null;
 }
 
 function scheduleOperateExtension(powerCreep: PowerCreep, room: Room): void {
@@ -403,11 +428,7 @@ function scheduleOperateExtension(powerCreep: PowerCreep, room: Room): void {
     return;
   }
 
-  const needsEnergy = room.find(FIND_MY_STRUCTURES).some(
-    (structure) => structure.structureType === STRUCTURE_EXTENSION &&
-      (structure as StructureExtension).store.getFreeCapacity(RESOURCE_ENERGY) > 0,
-  );
-  if (!needsEnergy) {
+  if (!hasExtensionNeedingEnergy(room)) {
     return;
   }
   const target = getOperateExtensionTarget(room);

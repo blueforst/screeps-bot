@@ -32,6 +32,7 @@ const LOCAL_SOURCE_RECOVERY_BUFFER_TICKS = 100;
 
 interface SpawnPlanningContext {
   spawnTimeByConfigName: Map<string, number>;
+  bodyByConfigName: Map<string, BodyPartConstant[]>;
   sourceCommuteByKey: Map<string, number>;
   configCreepsByName: Map<string, Creep[]>;
   spawningConfigNames: Set<string>;
@@ -130,6 +131,7 @@ function createSpawnPlanningContext(): SpawnPlanningContext {
 
   return {
     spawnTimeByConfigName: new Map<string, number>(),
+    bodyByConfigName: new Map<string, BodyPartConstant[]>(),
     sourceCommuteByKey: new Map<string, number>(),
     configCreepsByName: new Map<string, Creep[]>(),
     spawningConfigNames,
@@ -217,6 +219,24 @@ function getMineralIdFromConfig(config: CreepConfig): Id<Mineral> | undefined {
   return mineralId ? (mineralId as Id<Mineral>) : undefined;
 }
 
+function findAdjacentContainerPos(room: Room | undefined, pos: RoomPosition): RoomPosition | null {
+  if (room && typeof room.find === "function" && typeof pos.x === "number" && typeof pos.y === "number") {
+    const ctx = getTickContextService().getRoomContext?.(room);
+    if (ctx && ctx.getStructures().length > 0) {
+      for (const container of ctx.getContainers()) {
+        if (Math.max(Math.abs(container.pos.x - pos.x), Math.abs(container.pos.y - pos.y)) <= 1) {
+          return container.pos;
+        }
+      }
+      return null;
+    }
+  }
+  const containers = pos.findInRange(FIND_STRUCTURES, 1, {
+    filter: (structure) => structure.structureType === STRUCTURE_CONTAINER,
+  });
+  return containers.length > 0 ? containers[0].pos : null;
+}
+
 function getSourceWorkerWorkPos(config: CreepConfig): RoomPosition | null {
   const mineralId = getMineralIdFromConfig(config);
   if (mineralId) {
@@ -225,14 +245,7 @@ function getSourceWorkerWorkPos(config: CreepConfig): RoomPosition | null {
       return null;
     }
 
-    const containers = mineral.pos.findInRange(FIND_STRUCTURES, 1, {
-      filter: (structure) => structure.structureType === STRUCTURE_CONTAINER,
-    });
-    if (containers.length > 0) {
-      return containers[0].pos;
-    }
-
-    return mineral.pos;
+    return findAdjacentContainerPos(mineral.room, mineral.pos) ?? mineral.pos;
   }
 
   const sourceId = getSourceIdFromConfig(config);
@@ -245,32 +258,33 @@ function getSourceWorkerWorkPos(config: CreepConfig): RoomPosition | null {
     return null;
   }
 
-  const containers = source.pos.findInRange(FIND_STRUCTURES, 1, {
-    filter: (structure) => structure.structureType === STRUCTURE_CONTAINER,
-  });
-  if (containers.length > 0) {
-    return containers[0].pos;
-  }
-
-  return getPlannedSourceContainerPos(source) ?? source.pos;
+  return findAdjacentContainerPos(source.room, source.pos) ?? getPlannedSourceContainerPos(source) ?? source.pos;
 }
 
-function getSpawnBody(spawn: StructureSpawn, configName: string): BodyPartConstant[] {
+function getSpawnBody(
+  spawn: StructureSpawn,
+  configName: string,
+  context?: SpawnPlanningContext,
+): BodyPartConstant[] {
+  if (context) {
+    const cached = context.bodyByConfigName.get(configName);
+    if (cached) {
+      return cached;
+    }
+  }
+
   const config = getCreepConfigService().get(configName);
+  let body: BodyPartConstant[];
   if (!config) {
-    return [WORK, MOVE];
+    body = [WORK, MOVE];
+  } else if (config.body && config.body.length > 0) {
+    body = [...config.body];
+  } else {
+    const remoteBody = resolveRemoteMiningBody(spawn.room, configName, config);
+    body = remoteBody ?? spawnProfiles[config.role](spawn.room);
   }
-
-  if (config.body && config.body.length > 0) {
-    return [...config.body];
-  }
-
-  const remoteBody = resolveRemoteMiningBody(spawn.room, configName, config);
-  if (remoteBody) {
-    return remoteBody;
-  }
-
-  return spawnProfiles[config.role](spawn.room);
+  context?.bodyByConfigName.set(configName, body);
+  return body;
 }
 
 function getSpawnTime(spawn: StructureSpawn, configName: string, context?: SpawnPlanningContext): number {
@@ -281,7 +295,7 @@ function getSpawnTime(spawn: StructureSpawn, configName: string, context?: Spawn
     }
   }
 
-  const body = getSpawnBody(spawn, configName);
+  const body = getSpawnBody(spawn, configName, context);
   const spawnTime = body.length * CREEP_SPAWN_TIME;
   context?.spawnTimeByConfigName.set(configName, spawnTime);
   return spawnTime;
@@ -314,7 +328,7 @@ function baseSourceWorkerPreSpawnThreshold(
   context?: SpawnPlanningContext,
 ): number {
   const supportThreshold = config.role === "colonizerHarvester"
-    ? colonizationHarvesterPreSpawnThreshold(spawn, configName, config, getSpawnBody(spawn, configName)) : undefined;
+    ? colonizationHarvesterPreSpawnThreshold(spawn, configName, config, getSpawnBody(spawn, configName, context)) : undefined;
   if (supportThreshold !== undefined) {
     return supportThreshold;
   }
@@ -351,12 +365,13 @@ function shouldPreSpawnCarrier(spawn: StructureSpawn, configName: string, contex
     return false;
   }
 
-  const threshold = getSpawnTime(spawn, configName, context) + CARRIER_PRESPAWN_BUFFER_TICKS;
-  const soonestDying = creeps.reduce((minCreep, creep) =>
-    (creep.ticksToLive ?? Infinity) < (minCreep.ticksToLive ?? Infinity) ? creep : minCreep,
-  );
+  const ttl = creeps[0].ticksToLive ?? Infinity;
+  if (ttl > MAX_CREEP_SIZE * CREEP_SPAWN_TIME + CARRIER_PRESPAWN_BUFFER_TICKS) {
+    return false;
+  }
 
-  return (soonestDying.ticksToLive ?? Infinity) <= threshold;
+  const threshold = getSpawnTime(spawn, configName, context) + CARRIER_PRESPAWN_BUFFER_TICKS;
+  return ttl <= threshold;
 }
 
 function shouldPreSpawnUpgrader(spawn: StructureSpawn, configName: string, context?: SpawnPlanningContext): boolean {
@@ -385,7 +400,7 @@ function shouldPreSpawnSourceWorker(
   }
 
   if (config.role === "miner") {
-    const expectedBody = getSpawnBody(spawn, configName);
+    const expectedBody = getSpawnBody(spawn, configName, context);
     if (!hasMatchingCreepBody(creeps, expectedBody)) {
       return true;
     }
@@ -395,14 +410,22 @@ function shouldPreSpawnSourceWorker(
     return false;
   }
 
+  const soonestTtl = creeps[0].ticksToLive ?? Infinity;
+  // 本房与相邻单跳外矿的预产阈值加上队列余量远低于 700 tick；TTL 充裕且队列空闲时跳过寻位与通勤查询。
+  if (
+    soonestTtl > 700 &&
+    !spawn.spawning &&
+    !(spawn.memory.spawnList?.length) &&
+    (config.role !== "colonizerHarvester" || !config.args[2]?.includes("|"))
+  ) {
+    return false;
+  }
+
   const threshold = estimateSourceWorkerPreSpawnThreshold(spawn, configName, config, context) +
     (config.role !== "colonizerHarvester" && !spawn.room.storage && isNewRoomMiningRecovery(spawn.room.name)
       ? LOCAL_SOURCE_RECOVERY_BUFFER_TICKS : 0);
-  const soonestDying = creeps.reduce((minCreep, creep) =>
-    (creep.ticksToLive ?? Infinity) < (minCreep.ticksToLive ?? Infinity) ? creep : minCreep,
-  );
 
-  return (soonestDying.ticksToLive ?? Infinity) <= threshold;
+  return soonestTtl <= threshold;
 }
 
 function shouldPreSpawnReserver(
@@ -419,12 +442,13 @@ function shouldPreSpawnReserver(
     return false;
   }
 
-  const threshold = getSpawnTime(spawn, configName, context) + RESERVER_PRESPAWN_BUFFER_TICKS;
-  const soonestDying = creeps.reduce((minCreep, creep) =>
-    (creep.ticksToLive ?? Infinity) < (minCreep.ticksToLive ?? Infinity) ? creep : minCreep,
-  );
+  const ttl = creeps[0].ticksToLive ?? Infinity;
+  if (ttl > MAX_CREEP_SIZE * CREEP_SPAWN_TIME + RESERVER_PRESPAWN_BUFFER_TICKS) {
+    return false;
+  }
 
-  return (soonestDying.ticksToLive ?? Infinity) <= threshold;
+  const threshold = getSpawnTime(spawn, configName, context) + RESERVER_PRESPAWN_BUFFER_TICKS;
+  return ttl <= threshold;
 }
 
 const POWER_BANK_COMBAT_RETIRED_STATUSES: ReadonlySet<string> = new Set([
@@ -526,12 +550,98 @@ function shouldQueueConfig(
   config: CreepConfig,
   context?: SpawnPlanningContext,
 ): boolean {
-  if (fixedBodyExceedsCapacity(config, creepEnergyCapacity(estimateSpawn.room)) || isSpawnConfigEconomicallyBlocked(configName, config)) return false;
+  if (config.spawnOnce?.queuedAt !== undefined) {
+    return false;
+  }
   if (isConfigQueuedInSpawns(spawns, configName) || isConfigSpawning(configName, context || createSpawnPlanningContext())) {
     return false;
   }
 
-  if (config.spawnOnce?.queuedAt !== undefined) {
+  let needsSpawn = false;
+  if (config.role === "mineralHarvester") {
+    const mineralId = getMineralIdFromConfig(config);
+    if (!mineralId) {
+      return false;
+    }
+    const mineral = Game.getObjectById<Mineral>(mineralId);
+    if (!mineral || mineral.mineralAmount <= 0) {
+      return false;
+    }
+    needsSpawn = shouldPreSpawnSourceWorker(estimateSpawn, configName, config, context);
+  } else if (
+    config.role === "harvester" ||
+    config.role === "miner" ||
+    config.role === "colonizerHarvester"
+  ) {
+    needsSpawn = shouldPreSpawnSourceWorker(estimateSpawn, configName, config, context);
+  } else if (config.role === "carrier") {
+    needsSpawn = shouldPreSpawnCarrier(estimateSpawn, configName, context);
+  } else if (config.role === "remoteMiningCarrier") {
+    const carriers = getConfigCreeps(configName, context);
+    if (!carriers.length) {
+      needsSpawn = true;
+    } else {
+      // 仅在旧车剩余寿命不超过新车孵化时间时接替，不叠加路程或排队时间。
+      const ttl = carriers[0].ticksToLive ?? Infinity;
+      if (carriers.length === 1 && !carriers[0].spawning && ttl <= MAX_CREEP_SIZE * CREEP_SPAWN_TIME &&
+          estimateSpawn.room.storage && !config.spawnOnce && !config.taskId && !config.name && !config.body) {
+        const [target, sourceId] = config.args;
+        const task = Memory.data?.remoteMining?.[target];
+        if (task && sourceId && task.sourceRoom === estimateSpawn.room.name && task.targetRoom === target &&
+            hasRecentHomeUnload(task)) {
+          const slot = task.sourceIds?.indexOf(sourceId) ?? -1;
+          if (slot >= 0 && configName === getRemoteMiningCarrierConfigName(task.sourceRoom, target, slot)) {
+            needsSpawn = ttl <= getSpawnTime(estimateSpawn, configName, context);
+          }
+        }
+      }
+    }
+  } else if (config.role === "worker") {
+    const workers = getConfigCreeps(configName, context);
+    if (!workers.length) {
+      needsSpawn = true;
+    } else {
+      // 只衔接常驻的 0 号岗位，不为临时建设、修理或一次性任务预产。
+      // 提前量仅为新体型孵化时间，正常情况下不会同时多养一名在岗工人。
+      const room = estimateSpawn.room;
+      if (workers.length === 1 && !workers[0].spawning && room.storage && room.controller?.my &&
+          (room.controller.level === 6 || room.controller.level === 7) && !isDefenseMode(room.name) &&
+          config.roomName === room.name && !config.spawnOnce && !config.taskId && !config.name && !config.body &&
+          getOwnedRoomWorkforceConfigIdentity(configName, config)?.discriminator === 0) {
+        needsSpawn = (workers[0].ticksToLive ?? Infinity) <= getSpawnTime(estimateSpawn, configName, context);
+      }
+    }
+  } else if (config.role === "upgrader" || config.role === "hubUpgrader") {
+    if (isRcl8MaintenanceUpgraderConfig(configName, config) || isSelfBoostUpgraderConfig(configName, config)) {
+      needsSpawn = shouldPreSpawnUpgrader(estimateSpawn, configName, context);
+    }
+  } else if (config.role === "warGuard") {
+    const guards = getConfigCreeps(configName, context);
+    if (!guards.length) {
+      needsSpawn = true;
+    } else if (guards.length === 1 && !guards[0].spawning) {
+      const ttl = guards[0].ticksToLive ?? Infinity;
+      // 保留邻房的 100 tick 行军余量。中转再留一间房宽度，计入选中 Spawn 的实际积压。
+      const travel = Memory.cfg?.warGarrisons?.[config.args[0]]?.viaRoom ? 150 : 100;
+      const lead = getSpawnTime(estimateSpawn, configName, context) + travel +
+        estimatedQueueDelay(estimateSpawn, configName, context);
+      needsSpawn = ttl <= lead;
+    }
+  } else if (config.role === "remoteDefender" && remoteGuardEnemy(Memory.data?.remoteMining?.[config.args[0]])) {
+    const guards = getConfigCreeps(configName, context);
+    needsSpawn = guards.length === 0 || (guards.length === 1 && !guards[0].spawning &&
+      (guards[0].ticksToLive ?? Infinity) <= getSpawnTime(estimateSpawn, configName, context) + 100);
+  } else if (config.role === "remoteMiningReserver") {
+    needsSpawn = shouldPreSpawnReserver(estimateSpawn, configName, context);
+  } else {
+    needsSpawn = getConfigCreeps(configName, context).length === 0;
+  }
+
+  if (!needsSpawn) {
+    return false;
+  }
+
+  if (fixedBodyExceedsCapacity(config, creepEnergyCapacity(estimateSpawn.room)) || isSpawnConfigEconomicallyBlocked(configName, config)) {
     return false;
   }
 
@@ -539,90 +649,7 @@ function shouldQueueConfig(
     return false;
   }
 
-  if (config.role === "mineralHarvester") {
-    const mineralId = getMineralIdFromConfig(config);
-    if (mineralId) {
-      const mineral = Game.getObjectById<Mineral>(mineralId);
-      if (!mineral || mineral.mineralAmount <= 0) {
-        return false;
-      }
-    } else {
-      return false;
-    }
-
-    return shouldPreSpawnSourceWorker(estimateSpawn, configName, config, context);
-  }
-
-  if (
-    config.role === "harvester" ||
-    config.role === "miner" ||
-    config.role === "colonizerHarvester"
-  ) {
-    return shouldPreSpawnSourceWorker(estimateSpawn, configName, config, context);
-  }
-
-  if (config.role === "carrier") {
-    return shouldPreSpawnCarrier(estimateSpawn, configName, context);
-  }
-
-  if (config.role === "remoteMiningCarrier") {
-    const carriers = getConfigCreeps(configName, context);
-    if (!carriers.length) return true;
-    // 仅在旧车剩余寿命不超过新车孵化时间时接替，不叠加路程或排队时间。
-    const ttl = carriers[0].ticksToLive ?? Infinity;
-    if (carriers.length !== 1 || carriers[0].spawning || ttl > MAX_CREEP_SIZE * CREEP_SPAWN_TIME ||
-        !estimateSpawn.room.storage || config.spawnOnce || config.taskId || config.name || config.body) return false;
-    const [target, sourceId] = config.args;
-    const task = Memory.data?.remoteMining?.[target];
-    if (!task || !sourceId || task.sourceRoom !== estimateSpawn.room.name || task.targetRoom !== target ||
-        !hasRecentHomeUnload(task)) return false;
-    const slot = task.sourceIds?.indexOf(sourceId) ?? -1;
-    if (slot < 0 || configName !== getRemoteMiningCarrierConfigName(task.sourceRoom, target, slot)) return false;
-    return ttl <= getSpawnTime(estimateSpawn, configName, context);
-  }
-
-  if (config.role === "worker") {
-    const workers = getConfigCreeps(configName, context);
-    if (!workers.length) return true;
-    // 只衔接常驻的 0 号岗位，不为临时建设、修理或一次性任务预产。
-    // 提前量仅为新体型孵化时间，正常情况下不会同时多养一名在岗工人。
-    const room = estimateSpawn.room;
-    if (workers.length !== 1 || workers[0].spawning || !room.storage || !room.controller?.my ||
-        (room.controller.level !== 6 && room.controller.level !== 7) || isDefenseMode(room.name) ||
-        config.roomName !== room.name || config.spawnOnce || config.taskId || config.name || config.body ||
-        getOwnedRoomWorkforceConfigIdentity(configName, config)?.discriminator !== 0) return false;
-    return (workers[0].ticksToLive ?? Infinity) <= getSpawnTime(estimateSpawn, configName, context);
-  }
-
-  if (config.role === "upgrader" || config.role === "hubUpgrader") {
-    if (!isRcl8MaintenanceUpgraderConfig(configName, config) && !isSelfBoostUpgraderConfig(configName, config)) {
-      return false;
-    }
-    return shouldPreSpawnUpgrader(estimateSpawn, configName, context);
-  }
-
-  if (config.role === "warGuard") {
-    const guards = getConfigCreeps(configName, context);
-    if (!guards.length) return true;
-    if (guards.length !== 1 || guards[0].spawning) return false;
-    // 保留邻房的 100 tick 行军余量。中转再留一间房宽度，计入选中 Spawn 的实际积压。
-    const travel = Memory.cfg?.warGarrisons?.[config.args[0]]?.viaRoom ? 150 : 100;
-    const lead = getSpawnTime(estimateSpawn, configName, context) + travel +
-      estimatedQueueDelay(estimateSpawn, configName, context);
-    return (guards[0].ticksToLive ?? Infinity) <= lead;
-  }
-
-  if (config.role === "remoteDefender" && remoteGuardEnemy(Memory.data?.remoteMining?.[config.args[0]])) {
-    const guards = getConfigCreeps(configName, context);
-    return guards.length === 0 || (guards.length === 1 && !guards[0].spawning &&
-      (guards[0].ticksToLive ?? Infinity) <= getSpawnTime(estimateSpawn, configName, context) + 100);
-  }
-
-  if (config.role === "remoteMiningReserver") {
-    return shouldPreSpawnReserver(estimateSpawn, configName, context);
-  }
-
-  return getConfigCreeps(configName, context).length === 0;
+  return true;
 }
 
 function isWorkPositionOutsideSafeZone(roomName: string, workPos: RoomPosition | null): boolean {
@@ -1021,12 +1048,12 @@ function ensureEmergencyCarrier(spawn: StructureSpawn): void {
 function ensureRecoveryHarvester(
   room: Room, spawns: StructureSpawn[], context: SpawnPlanningContext,
 ): boolean {
-  if (!room.controller?.my) return false;
+  if (!room.controller?.my || hasRoomSourceWorker(room.name)) return false;
   const configs = getCreepConfigService().getReadIndex();
   const local = configs.byRoom(room.name).filter(([name, config]) =>
     ((name.startsWith(`${room.name}:harvester:`) && config.role === "harvester") ||
      (name.startsWith(`${room.name}:miner:`) && config.role === "miner")));
-  if (local.length === 0 || hasRoomSourceWorker(room.name)) return false;
+  if (local.length === 0) return false;
   if (local.some(([name]) => isConfigSpawning(name, context))) return false;
   const prefix = `${room.name}:manual:bootstrapHarvester:`;
   const active = spawns.filter(isSpawnActive);

@@ -1,5 +1,9 @@
 import { resetRuntimeIsolationForTest } from "@/runtime/runtimeIsolation";
-import { canTowersHandleHostiles, runTowerControl } from "@/runtime/towerControl";
+import {
+  canTowersHandleHostiles,
+  clearTowerDamagedScanCacheForTest,
+  runTowerControl,
+} from "@/runtime/towerControl";
 
 type RuntimeGlobal = typeof global & {
   __runtimeServices?: unknown;
@@ -136,6 +140,7 @@ describe("runTowerControl", () => {
   beforeEach(() => {
     resetRuntimeServices();
     resetRuntimeIsolationForTest();
+    clearTowerDamagedScanCacheForTest();
     jest.clearAllMocks();
     Game.time = 1;
     Memory.runtime = {};
@@ -289,4 +294,36 @@ it("敌方治疗超过塔伤害时仍修应急 rampart", () => {
   runTowerControl();
   expect(tower.attack).not.toHaveBeenCalled();
   expect(tower.repair).toHaveBeenCalledWith(rampart);
+});
+
+it("和平时期道路微损不足 800 hits 不开火，达到阈值时仅由单座塔点修避免齐射", () => {
+  const name = "W1N5";
+  const towers = [
+    createTower(name, "t1", 10, 10),
+    createTower(name, "t2", 11, 10),
+    createTower(name, "t3", 12, 10),
+  ];
+  const road = {
+    id: "road-peace" as Id<StructureRoad>,
+    structureType: STRUCTURE_ROAD,
+    hits: 4900,
+    hitsMax: 5000,
+    pos: new MockPos(10, 12, name),
+  } as unknown as StructureRoad;
+  const room = createRoom(name, { towers, hostiles: [], structures: [...towers, road] });
+  Game.rooms = { [name]: room };
+  (Game as unknown as { getObjectById: unknown }).getObjectById = jest.fn((id: string) =>
+    id === road.id ? road : null,
+  );
+
+  // 微损 100 hits 不开火
+  runTowerControl();
+  expect(towers.filter((t) => (t.repair as jest.Mock).mock.calls.length > 0)).toHaveLength(0);
+
+  // 掉血满 800 hits：单座近塔一次可修满（+800），其余两塔不再齐射浪费 intent
+  (road as { hits: number }).hits = 4200;
+  clearTowerDamagedScanCacheForTest();
+  Game.time += 1;
+  runTowerControl();
+  expect(towers.filter((t) => (t.repair as jest.Mock).mock.calls.length > 0)).toHaveLength(1);
 });

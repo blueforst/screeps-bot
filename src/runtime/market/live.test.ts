@@ -465,4 +465,20 @@ describe("精简市场正式执行与交接", () => {
     expect(Game.market.deal).not.toHaveBeenCalled();
     expect(state.pending).toBeUndefined();
   });
+
+  it("配置 sampleIntervalTicks 时遵守自定义规划间隔，避免高频重复扫盘", () => {
+    Memory.cfg!.market!.sampleIntervalTicks = 50;
+    state.configuration = compactConfiguration(Memory.cfg!.market!);
+
+    expect(runCompactMarketLive(deps).writes).toBe(1);
+    Game.market.outgoingTransactions = [transaction(1000)];
+    next(10);
+    expect(runCompactMarketLive(deps).writes).toBe(0);
+    expect(state.confirmed).toBe(1);
+    expect(Game.market.deal).toHaveBeenCalledTimes(1);
+
+    next(40);
+    expect(runCompactMarketLive(deps).writes).toBe(1);
+    expect(Game.market.deal).toHaveBeenCalledTimes(2);
+  });
 });

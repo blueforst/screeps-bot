@@ -134,34 +134,56 @@ export function bootstrapRooms(): void {
     const isSupportedRoom = isColonizationBootstrapRoom(room.name) || isRescueRoom(room.name);
     const service = getCreepConfigService();
     const desiredNames = inventory.configs.map(config => config.configName);
-    const desiredRoles = inventory.configs.map(config => [config.kind, config.configName, config.role, config.args]);
     const sources = inventory.configs.filter(config => config.kind === "source");
     const snapshot = service.getReadIndex();
     const existing = listLocal(snapshot.names, room.name);
-    const inputs = (index: typeof snapshot) => {
+    let cachedLinkMinerBody: BodyPartConstant[] | undefined;
+    const linkMinerBody = (): BodyPartConstant[] => (cachedLinkMinerBody ??= getLinkMinerBody(room));
+    const desiredKey = inventory.configs
+      .map(config => `${config.kind}|${config.configName}|${config.role}|${config.args.join(",")}`)
+      .join(";");
+    const inputs = (index: typeof snapshot): string => {
       const names = new Set(desiredNames);
       for (const name of listLocal(index.names, room.name)) names.add(name);
-      const actors = [...names].sort().map(name => {
+      const sortedNames = [...names].sort();
+      const actorParts: string[] = [];
+      for (const name of sortedNames) {
         const live = tickContext.getCreepsByConfigName(name);
         const spawning = tickContext.getSpawningByConfigName(name);
         // 空岗位仍保留名字，下一帧出现活体或出生任务会改变指纹。
-        if (!live.length && !spawning.length) return name;
-        return [name, live.map(creep => [creep.name, !!creep.spawning]).sort(),
-          spawning.map(creep => creep.name).sort()];
-      });
-      const handoffs = sources.map(config => {
+        if (!live.length && !spawning.length) {
+          actorParts.push(name);
+          continue;
+        }
+        const liveSig = live.length === 1
+          ? `${live[0].name}:${live[0].spawning ? 1 : 0}`
+          : live.map(creep => `${creep.name}:${creep.spawning ? 1 : 0}`).sort().join(",");
+        const spawnSig = spawning.length === 0
+          ? ""
+          : spawning.length === 1
+            ? spawning[0].name
+            : spawning.map(creep => creep.name).sort().join(",");
+        actorParts.push(`${name}=${liveSig}/${spawnSig}`);
+      }
+      const handoffParts: string[] = [];
+      for (const config of sources) {
         const active = tickContext.getCreepsByConfigName(config.configName);
-        if (!active.length) return config.configName;
+        if (!active.length) {
+          handoffParts.push(config.configName);
+          continue;
+        }
         const old = tickContext.getCreepsByConfigName(config.deprecatedConfigName);
         // 同一岗位的体型交接至少需要新旧两个单位，跨角色交接仍单独检查。
         const retired = old.length ? getHandoffRetirements(old, active, config.source) : [];
         const mismatched = config.role === "miner" && active.length > 1
-          ? getMismatchedMinerRetirements(active, config.source, getLinkMinerBody(room)) : [];
-        return [config.configName, ...retired.map(creep => creep.name), ...mismatched.map(creep => creep.name)];
-      });
-      return JSON.stringify([index.revision, getSpawnRequestRevision(), inventory.roomName,
-        room.controller?.level, room.energyCapacityAvailable, isSupportedRoom, inventory.reserveMode,
-        desiredRoles, actors, handoffs]);
+          ? getMismatchedMinerRetirements(active, config.source, linkMinerBody()) : [];
+        if (!retired.length && !mismatched.length) {
+          handoffParts.push(config.configName);
+        } else {
+          handoffParts.push(`${config.configName}:${retired.map(c => c.name).join(",")}|${mismatched.map(c => c.name).join(",")}`);
+        }
+      }
+      return `${index.revision}#${getSpawnRequestRevision()}#${inventory.roomName}#${room.controller?.level ?? ""}#${room.energyCapacityAvailable}#${isSupportedRoom ? 1 : 0}#${inventory.reserveMode ? 1 : 0}#${desiredKey}#${actorParts.join(";")}#${handoffParts.join(";")}`;
     };
     if (!shouldReconcile(service, room.name, inputs(snapshot))) return;
 
@@ -176,7 +198,7 @@ export function bootstrapRooms(): void {
           for (const creep of getMismatchedMinerRetirements(
             tickContext.getCreepsByConfigName(config.configName),
             config.source,
-            getLinkMinerBody(room),
+            linkMinerBody(),
           )) retireCreep(creep, { owner: "workforce", mode: "suicide" });
         }
         orphanDeprecatedSourceConfig(config.deprecatedConfigName);

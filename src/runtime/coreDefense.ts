@@ -33,18 +33,39 @@ function tryActivateSafeMode(room: Room): boolean {
   return true;
 }
 
+const PEACE_BASELINE_REFRESH_INTERVAL = 10;
+const PEACE_NUKE_REFRESH_INTERVAL = 50;
+
 function evaluateRoomCore(room: Room): void {
   const context = getTickContextService().getRoomContext(room);
   const hostiles = context?.getHostileCreeps() ?? room.find(FIND_HOSTILE_CREEPS);
-  const structures = (context?.getMyStructures() ?? room.find(FIND_MY_STRUCTURES)).filter(structure =>
+  const myStructures = context?.getMyStructures() ?? room.find(FIND_MY_STRUCTURES);
+  const structures = myStructures.filter(structure =>
     structure.structureType === STRUCTURE_SPAWN || structure.structureType === STRUCTURE_STORAGE ||
     structure.structureType === STRUCTURE_TOWER);
-  const hitStore = room.memory.coreRampartHits ??= {};
   const previous = room.memory.coreDefenseSnapshot;
   const elapsed = previous ? Math.max(0, Game.time - previous.tick) : 1;
+
+  // 无敌方单位时不可能触发安全模式；已有新鲜基线且核心建筑数量未变时直接复用，
+  // 仅定期刷新快照，遇到首个敌方进入房间时仍按精确 elapsed 计算自然衰减与掉血。
+  if (
+    hostiles.length === 0 &&
+    previous &&
+    Game.time > previous.tick &&
+    elapsed < PEACE_BASELINE_REFRESH_INTERVAL &&
+    Object.keys(previous.structureHits).length === structures.length
+  ) {
+    return;
+  }
+
+  const hitStore = room.memory.coreRampartHits ??= {};
   const decayTimers: Record<string, number> = {};
   const structureHits: Record<string, { hits: number; x: number; y: number }> = {};
-  const nukes = room.find(FIND_NUKES).map(nuke => ({ x: nuke.pos.x, y: nuke.pos.y, landsAt: Game.time + nuke.timeToLand }));
+  const shouldScanNukes = hostiles.length > 0 || !previous || Game.time < previous.tick ||
+    elapsed >= PEACE_NUKE_REFRESH_INTERVAL || (previous.nukes.length > 0);
+  const nukes = shouldScanNukes
+    ? room.find(FIND_NUKES).map(nuke => ({ x: nuke.pos.x, y: nuke.pos.y, landsAt: Game.time + nuke.timeToLand }))
+    : previous.nukes;
   const nukeDamageAt = (pos: RoomPosition): boolean => [...nukes, ...(previous?.nukes ?? [])].some(nuke =>
     nuke.landsAt >= Game.time - elapsed && nuke.landsAt <= Game.time + 1 &&
     Math.max(Math.abs(nuke.x - pos.x), Math.abs(nuke.y - pos.y)) <= NUKE_DAMAGE_RANGE);
@@ -58,12 +79,22 @@ function evaluateRoomCore(room: Room): void {
     triggered = tryActivateSafeMode(room);
   }
 
+  let rampartByTile: Map<number, StructureRampart> | undefined;
+  if (context) {
+    rampartByTile = new Map<number, StructureRampart>();
+    for (const rampart of context.getRamparts()) {
+      rampartByTile.set(rampart.pos.x * 50 + rampart.pos.y, rampart);
+    }
+  }
+
   const validKeys = new Set<string>();
   for (const pos of getCorePositions(room, structures)) {
     const key = `${pos.x}:${pos.y}`;
     validKeys.add(key);
-    const rampart = pos.lookFor(LOOK_STRUCTURES).find(structure => structure.structureType === STRUCTURE_RAMPART &&
-      (structure as StructureRampart).my) as StructureRampart | undefined;
+    const rampart = rampartByTile
+      ? rampartByTile.get(pos.x * 50 + pos.y)
+      : (pos.lookFor(LOOK_STRUCTURES).find(structure => structure.structureType === STRUCTURE_RAMPART &&
+          (structure as StructureRampart).my) as StructureRampart | undefined);
     const previousHits = hitStore[key];
     const hitLoss = previousHits === undefined ? 0 : previousHits - (rampart?.hits ?? 0);
     const previousDecay = previous?.rampartDecay[key];

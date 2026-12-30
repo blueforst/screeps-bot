@@ -112,6 +112,31 @@ describe("共享清剿多余成员撤回回收", () => {
     Game.spawns.Spawn1 = spawn; creep.pos = new MockPos(24, 25, source.name) as unknown as RoomPosition;
     creep.work(); expect(spawn.recycleCreep).toHaveBeenCalledWith(creep);
   });
+
+  it("孵化中的 creep 直接跳过 work，不触发寻路或移动，孵化完成后恢复执行", () => {
+    const home = createRoom("E6N59");
+    const creep = createMockPowerBankCreep("remoteMiningCarrier", {
+      name: "spawning-carrier",
+      roomName: home.name,
+      memory: { role: "remoteMiningCarrier", roleArgs: ["E7N59", "src-1"], ready: true },
+    });
+    Object.assign(creep, { spawning: true });
+    Object.setPrototypeOf(creep, Creep.prototype);
+    Game.creeps[creep.name] = creep;
+    const { moveToTargetRoom, moveToTarget } = jest.requireMock("@/roles/shared") as {
+      moveToTargetRoom: jest.Mock;
+      moveToTarget: jest.Mock;
+    };
+
+    creep.work();
+    expect(moveToTargetRoom).not.toHaveBeenCalled();
+    expect(moveToTarget).not.toHaveBeenCalled();
+
+    Object.assign(creep, { spawning: false });
+    Game.time += 1;
+    creep.work();
+    expect(moveToTargetRoom).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("mountCreep carrier switching", () => {

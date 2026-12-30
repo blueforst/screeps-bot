@@ -233,8 +233,11 @@ export interface CompactMarketLiveDependencies {
 export function runCompactMarketLive(dependencies: CompactMarketLiveDependencies = {}): MarketSaleAutomationResult {
   const preflight = runCompactMarketPreflight(), state = Memory.data?.market?.live;
   if (Object.keys(preflight.rejectedByReason).length || !validCompactLiveState(state) || state.phase !== "active" || state.pending) return preflight;
-  if (Memory.runtime?.resourceControl?.updatedAt !== Game.time || state.lastPlanningAt !== undefined && Game.time - state.lastPlanningAt < 5) return preflight;
   const config = Memory.cfg!.market!;
+  const planInterval = typeof config.sampleIntervalTicks === "number" && Number.isFinite(config.sampleIntervalTicks)
+    ? Math.max(5, Math.min(10_000, Math.floor(config.sampleIntervalTicks)))
+    : 5;
+  if (Memory.runtime?.resourceControl?.updatedAt !== Game.time || state.lastPlanningAt !== undefined && Game.time - state.lastPlanningAt < planInterval) return preflight;
   // 缺少同 tick 补给证据时不推进 planning 时钟，避免与 RC full cycle 永久错相。
   const authorization = compactMarketReadiness();
   if (!state.lanes.some(lane => compactLanePresent(lane) && readLiveMarketBaseTerminal(lane.roomName, lane.resource, authorization)?.ready)) return result(state, "terminal_not_ready");

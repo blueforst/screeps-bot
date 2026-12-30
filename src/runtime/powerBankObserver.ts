@@ -80,8 +80,9 @@ function coordinateDistance(from: string, to: string): number | undefined {
 let coverageSnapshot: {
   game: Game;
   tick: number;
-  context: ReturnType<typeof getTickContextService>;
-  observers: readonly StructureObserver[];
+  shard: string | undefined;
+  worldSize: number | undefined;
+  observerRoomsKey: string;
   candidates: readonly string[];
   coveredRooms: readonly string[];
 } | undefined;
@@ -257,12 +258,32 @@ function getCoveredRooms(
 }
 
 function getCoverageSnapshot(observers: readonly StructureObserver[], candidates: readonly string[]): NonNullable<typeof coverageSnapshot> {
-  const context = getTickContextService();
-  if (coverageSnapshot?.game === Game && coverageSnapshot.tick === Game.time && coverageSnapshot.context === context &&
-      coverageSnapshot.observers === observers && coverageSnapshot.candidates.length === candidates.length &&
-      coverageSnapshot.candidates.every((name, index) => name === candidates[index])) return coverageSnapshot;
+  const shard = Game.shard?.name;
+  const worldSize = observerSnapshot?.worldSize ?? worldSizeLimit();
+  const observerRoomsKey = [...new Set(observers.map((observer) => observer.room.name))].sort().join(",");
+  const sameInputs =
+    coverageSnapshot !== undefined &&
+    coverageSnapshot.game === Game &&
+    coverageSnapshot.shard === shard &&
+    coverageSnapshot.worldSize === worldSize &&
+    coverageSnapshot.observerRoomsKey === observerRoomsKey &&
+    coverageSnapshot.candidates.length === candidates.length &&
+    coverageSnapshot.candidates.every((name, index) => name === candidates[index]);
+  // 几何距离已验证且时间正常前进时跨 tick 复用；时间倒退/换世界或非几何地图回退逐帧重算。
+  if (sameInputs && Game.time >= coverageSnapshot!.tick && (Game.time === coverageSnapshot!.tick || observerDistances.size > 0)) {
+    coverageSnapshot!.tick = Game.time;
+    return coverageSnapshot!;
+  }
   const coveredRooms = Object.freeze(getCoveredRooms(observers, candidates));
-  coverageSnapshot = { game: Game, tick: Game.time, context, observers, candidates: Object.freeze([...candidates]), coveredRooms };
+  coverageSnapshot = {
+    game: Game,
+    tick: Game.time,
+    shard,
+    worldSize,
+    observerRoomsKey,
+    candidates: Object.freeze([...candidates]),
+    coveredRooms,
+  };
   return coverageSnapshot;
 }
 

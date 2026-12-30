@@ -203,6 +203,8 @@ function resolveRoleLogic(creep: Creep): ReturnType<(typeof roleRegistry)[keyof 
 
 export function mountCreep(): void {
   Creep.prototype.work = function work(): void {
+    // 孵化中的单位所有引擎动作都会返回 ERR_BUSY；直接跳过，避免在 Spawn 格原地空转寻路与决策。
+    if (this.spawning) return;
     compactCreepMemory(this.memory);
     if (continueCreepRetirement(this)) { clearCreepExecution(this); return; }
     // spawn 让位指令优先：挡位 creep 的自身移动逻辑会覆盖 spawn 侧的
@@ -219,7 +221,6 @@ export function mountCreep(): void {
 
     const retireRoom = this.memory._recycleToRoom ?? this.memory._warRetireToRoom;
     if (retireRoom) {
-      if (this.spawning) return;
       if (this.hits < this.hitsMax && this.getActiveBodyparts(HEAL) > 0) this.heal(this);
       if (this.room.name !== retireRoom) {
         moveToTargetRoom(this, retireRoom, undefined, this.memory._recycleToRoom

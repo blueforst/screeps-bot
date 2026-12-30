@@ -1,6 +1,6 @@
 import { earlyRemoteMiningEnabled, hasRecentHomeUnload } from "@/runtime/openingRemoteEconomy";
 import { spawnProfiles } from "@/config/spawnProfiles";
-import { getCreepConfigService } from "@/runtime/runtimeServices";
+import { getCreepConfigService, getTickContextService } from "@/runtime/runtimeServices";
 import { hasSourceAdjacentLink } from "@/runtime/sourceLink";
 import { isRoomInReserveMode } from "@/runtime/roomReserve";
 import { peekWorkerTasksByRoom } from "@/runtime/workerTaskPool";
@@ -60,9 +60,32 @@ interface WorkerCountDecision {
   readonly constructionTierEffect: Extract<ConstructionTierEffect, { kind: "set" }>;
 }
 
-function isMineralEligibleForHarvest(mineral: Mineral): boolean {
+function getRoomCtx(room: Room) {
+  return typeof room.find === "function" ? getTickContextService().getRoomContext?.(room) ?? null : null;
+}
+
+function isMineralEligibleForHarvest(room: Room, mineral: Mineral): boolean {
   if (mineral.mineralAmount <= 0) {
     return false;
+  }
+
+  const ctx = getRoomCtx(room);
+  if (
+    ctx &&
+    typeof mineral.pos.x === "number" &&
+    typeof mineral.pos.y === "number" &&
+    ctx.getMyStructures().length > 0
+  ) {
+    const mx = mineral.pos.x;
+    const my = mineral.pos.y;
+    const hasExtractor = ctx.getMyStructuresByType(STRUCTURE_EXTRACTOR).some(structure =>
+      Math.max(Math.abs(structure.pos.x - mx), Math.abs(structure.pos.y - my)) <= 1 &&
+      (typeof structure.isActive !== "function" || structure.isActive()),
+    );
+    if (!hasExtractor) return false;
+    return ctx.getContainers().some(container =>
+      Math.max(Math.abs(container.pos.x - mx), Math.abs(container.pos.y - my)) <= 1,
+    );
   }
 
   const structures = mineral.pos.findInRange(FIND_STRUCTURES, 1);
@@ -73,10 +96,10 @@ function isMineralEligibleForHarvest(mineral: Mineral): boolean {
 }
 
 export function getEligibleMineralIds(room: Room): Id<Mineral>[] {
-  return room
-    .find(FIND_MINERALS)
+  const minerals = getRoomCtx(room)?.getMinerals() ?? room.find(FIND_MINERALS);
+  return minerals
     .filter((mineral) =>
-      isMineralEligibleForHarvest(mineral) &&
+      isMineralEligibleForHarvest(room, mineral) &&
       !shouldPauseNativeMineralHarvest(room, mineral.mineralType),
     )
     .map((mineral) => mineral.id);
@@ -149,8 +172,10 @@ function getFreightFundedWorkers(room: Room, base: number, cap: number): number 
   const imported = Object.values(Memory.data?.remoteMining ?? {}).some(task =>
     task.sourceRoom === room.name && hasRecentHomeUnload(task));
   if (!imported) return 0;
+  const ctx = getRoomCtx(room);
   const spawns = room.find(FIND_MY_SPAWNS);
-  let available = room.find(FIND_DROPPED_RESOURCES).reduce((sum, pile) =>
+  const droppedEnergy = ctx?.getDroppedEnergyResources() ?? room.find(FIND_DROPPED_RESOURCES);
+  let available = droppedEnergy.reduce((sum, pile) =>
     sum + (pile.resourceType === RESOURCE_ENERGY && spawns.some(spawn => spawn.pos.inRangeTo(pile.pos, 2)) ? pile.amount : 0), 0);
   // 给常规阵容留下完整的一次孵化补能，只有余量才用于新增岗位。
   available -= room.energyCapacityAvailable;
@@ -158,9 +183,10 @@ function getFreightFundedWorkers(room: Room, base: number, cap: number): number 
 
   const controller = room.controller;
   if (controller) {
-    for (const structure of room.find(FIND_STRUCTURES)) {
+    const containers = ctx?.getContainers() ?? room.find(FIND_STRUCTURES);
+    for (const structure of containers) {
       if (structure.structureType === STRUCTURE_CONTAINER && controller.pos.inRangeTo(structure.pos, 3)) {
-        available += structure.store.getUsedCapacity(RESOURCE_ENERGY);
+        available += (structure as StructureContainer).store.getUsedCapacity(RESOURCE_ENERGY);
       }
     }
   }
@@ -228,8 +254,9 @@ export function getDesiredWorkerCount(room: Room): number {
 
 export function buildRoomWorkforceInventory(room: Room): RoomWorkforceInventory {
   const configs: ManagedWorkforceConfigSpec[] = [];
+  const ctx = getRoomCtx(room);
 
-  const sources = room.find(FIND_SOURCES);
+  const sources = ctx?.getSources() ?? room.find(FIND_SOURCES);
   for (const source of sources) {
     const role: SourceWorkerRole = hasSourceAdjacentLink(source) ? "miner" : "harvester";
     const deprecatedRole: SourceWorkerRole = role === "miner" ? "harvester" : "miner";
@@ -256,9 +283,17 @@ export function buildRoomWorkforceInventory(room: Room): RoomWorkforceInventory 
 
   // 持续攻城要同时装填大身体的 Spawn、矿物与实验室能量。战役退役后走常规岗位回收。
   const rcl = room.controller?.level ?? 0;
-  const siegeSupply = rcl >= 7 && Object.values(Memory.data?.war ?? {}).some(task =>
-    task.sourceRoom === room.name && task.squad === "siege" && task.oneShot === false &&
-    (task.status === "staging" || task.status === "clearing"));
+  const warStore = Memory.data?.war;
+  let siegeSupply = false;
+  if (rcl >= 7 && warStore) {
+    for (const task of Object.values(warStore)) {
+      if (task.sourceRoom === room.name && task.squad === "siege" && task.oneShot === false &&
+          (task.status === "staging" || task.status === "clearing")) {
+        siegeSupply = true;
+        break;
+      }
+    }
+  }
   const carrierCount = siegeSupply ? 3 : rcl <= 4 ? 2 : 1;
   for (let i = 0; i < carrierCount; i++) {
     configs.push({
@@ -272,7 +307,8 @@ export function buildRoomWorkforceInventory(room: Room): RoomWorkforceInventory 
 
   const reserveMode = isRoomInReserveMode(room.name);
   const criticalConstruction = reserveMode && room.find(FIND_MY_CONSTRUCTION_SITES).some(site =>
-    new Set<StructureConstant>([STRUCTURE_SPAWN, STRUCTURE_STORAGE, STRUCTURE_TOWER, STRUCTURE_EXTENSION]).has(site.structureType));
+    site.structureType === STRUCTURE_SPAWN || site.structureType === STRUCTURE_STORAGE ||
+      site.structureType === STRUCTURE_TOWER || site.structureType === STRUCTURE_EXTENSION);
   const workerDecision: { count: number; constructionTierEffect: ConstructionTierEffect } = reserveMode && !criticalConstruction
     ? { count: 1, constructionTierEffect: { kind: "preserve" } }
     : getDesiredWorkerCountDecision(room);

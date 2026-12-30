@@ -3,22 +3,39 @@ import { moveToTarget } from "@/roles/shared";
 import { measureCreepIntent } from "@/runtime/cpuPhaseProfiler";
 import { getPlannedSourceContainerPos } from "@/runtime/roomPlannerConstruction";
 import { shouldPauseEnergyExtraction } from "@/runtime/energyInflowGuard";
+import { getTickContextService } from "@/runtime/runtimeServices";
 
 interface HarvesterRoleOptions {
   shouldSkipHarvestIntent?: (creep: Creep, source: Source) => boolean;
   harvestInRangeWhileWorkPosOccupied?: (creep: Creep) => boolean;
 }
 
+function getRoomContainersCached(room: Room | undefined): StructureContainer[] | null {
+  if (!room || typeof room.find !== "function") return null;
+  const ctx = getTickContextService().getRoomContext?.(room);
+  return ctx ? ctx.getContainers() : null;
+}
+
 function getHarvestWorkPosition(source: Source): RoomPosition | null {
   const planned = getPlannedSourceContainerPos(source);
-  if (planned && (!source.room?.controller?.my ||
-    planned.lookFor(LOOK_STRUCTURES).some(s => s.structureType === STRUCTURE_CONTAINER))) {
-    return planned;
+  const cachedContainers = getRoomContainersCached(source.room);
+  if (planned) {
+    if (!source.room?.controller?.my) {
+      return planned;
+    }
+    const hasContainerAtPlanned = cachedContainers
+      ? cachedContainers.some(c => c.pos.x === planned.x && c.pos.y === planned.y)
+      : planned.lookFor(LOOK_STRUCTURES).some(s => s.structureType === STRUCTURE_CONTAINER);
+    if (hasContainerAtPlanned) {
+      return planned;
+    }
   }
 
-  const containers = source.pos.findInRange(FIND_STRUCTURES, 1, {
-    filter: (structure): structure is StructureContainer => structure.structureType === STRUCTURE_CONTAINER,
-  }) as StructureContainer[];
+  const containers = cachedContainers
+    ? cachedContainers.filter(c => Math.max(Math.abs(c.pos.x - source.pos.x), Math.abs(c.pos.y - source.pos.y)) <= 1)
+    : (source.pos.findInRange(FIND_STRUCTURES, 1, {
+        filter: (structure): structure is StructureContainer => structure.structureType === STRUCTURE_CONTAINER,
+      }) as StructureContainer[]);
   if (!planned) return containers[0]?.pos ?? null;
 
   // 新城可沿用外矿留下的矿箱。专属于一个矿点且有空位时才改站，避免相邻矿工争用。

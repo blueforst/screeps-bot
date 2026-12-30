@@ -270,11 +270,27 @@ function collectEmergencyRamparts(room: Room): StructureRampart[] {
     .filter((rampart): rampart is StructureRampart => !!rampart && rampart.hits < RAMPART_EMERGENCY_TARGET_HITS);
 }
 
+function getTowerRepairPowerByRange(range: number): number {
+  if (range <= TOWER_OPTIMAL_RANGE) {
+    return TOWER_POWER_REPAIR;
+  }
+
+  if (range >= TOWER_FALLOFF_RANGE) {
+    return Math.floor(TOWER_POWER_REPAIR * (1 - TOWER_FALLOFF));
+  }
+
+  const falloffRange = TOWER_FALLOFF_RANGE - TOWER_OPTIMAL_RANGE;
+  const beyondOptimal = range - TOWER_OPTIMAL_RANGE;
+  const falloffRatio = beyondOptimal / falloffRange;
+  return Math.floor(TOWER_POWER_REPAIR * (1 - TOWER_FALLOFF * falloffRatio));
+}
+
 function runTowerPeaceFlow(
   tower: StructureTower,
   emergencyRamparts: StructureRampart[],
   woundedCreeps: Creep[],
   damagedStructures: Structure<StructureConstant>[],
+  projectedRepairHits?: Map<Id<Structure>, number>,
 ): void {
   const wounded = woundedCreeps.length > 0 ? tower.pos.findClosestByRange(woundedCreeps) : null;
   if (wounded) {
@@ -300,12 +316,21 @@ function runTowerPeaceFlow(
     return;
   }
 
-  const damaged = damagedStructures.length > 0 ? tower.pos.findClosestByRange(damagedStructures) : null;
+  const remainingDamaged = !projectedRepairHits || projectedRepairHits.size === 0
+    ? damagedStructures
+    : damagedStructures.filter((structure) =>
+      structure.hits + (projectedRepairHits.get(structure.id) ?? 0) < structure.hitsMax,
+    );
+  const damaged = remainingDamaged.length > 0 ? tower.pos.findClosestByRange(remainingDamaged) : null;
 
   if (damaged) {
     const code = tower.repair(damaged);
     if (code === OK) {
       recordFixedCpuAction("towerControl");
+      if (projectedRepairHits) {
+        const added = getTowerRepairPowerByRange(tower.pos.getRangeTo(damaged.pos));
+        projectedRepairHits.set(damaged.id, (projectedRepairHits.get(damaged.id) ?? 0) + added);
+      }
     }
   }
 }
@@ -544,8 +569,11 @@ export function runTowerControl(): void {
     delete state.stalledTicks;
     delete state.spreadUntil;
 
+    const projectedRepairHits = new Map<Id<Structure>, number>();
     for (const tower of towers) {
-      runIsolatedTowerOperation(room.name, tower.id, () => runTowerPeaceFlow(tower, emergencyRamparts, woundedCreeps, damagedStructures));
+      runIsolatedTowerOperation(room.name, tower.id, () =>
+        runTowerPeaceFlow(tower, emergencyRamparts, woundedCreeps, damagedStructures, projectedRepairHits),
+      );
     }
   });
 }
@@ -561,6 +589,7 @@ const TOWER_DAMAGED_SCAN_INTERVAL = 10;
 // 关键结构最迟 TOWER_DAMAGED_RESCAN_WHILE_CANDIDATES tick 内被发现。
 const TOWER_DAMAGED_RESCAN_WHILE_CANDIDATES = 2;
 const TOWER_DAMAGED_SCAN_CACHE_MAX = 30;
+const TOWER_DECAY_STRUCTURE_REPAIR_DEFICIT = TOWER_POWER_REPAIR;
 const towerDamagedScanCache = new Map<string, TowerDamagedScanCacheEntry>();
 
 export function clearTowerDamagedScanCacheForTest(): void {
@@ -573,11 +602,20 @@ export function getTowerDamagedScanCacheSizeForTest(): number {
 }
 
 function isTowerRepairableDamaged(structure: Structure<StructureConstant>): boolean {
-  return (
-    structure.hits < structure.hitsMax &&
-    structure.structureType !== STRUCTURE_WALL &&
-    structure.structureType !== STRUCTURE_RAMPART
-  );
+  if (
+    !(structure.hits < structure.hitsMax) ||
+    structure.structureType === STRUCTURE_WALL ||
+    structure.structureType === STRUCTURE_RAMPART
+  ) {
+    return false;
+  }
+  // 道路与容器自然缓慢衰减；等损血满单塔一次最优修量（800 hits）再点修，避免刚掉 100 hits 就频繁开火浪费能量与 CPU。
+  if (structure.structureType === STRUCTURE_ROAD || structure.structureType === STRUCTURE_CONTAINER) {
+    return structure.hitsMax > TOWER_DECAY_STRUCTURE_REPAIR_DEFICIT
+      ? structure.hits <= structure.hitsMax - TOWER_DECAY_STRUCTURE_REPAIR_DEFICIT
+      : true;
+  }
+  return true;
 }
 
 function stableRoomNameHash(roomName: string): number {
